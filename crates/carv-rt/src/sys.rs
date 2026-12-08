@@ -49,14 +49,7 @@ pub fn syscall(number: Syscall, args: [u64; 6]) -> Raw {
     Raw { status, r0, r1 }
 }
 
-/// Sender identity and label of a received message; the payload is in the caller's buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Received {
-    /// The badge of the sender's endpoint capability.
-    pub badge: u64,
-    /// The message label.
-    pub label: u64,
-}
+pub use crate::ipc::Received;
 
 fn received(raw: Raw) -> Result<Received> {
     check(raw.status)?;
