@@ -15,6 +15,10 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P3.2: `carv-rt::ipc`, the IPC helper layer (#68): the `Wire` trait for typed request/response
+  messages, a `Client` over a `Channel`, a `serve` loop (and `server!` macro) over an `Endpoint` using
+  `recv`/`reply_recv`, `ERROR_LABEL` replies for undecodable requests, and kernel-syscall transports;
+  host tests run an echo service and client over a loopback transport.
 - P3.1: `carv-rt`, the user-space runtime (#67): `entry!` defining `_start`, one wrapper per syscall and
   `invoke` method, a global allocator whose heap grows by mapping frames from the program's budget
   (`ADDRESS_SPACE_MAP`; allocation fails cleanly when the budget is used up), a panic handler that prints
