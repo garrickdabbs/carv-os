@@ -8,6 +8,7 @@
 //! - a global allocator, so `alloc` works: the heap starts empty and grows by mapping frames
 //!   charged to the program's budget ([`heap`]);
 //! - a panic handler that prints the message and exits the thread;
+//! - typed IPC requests/responses, `call` and a server loop ([`ipc`], P3.2);
 //! - [`println!`]/[`print!`], sent to the kernel's `debug_putc` or, once a console capability is
 //!   installed with `console::set_console_cap`, to a console server ([`console`]).
 //!
@@ -38,6 +39,7 @@ pub use carv_abi;
 pub mod console;
 pub mod error;
 pub mod heap;
+pub mod ipc;
 pub mod sync;
 
 #[cfg(target_os = "none")]
@@ -45,7 +47,7 @@ pub mod runtime;
 #[cfg(target_os = "none")]
 pub mod sys;
 
-pub use error::{Result, SysError};
+pub use error::{Received, Result, SysError};
 
 /// Declares the program's entry point: `entry!(main)` defines `_start`, which calls `fn main()`
 /// and then exits the thread. Use it once, in a `#![no_main]` binary.

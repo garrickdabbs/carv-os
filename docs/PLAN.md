@@ -261,7 +261,7 @@ carv-os/
 │   ├── carv-budget/          # accounting math, token buckets (pure)
 │   ├── carv-value/           # Value model + CBOR codec + schema types (planned, P6.1)
 │   ├── carv-vstore-core/     # object store format, tree/commit logic (planned, P5.2)
-│   └── carv-rt/              # user-space runtime: _start, syscalls, growable heap, panic → exit, println! (P3.1); IPC helpers and spawn follow (P3.2/P3.3)
+│   └── carv-rt/              # user-space runtime: _start, syscalls, growable heap, panic → exit, println! (P3.1); `ipc` helpers (P3.2); spawn follows (P3.3)
 ├── services/                  # planned: none exist yet (Phases 3–8)
 │   ├── svcmgr/                # spawns & supervises services, records program hashes
 │   ├── cons/                  # serial/framebuffer console server
@@ -584,7 +584,7 @@ phase's interfaces are frozen.
 | ID | Task | AC |
 |---|---|---|
 | P3.1 | `carv-rt`: `_start`, syscall wrappers, user heap (grows by mapping frames from the budget), panic → exit, `println!` via a console cap | Hello-world user program built separately from the kernel — **done 2026-10-12** (#67): `crates/carv-rt` plus `userland/hello`; the `hello` smoke scenario boots it and checks its output, including heap growth to 1 MiB |
-| P3.2 | IPC helper layer: typed request/response (`#[derive]`-based or hand-rolled), server loop macro | Echo service + client test |
+| P3.2 | IPC helper layer: typed request/response (`#[derive]`-based or hand-rolled), server loop macro | Echo service + client test — **done** (#66): `carv_rt::ipc` (`Wire`, `call`, `Handler`, `serve`, `serve!`; `Endpoint` trait so the echo service and client run on the host in unit tests) |
 | P3.3 | `spawn(elf, caps, budget)` in `carv-rt` + `svcmgr` (loads ELFs from a Limine-module initrd for now, records BLAKE3 of each binary, restarts crashed services) | `svcmgr` starts `cons`; killing `cons` → restarted, logged |
 | P3.4 | `cons` console service: serial input line discipline, output; each client gets its own console cap | Two processes print through `cons` without garbled output |
 
@@ -715,7 +715,7 @@ If blocked by a design question, write it up in the PR and stop rather than gues
 | P0 Scaffolding & Boot | **done** | P0.1–P0.8 complete 2026-09-27; released as `v0.1.0`; `v0.1.1` (2026-09-27) adds P1.1–P1.3 and reproducible builds |
 | P1 Kernel Core | **done** | P1.1–P1.7 done 2026-09-27 (GDT/IDT, `carv-frames` + frame allocator, paging over Limine's tables, kernel heap, HPET-calibrated LAPIC timer at 1 kHz with PIT fallback/reference (#126, 2026-10-11), ACPI summary, PCI(e) enumeration over ECAM); **Phase 1 complete** |
 | P2 Caps/IPC/Budgets | **done** (2026-10-11) | Epic #55. **Done:** P2.1 `carv-abi` (#56), P2.2 `carv-caps` (#57), P2.3 `carv-budget` (#58), P2.10 ABI freeze (#65); P2.4–P2.9 (#59–#64) completed 2026-10-06 — kernel objects with state behind `invoke`, ring-3 entry and context switch, preemptive budgeted scheduler, blocking IPC with capability transfer, IRQ → Notification, `init` loaded from a Limine module. **Bugs:** #140 fixed 2026-10-01, #142 fixed 2026-10-05, #141 fixed 2026-10-06 (cross-CSpace derivation tree in `carv-caps`). Every kernel allocation charges a `carv-budget` Budget (objects to the creator's budget, the heap to its own). ADR-0003 (ABI v1 addendum: syscall results, `invoke` methods, root CSpace) accepted by the maintainer 2026-10-11; sign-off validated with `cargo xtask test` (host tests, 42 in-kernel tests, 7 smoke scenarios) and epic #55 closed |
-| P3 Runtime & svcmgr | in progress (1/4) | Epic #66; scheduled for Iteration 3 beginning 2026-10-24. **Done:** P3.1 `carv-rt` (#67) — `_start` via `entry!`, a wrapper per syscall and `invoke` method, a heap growing page by page through `ADDRESS_SPACE_MAP` (charged to the program's budget), panic → print and exit the thread, `println!` over `debug_putc` or a console capability (provisional `WRITE` message encoding for P3.4); `userland/hello` is built separately and booted as the root task by the `hello` smoke scenario; `init` now uses `carv-rt` |
+| P3 Runtime & svcmgr | in progress (2/4) | Epic #66; scheduled for Iteration 3 beginning 2026-10-24. **Done:** P3.1 `carv-rt` (#67) — `_start` via `entry!`, a wrapper per syscall and `invoke` method, a heap growing page by page through `ADDRESS_SPACE_MAP` (charged to the program's budget), panic → print and exit the thread, `println!` over `debug_putc` or a console capability (provisional `WRITE` message encoding for P3.4); `userland/hello` is built separately and booted as the root task by the `hello` smoke scenario; `init` now uses `carv-rt`; P3.2 IPC helper layer (`carv_rt::ipc`: typed `Wire` request/response, `call`, `serve!` server loop) |
 | P4 Drivers | not started | Epic #78 |
 | P5 Versioned Store | not started | Epic #83 |
 | P6 Shell & Coreutils | not started | Epic #90; no iteration assigned yet — only Iterations 1–5 exist |
