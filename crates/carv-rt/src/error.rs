@@ -21,6 +21,15 @@ impl SysError {
     }
 }
 
+/// Sender identity and label of a received message; the payload is in the caller's buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Received {
+    /// The badge of the sender's endpoint capability.
+    pub badge: u64,
+    /// The message label.
+    pub label: u64,
+}
+
 /// Result of a syscall wrapper.
 pub type Result<T> = core::result::Result<T, SysError>;
 
