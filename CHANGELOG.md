@@ -9,6 +9,8 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
 ### Fixed
 - `cargo update -p serde_json`: bump serde_json 1.0.154 → 1.0.157 (and serde 1.0.230), clearing the
   RUSTSEC advisory and yanked `serde_core` 1.0.229 that failed `cargo deny check`.
+- `cargo update -p rustix`: bump the transitive `rustix` 1.1.5 → 1.1.6 to pick up the fix for
+  RUSTSEC-2026-0486 (unsound xattr functions), which failed `cargo audit --deny warnings` (#166).
 - P3.1: `carv-rt` heap host tests no longer perform direct raw-pointer writes, which removes
   CodeQL's false-positive invalid-pointer alerts while preserving growth, reuse, alignment and
   allocation-failure coverage (#67).
