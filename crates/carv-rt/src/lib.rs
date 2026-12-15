@@ -11,6 +11,8 @@
 //! - [`println!`]/[`print!`], sent to the kernel's `debug_putc` or, once a console capability is
 //!   installed with `console::set_console_cap`, to a console server ([`console`]).
 //!
+//! - typed IPC request/response helpers and a server loop ([`ipc`], P3.2).
+//!
 //! The hardware-facing parts are compiled only for the kernel target (`target_os = "none"`), so
 //! the pure logic — heap growth, console encoding, status decoding — is unit-tested on the host.
 //! Link a program with `linker.ld` from this crate's directory (see `userland/hello/build.rs`).
@@ -38,6 +40,7 @@ pub use carv_abi;
 pub mod console;
 pub mod error;
 pub mod heap;
+pub mod ipc;
 pub mod sync;
 
 #[cfg(target_os = "none")]
