@@ -52,6 +52,8 @@ const CALIBRATION_MS: u64 = 10;
 static BASE: AtomicU64 = AtomicU64::new(0);
 /// Timer interrupts handled since [`init`].
 static TICKS: AtomicU64 = AtomicU64::new(0);
+/// The initial count [`init`] programmed for the periodic timer (0 before).
+static PERIOD: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static HPET_TICKS_PER_MS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
@@ -131,7 +133,9 @@ pub fn init(hpet: Option<&Hpet>) -> Info {
     // 1 kHz periodic on TIMER_VECTOR.
     TICKS.store(0, Ordering::Relaxed);
     write(REG_LVT_TIMER, LVT_PERIODIC | u32::from(TIMER_VECTOR));
-    write(REG_TIMER_INITIAL, ticks_per_ms * (1000 / TIMER_HZ) as u32);
+    let period = ticks_per_ms * (1000 / TIMER_HZ) as u32;
+    PERIOD.store(u64::from(period), Ordering::Relaxed);
+    write(REG_TIMER_INITIAL, period);
 
     Info {
         phys_base,
@@ -173,6 +177,28 @@ pub fn id() -> u8 {
 /// Timer ticks since [`init`] (1 kHz once interrupts are enabled).
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
+}
+
+/// Whether the timer registers still hold what [`init`] programmed: periodic and unmasked on
+/// [`TIMER_VECTOR`], divide by 16, and the calibrated period as initial count. With the
+/// calibration checked against the HPET and the PIT, this pins the timer's rate without counting
+/// interrupts, which an emulator may drop or merge when its host is busy.
+pub fn timer_programmed() -> bool {
+    let period = PERIOD.load(Ordering::Relaxed);
+    read(REG_LVT_TIMER) & (LVT_PERIODIC | LVT_MASKED | 0xff)
+        == LVT_PERIODIC | u32::from(TIMER_VECTOR)
+        && read(REG_TIMER_DIVIDE) & 0b1011 == DIVIDE_BY_16
+        && period != 0
+        && u64::from(read(REG_TIMER_INITIAL)) == period
+}
+
+/// Whether `ticks` timer interrupts in `ms` milliseconds is consistent with a running 1 kHz
+/// timer: at least one arrived, and no more than 10% over the rate. Fewer than the rate is
+/// accepted: under emulation (QEMU's TCG) a descheduled vCPU loses periodic interrupts, so a
+/// busy host showed as few as 43 in 100 ms. More than the rate never comes from that, so a
+/// timer running too fast still fails.
+pub const fn tick_count_plausible(ticks: u64, ms: u64) -> bool {
+    ticks >= 1 && ticks * 100 <= ms * (TIMER_HZ / 1000) * 110
 }
 
 /// Signals end-of-interrupt for the interrupt being handled.
