@@ -152,7 +152,8 @@ pub fn init(hpet: Option<&Hpet>) -> Info {
 const PIT_ROUNDS: usize = 3;
 /// HPET calibrations tried before giving up on a clean one (see [`calibrate_hpet`]).
 const HPET_ROUNDS: usize = 8;
-/// Most femtoseconds the HPET may advance across the APIC counter read for a clean sample.
+/// Most femtoseconds the HPET may advance across the APIC counter start or read for a clean
+/// sample.
 const HPET_READ_SLACK_FS: u64 = 50 * 1_000_000_000;
 
 /// APIC timer ticks counted while `wait` waits [`CALIBRATION_MS`].
@@ -181,12 +182,18 @@ fn calibrate_pit() -> u32 {
 
 /// Calibrates against the HPET, dividing by the time that actually passed rather than the time
 /// asked for, so an overshooting wait does not skew the rate. The HPET is read on both sides
-/// of the APIC read; a sample where they are more than [`HPET_READ_SLACK_FS`] apart (the CPU
-/// was away between them) is taken again.
+/// of the write that starts the APIC count and of the read that ends it; a sample where either
+/// pair is more than [`HPET_READ_SLACK_FS`] apart (the CPU was away between them) is taken
+/// again.
 fn calibrate_hpet(clock: &Hpet) -> u32 {
     for _ in 0..HPET_ROUNDS {
+        let pre = clock.now();
         write(REG_TIMER_INITIAL, u32::MAX);
         let start = clock.now();
+        if clock.elapsed_fs(pre, start) > HPET_READ_SLACK_FS {
+            write(REG_TIMER_INITIAL, 0);
+            continue;
+        }
         clock.busy_wait_ms(CALIBRATION_MS);
         let before = clock.now();
         let counted = u64::from(u32::MAX - read(REG_TIMER_CURRENT));
