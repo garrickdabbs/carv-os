@@ -28,7 +28,7 @@ mod service {
     const CONSOLE: u64 = init::FIRST_FREE + 1;
     const PCI: u64 = init::FIRST_FREE + 4;
     const ENDPOINT: u64 = init::FIRST_FREE + 5;
-    /// Device reads that may come back short before a request fails.
+    /// Reads in a row that may return no bytes before a request fails.
     const ATTEMPTS: usize = 16;
 
     type Rng = VirtIORng<CarvHal, PciTransport>;
@@ -67,23 +67,28 @@ mod service {
         println!("randd: endpoint failed: {e:?}");
     }
 
-    /// Fills `out` from the device, which may return fewer bytes than asked per request.
+    /// Fills `out` from the device, which may return fewer bytes than asked per request. Only
+    /// reads that return nothing count toward [`ATTEMPTS`]: a device that hands out a byte at a
+    /// time still fills every request.
     fn fill(rng: &mut Rng, out: &mut [u8]) -> Result<(), Status> {
         let mut done = 0;
-        for _ in 0..ATTEMPTS {
-            if done == out.len() {
-                return Ok(());
-            }
+        let mut empty = 0;
+        while done < out.len() {
             match rng.request_entropy(&mut out[done..]) {
-                Ok(n) => done += n.min(out.len() - done),
+                Ok(0) => {
+                    empty += 1;
+                    if empty >= ATTEMPTS {
+                        return Err(Status::DeviceError);
+                    }
+                }
+                Ok(n) => {
+                    done += n.min(out.len() - done);
+                    empty = 0;
+                }
                 Err(_) => return Err(Status::DeviceError),
             }
         }
-        if done == out.len() {
-            Ok(())
-        } else {
-            Err(Status::DeviceError)
-        }
+        Ok(())
     }
 
     fn serve(rng: &mut Rng) -> carv_rt::SysError {
