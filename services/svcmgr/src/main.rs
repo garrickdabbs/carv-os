@@ -1,4 +1,4 @@
-//! `svcmgr`, the CarvOS service manager (P3.3); see the library half (`lib.rs`) for what it
+//! `svcmgr`, the CarvOS service manager (P3.3, P3.4); see the library half (`lib.rs`) for what it
 //! does and its configuration file. On host targets it builds as an empty stub so workspace
 //! host checks can include the crate.
 
@@ -20,20 +20,37 @@ mod service_manager {
     use alloc::vec::Vec;
 
     use carv_initrd::{Hash, Hex, Initrd};
-    use carv_rt::carv_abi::{self, ObjectType, Rights, init, thread_state};
+    use carv_rt::carv_abi::{ObjectType, Rights, init, thread_exit, thread_state};
     use carv_rt::slots::SlotAllocator;
     use carv_rt::spawn::{self, Child, Grant, Spec, SysKernel};
     use carv_rt::{println, runtime, sys};
-    use svcmgr::{Decision, READY_SLOT, Service};
+    use svcmgr::{
+        CONSOLE_SLOT, ConsoleRole, DEVICE_CONTROL_SLOT, Decision, IRQ_SLOT, PORTS_SLOT, READY_SLOT,
+        Service,
+    };
 
     /// A service and what `svcmgr` knows about its current run.
     struct Running<'a> {
         config: Service<'a>,
         image: &'a [u8],
         hash: Hash,
+        /// Badge on the service's console capability, unique per service and kept across runs.
+        badge: u64,
+        /// `svcmgr`'s IoPort capability for the service, created once.
+        ports: Option<u64>,
+        /// `svcmgr`'s Irq capability for the service, created once.
+        irq: Option<u64>,
         child: Option<Child>,
         restarts: u32,
         killed: bool,
+    }
+
+    /// What every run is started with.
+    struct Shared {
+        /// `svcmgr`'s notification: services signal readiness on it and their ends arrive on it.
+        events: u64,
+        /// The console endpoint (unbadged), if any service uses the console.
+        console: Option<u64>,
     }
 
     /// The service manager's main loop.
@@ -71,24 +88,29 @@ mod service_manager {
             }
         };
 
-        let mut slots = SlotAllocator::new(
-            init::FIRST_FREE,
-            (svcmgr::CSPACE_SLOTS - init::FIRST_FREE) as usize,
-        );
-        let Some(events) = slots.allocate() else {
+        // Slot DEVICE_CONTROL_SLOT holds init's IRQ-control grant; the rest are ours to use.
+        let first = DEVICE_CONTROL_SLOT + 1;
+        let mut slots = SlotAllocator::new(first, (svcmgr::CSPACE_SLOTS - first) as usize);
+        let Some(events) = create(&mut slots, ObjectType::Notification) else {
             return;
         };
-        if let Err(e) =
-            sys::budget_create(init::ROOT_BUDGET, ObjectType::Notification, events, 0, 0)
-        {
-            println!("svcmgr: cannot create its notification: {e:?}");
-            return;
-        }
+        let console = if configs.iter().any(|c| c.console != ConsoleRole::None) {
+            match create(&mut slots, ObjectType::Endpoint) {
+                Some(ep) => Some(ep),
+                None => return,
+            }
+        } else {
+            None
+        };
+        let shared = Shared { events, console };
 
         let mut services: Vec<Running<'_>> = Vec::new();
-        for config in configs {
-            let Some(file) = initrd.find(config.name) else {
-                println!("svcmgr: {}: not in the initrd; skipped", config.name);
+        for (i, config) in configs.into_iter().enumerate() {
+            let Some(file) = initrd.find(config.binary) else {
+                println!(
+                    "svcmgr: {}: {} is not in the initrd; skipped",
+                    config.name, config.binary
+                );
                 continue;
             };
             // The provenance record: which exact program runs as this service.
@@ -106,17 +128,28 @@ mod service_manager {
                 file.data.len(),
                 Hex(&file.hash)
             );
-            services.push(Running {
+            let mut s = Running {
                 config,
                 image: file.data,
                 hash: file.hash,
+                badge: i as u64 + 1,
+                ports: None,
+                irq: None,
                 child: None,
                 restarts: 0,
                 killed: false,
-            });
+            };
+            if devices(&mut s, &mut slots) {
+                services.push(s);
+            }
+        }
+        // Announce every service before starting any: once the console is up, services' lines
+        // go through it while ours still go straight to the UART, and the two would interleave.
+        for s in &services {
+            announce(s);
         }
         for s in &mut services {
-            start(s, events, &mut slots);
+            launch(s, &shared, &mut slots);
         }
 
         loop {
@@ -125,14 +158,111 @@ mod service_manager {
                 return;
             }
             for s in &mut services {
-                supervise(s, events, &mut slots);
+                supervise(s, &shared, &mut slots);
             }
         }
     }
 
+    /// Creates a kernel object on `svcmgr`'s own budget in a fresh slot.
+    fn create(slots: &mut SlotAllocator, ty: ObjectType) -> Option<u64> {
+        let slot = slots.allocate()?;
+        match sys::budget_create(init::ROOT_BUDGET, ty, slot, 0, 0) {
+            Ok(_) => Some(slot),
+            Err(e) => {
+                println!("svcmgr: cannot create its {ty:?}: {e:?}");
+                slots.free(slot);
+                None
+            }
+        }
+    }
+
+    /// Creates the device capabilities a service's configuration asks for, from the
+    /// IRQ-control capability `init` granted. They are kept for the service's later runs.
+    /// Returns false (and logs why) if the service cannot get them.
+    fn devices(s: &mut Running<'_>, slots: &mut SlotAllocator) -> bool {
+        if let Some((base, count)) = s.config.ports {
+            let Some(slot) = slots.allocate() else {
+                return false;
+            };
+            match sys::io_port_get(DEVICE_CONTROL_SLOT, u64::from(base), u64::from(count), slot) {
+                Ok(_) => s.ports = Some(slot),
+                Err(e) => {
+                    println!(
+                        "svcmgr: {}: ports {base:#x}:{count} refused ({e:?}); skipped",
+                        s.config.name
+                    );
+                    slots.free(slot);
+                    return false;
+                }
+            }
+        }
+        if let Some(gsi) = s.config.irq {
+            let Some(slot) = slots.allocate() else {
+                return false;
+            };
+            match sys::irq_control_get(DEVICE_CONTROL_SLOT, u64::from(gsi), slot) {
+                Ok(_) => s.irq = Some(slot),
+                Err(e) => {
+                    println!(
+                        "svcmgr: {}: irq {gsi} refused ({e:?}); skipped",
+                        s.config.name
+                    );
+                    slots.free(slot);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// The capabilities one run of a service gets, at the slots `lib.rs` documents.
+    fn grants_for(s: &Running<'_>, shared: &Shared) -> Vec<Grant> {
+        let mut grants = alloc::vec![Grant {
+            slot: shared.events,
+            to: READY_SLOT,
+            rights: Rights::WRITE,
+            badge: 0,
+        }];
+        if let Some(console) = shared.console {
+            match s.config.console {
+                // The server's copy stays unbadged: it tells its clients apart by their badges.
+                ConsoleRole::Server => grants.push(Grant {
+                    slot: console,
+                    to: CONSOLE_SLOT,
+                    rights: Rights::READ | Rights::WRITE,
+                    badge: 0,
+                }),
+                ConsoleRole::Client => grants.push(Grant {
+                    slot: console,
+                    to: CONSOLE_SLOT,
+                    rights: Rights::WRITE,
+                    badge: s.badge,
+                }),
+                ConsoleRole::None => {}
+            }
+        }
+        if let Some(ports) = s.ports {
+            grants.push(Grant {
+                slot: ports,
+                to: PORTS_SLOT,
+                rights: Rights::READ | Rights::WRITE,
+                badge: 0,
+            });
+        }
+        if let Some(irq) = s.irq {
+            grants.push(Grant {
+                slot: irq,
+                to: IRQ_SLOT,
+                rights: Rights::WRITE,
+                badge: 0,
+            });
+        }
+        grants
+    }
+
     /// Checks one service after a wake-up: restarts it if it ended, or runs the `kill-once`
     /// test hook if it is up.
-    fn supervise(s: &mut Running<'_>, events: u64, slots: &mut SlotAllocator) {
+    fn supervise(s: &mut Running<'_>, shared: &Shared, slots: &mut SlotAllocator) {
         let Some(child) = s.child else {
             return;
         };
@@ -141,20 +271,28 @@ mod service_manager {
             Ok(_) => None,
             // The thread object is gone: the service destroyed its own thread (exited) or
             // someone holding its capability destroyed it.
-            Err(_) => Some(carv_abi::thread_exit::DESTROYED),
+            Err(_) => Some(thread_exit::DESTROYED),
         };
         match ended {
             Some(exit) => {
-                println!(
-                    "svcmgr: {} {} (run {})",
-                    s.config.name,
-                    svcmgr::exit_reason(exit),
-                    s.restarts + 1
-                );
+                // A one-shot service that ended on its own is simply done; say nothing, since
+                // other services may be writing to the console right now.
+                let quiet = !s.config.restart && exit != thread_exit::FAULTED;
+                if !quiet {
+                    println!(
+                        "svcmgr: {} {} (run {})",
+                        s.config.name,
+                        svcmgr::exit_reason(exit),
+                        s.restarts + 1
+                    );
+                }
                 if let Err(e) = child.reclaim(&mut SysKernel, slots) {
                     println!("svcmgr: {}: reclaiming failed: {e:?}", s.config.name);
                 }
                 s.child = None;
+                if !s.config.restart {
+                    return;
+                }
                 match svcmgr::decide(s.restarts) {
                     Decision::Restart(n) => {
                         s.restarts = n;
@@ -163,7 +301,8 @@ mod service_manager {
                             s.config.name,
                             svcmgr::MAX_RESTARTS
                         );
-                        start(s, events, slots);
+                        announce(s);
+                        launch(s, shared, slots);
                     }
                     Decision::GiveUp => println!(
                         "svcmgr: {} restarted {} times; giving up",
@@ -183,30 +322,27 @@ mod service_manager {
         }
     }
 
-    /// Starts one run of a service (`spawn` waits out the CPU a just-reclaimed run gives back
-    /// only at the next period; see `carv_rt::spawn::BUDGET_RETRIES`). The log line
-    /// comes first: once started, the service prints too, and until the console service (P3.4)
-    /// two programs' `debug_putc` output interleaves byte by byte.
-    fn start(s: &mut Running<'_>, events: u64, slots: &mut SlotAllocator) {
-        let grants = [Grant {
-            slot: events,
-            rights: Rights::WRITE,
-        }];
-        let spec = Spec {
-            grants: &grants,
-            arg: u64::from(s.restarts) + 1,
-            exit_notification: Some(events),
-            ..Spec::new(s.image, s.config.cpu_ns, s.config.memory_bytes)
-        };
-        debug_assert_eq!(READY_SLOT, init::FIRST_FREE);
+    /// Logs the start of a service's next run.
+    fn announce(s: &Running<'_>) {
         println!(
             "svcmgr: starting {} (run {}, blake3 {}…)",
             s.config.name,
             s.restarts + 1,
             Hex(&s.hash[..8])
         );
-        let result = spawn::spawn(&mut SysKernel, init::ROOT_BUDGET, slots, &spec);
-        match result {
+    }
+
+    /// Starts one run of a service (`spawn` waits out the CPU a just-reclaimed run gives back
+    /// only at the next period; see `carv_rt::spawn::BUDGET_RETRIES`).
+    fn launch(s: &mut Running<'_>, shared: &Shared, slots: &mut SlotAllocator) {
+        let grants = grants_for(s, shared);
+        let spec = Spec {
+            grants: &grants,
+            arg: s.config.arg.unwrap_or(u64::from(s.restarts) + 1),
+            exit_notification: Some(shared.events),
+            ..Spec::new(s.image, s.config.cpu_ns, s.config.memory_bytes)
+        };
+        match spawn::spawn(&mut SysKernel, init::ROOT_BUDGET, slots, &spec) {
             Ok(child) => s.child = Some(child),
             Err(e) => println!("svcmgr: starting {} failed: {e:?}", s.config.name),
         }

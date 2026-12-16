@@ -1,0 +1,12 @@
+[package]
+name = "chatter"
+description = "Console test client for CarvOS: two copies write interleaved lines through cons"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[target.'cfg(target_os = "none")'.dependencies]
+carv-rt = { path = "../../crates/carv-rt" }

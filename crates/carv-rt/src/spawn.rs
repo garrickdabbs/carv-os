@@ -8,7 +8,7 @@
 //! - its own CSpace, laid out like the root task's: slot [`carv_abi::init::ROOT_BUDGET`] its
 //!   budget, [`carv_abi::init::THREAD`] its thread, [`carv_abi::init::ADDRESS_SPACE`] its address
 //!   space, slot 3 empty, and from [`carv_abi::init::FIRST_FREE`] on the capabilities the parent
-//!   [`Grant`]s, in order — and nothing else (no ambient authority);
+//!   [`Grant`]s, each in the slot the grant names — and nothing else (no ambient authority);
 //! - one thread, started at the image's entry point with the parent's `arg` in `rdi`, which
 //!   `carv-rt` programs read with `runtime::start_arg`.
 //!
@@ -39,8 +39,16 @@ pub trait Kernel {
     fn map(&mut self, space: u64, va: u64, flags: u64) -> Result<()>;
     /// `ADDRESS_SPACE_WRITE`: at most [`WRITE_MAX_BYTES`] bytes to mapped pages at `va`.
     fn write(&mut self, space: u64, va: u64, bytes: &[u8]) -> Result<()>;
-    /// `CSPACE_COPY`: the caller's slot `from` into slot `to` of the CSpace in slot `cspace`.
-    fn copy_cap(&mut self, cspace: u64, from: u64, to: u64, rights: Rights) -> Result<()>;
+    /// `CSPACE_COPY`: the caller's slot `from` into slot `to` of the CSpace in slot `cspace`,
+    /// with `badge` (0 keeps the source's).
+    fn copy_cap(
+        &mut self,
+        cspace: u64,
+        from: u64,
+        to: u64,
+        rights: Rights,
+        badge: u64,
+    ) -> Result<()>;
     /// `THREAD_BIND_CSPACE`.
     fn bind_cspace(&mut self, thread: u64, cspace: u64) -> Result<()>;
     /// `THREAD_BIND_EXIT`.
@@ -67,8 +75,13 @@ pub const BUDGET_RETRIES: u32 = 100_000;
 pub struct Grant {
     /// The parent's slot (its capability needs `GRANT`).
     pub slot: u64,
+    /// The child's slot, at least [`init::FIRST_FREE`].
+    pub to: u64,
     /// Rights the child's copy gets, a subset of the parent's.
     pub rights: Rights,
+    /// Badge stamped on the child's copy (0 keeps the parent's; nonzero needs an unbadged
+    /// source), so a server can tell its clients apart.
+    pub badge: u64,
 }
 
 /// Extra memory to place in the child: `bytes` copied to page-aligned `va`, read-only unless
@@ -95,7 +108,7 @@ pub struct Spec<'a> {
     pub memory_bytes: u64,
     /// Slots in the child's CSpace (0: [`carv_abi::cspace::DEFAULT_SLOTS`]).
     pub cspace_slots: u64,
-    /// Capabilities installed from [`init::FIRST_FREE`] on, in order.
+    /// Capabilities installed in the child's CSpace.
     pub grants: &'a [Grant],
     /// Extra memory regions.
     pub regions: &'a [Region<'a>],
@@ -129,8 +142,8 @@ pub enum SpawnError {
     Elf(carv_elf::Error),
     /// A region is not page aligned or lies outside user memory.
     BadRegion,
-    /// Too many grants for the child's CSpace.
-    TooManyGrants,
+    /// A grant names a slot outside `FIRST_FREE..` the child's CSpace size.
+    BadGrant,
     /// The parent has no free slots for the child's objects.
     NoSlots,
     /// A kernel call failed.
@@ -184,8 +197,12 @@ pub fn spawn<K: Kernel>(
         0 => carv_abi::cspace::DEFAULT_SLOTS,
         n => n,
     };
-    if spec.grants.len() as u64 > cspace_slots.saturating_sub(init::FIRST_FREE) {
-        return Err(SpawnError::TooManyGrants);
+    if spec
+        .grants
+        .iter()
+        .any(|g| g.to < init::FIRST_FREE || g.to >= cspace_slots)
+    {
+        return Err(SpawnError::BadGrant);
     }
     for r in spec.regions {
         let end = r.va.checked_add(r.bytes.len() as u64);
@@ -292,10 +309,10 @@ fn build<K: Kernel>(
         (child.space, init::ADDRESS_SPACE),
     ];
     for (from, to) in own {
-        k.copy_cap(child.cspace, from, to, Rights::ALL)?;
+        k.copy_cap(child.cspace, from, to, Rights::ALL, 0)?;
     }
-    for (i, g) in spec.grants.iter().enumerate() {
-        k.copy_cap(child.cspace, g.slot, init::FIRST_FREE + i as u64, g.rights)?;
+    for g in spec.grants {
+        k.copy_cap(child.cspace, g.slot, g.to, g.rights, g.badge)?;
     }
     k.bind_cspace(child.thread, child.cspace)?;
     if let Some(n) = spec.exit_notification {
@@ -375,8 +392,15 @@ impl Kernel for SysKernel {
     fn write(&mut self, space: u64, va: u64, bytes: &[u8]) -> Result<()> {
         crate::sys::address_space_write(space, va, bytes)
     }
-    fn copy_cap(&mut self, cspace: u64, from: u64, to: u64, rights: Rights) -> Result<()> {
-        crate::sys::cspace_copy(cspace, from, to, rights)
+    fn copy_cap(
+        &mut self,
+        cspace: u64,
+        from: u64,
+        to: u64,
+        rights: Rights,
+        badge: u64,
+    ) -> Result<()> {
+        crate::sys::cspace_copy(cspace, from, to, rights, badge)
     }
     fn bind_cspace(&mut self, thread: u64, cspace: u64) -> Result<()> {
         crate::sys::thread_bind_cspace(thread, cspace)
@@ -406,7 +430,7 @@ mod tests {
         Create(u64, ObjectType, u64, u64, u64),
         Map(u64, u64, u64),
         Write(u64, u64, usize),
-        Copy(u64, u64, u64, u8),
+        Copy(u64, u64, u64, u8, u64),
         BindCSpace(u64, u64),
         BindExit(u64, u64),
         Start(u64, u64, u64, u64, u64),
@@ -452,8 +476,8 @@ mod tests {
             assert!(bytes.len() as u64 <= WRITE_MAX_BYTES);
             self.record(Call::Write(s, va, bytes.len()))
         }
-        fn copy_cap(&mut self, c: u64, from: u64, to: u64, r: Rights) -> Result<()> {
-            self.record(Call::Copy(c, from, to, r.bits()))
+        fn copy_cap(&mut self, c: u64, from: u64, to: u64, r: Rights, b: u64) -> Result<()> {
+            self.record(Call::Copy(c, from, to, r.bits(), b))
         }
         fn bind_cspace(&mut self, t: u64, c: u64) -> Result<()> {
             self.record(Call::BindCSpace(t, c))
@@ -505,7 +529,9 @@ mod tests {
         }];
         let grants = [Grant {
             slot: 9,
+            to: 6,
             rights: Rights::WRITE,
+            badge: 77,
         }];
         let spec = Spec {
             grants: &grants,
@@ -545,10 +571,10 @@ mod tests {
             Call::Map(12, 0x2000_1000, 0),
             Call::Write(12, 0x2000_0000, 4096),
             Call::Write(12, 0x2000_1000, 5000 - 4096),
-            Call::Copy(13, 10, init::ROOT_BUDGET, Rights::ALL.bits()),
-            Call::Copy(13, 11, init::THREAD, Rights::ALL.bits()),
-            Call::Copy(13, 12, init::ADDRESS_SPACE, Rights::ALL.bits()),
-            Call::Copy(13, 9, init::FIRST_FREE, Rights::WRITE.bits()),
+            Call::Copy(13, 10, init::ROOT_BUDGET, Rights::ALL.bits(), 0),
+            Call::Copy(13, 11, init::THREAD, Rights::ALL.bits(), 0),
+            Call::Copy(13, 12, init::ADDRESS_SPACE, Rights::ALL.bits(), 0),
+            Call::Copy(13, 9, 6, Rights::WRITE.bits(), 77),
             Call::BindCSpace(11, 13),
             Call::BindExit(11, 8),
             Call::Start(11, 0x40_0010, top - 8, 42, 12),
@@ -636,19 +662,24 @@ mod tests {
             spawn(&mut k, 0, &mut slots, &unaligned),
             Err(SpawnError::BadRegion)
         );
-        let grants = [Grant {
-            slot: 1,
-            rights: Rights::READ,
-        }; 2];
-        let crowded = Spec {
-            grants: &grants,
-            cspace_slots: 5,
-            ..Spec::new(&image, 0, 0)
-        };
-        assert_eq!(
-            spawn(&mut k, 0, &mut slots, &crowded),
-            Err(SpawnError::TooManyGrants)
-        );
+        for to in [init::THREAD, 5] {
+            let grants = [Grant {
+                slot: 1,
+                to,
+                rights: Rights::READ,
+                badge: 0,
+            }];
+            let bad = Spec {
+                grants: &grants,
+                cspace_slots: 5,
+                ..Spec::new(&image, 0, 0)
+            };
+            assert_eq!(
+                spawn(&mut k, 0, &mut slots, &bad),
+                Err(SpawnError::BadGrant),
+                "slot {to}"
+            );
+        }
         let mut few = SlotAllocator::new(4, 3);
         assert_eq!(
             spawn(&mut k, 0, &mut few, &Spec::new(&image, 0, 0)),

@@ -94,6 +94,24 @@ pub const fn object_bytes(ty: ObjectType) -> u64 {
         ObjectType::Reply => REPLY_BYTES,
         ObjectType::Irq | ObjectType::IrqControl => IRQ_BYTES,
         ObjectType::CSpace => cspace_bytes(carv_abi::cspace::DEFAULT_SLOTS),
+        ObjectType::IoPort => IRQ_BYTES,
+    }
+}
+
+/// A range of x86 I/O ports a capability holder may read and write (ADR-0005).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoPortRange {
+    /// First port.
+    pub base: u16,
+    /// Number of ports.
+    pub count: u16,
+}
+
+impl IoPortRange {
+    /// Whether the two ranges share a port.
+    pub const fn overlaps(self, other: Self) -> bool {
+        (self.base as u32) < other.base as u32 + other.count as u32
+            && (other.base as u32) < self.base as u32 + self.count as u32
     }
 }
 
@@ -152,6 +170,8 @@ pub enum Object {
     IrqControl,
     /// A capability table threads can run in; the table itself lives in [`Kernel::caps`].
     CSpace(SpaceId),
+    /// A range of I/O ports.
+    IoPort(IoPortRange),
 }
 
 impl Object {
@@ -168,6 +188,7 @@ impl Object {
             Self::Irq(_) => ObjectType::Irq,
             Self::IrqControl => ObjectType::IrqControl,
             Self::CSpace(_) => ObjectType::CSpace,
+            Self::IoPort(_) => ObjectType::IoPort,
         }
     }
 }
@@ -322,7 +343,8 @@ impl ObjectRegistry {
             | ObjectType::Budget
             | ObjectType::Irq
             | ObjectType::IrqControl
-            | ObjectType::CSpace => {
+            | ObjectType::CSpace
+            | ObjectType::IoPort => {
                 self.credit(payer, bytes);
                 return Err(ObjectError::InvalidMethod);
             }

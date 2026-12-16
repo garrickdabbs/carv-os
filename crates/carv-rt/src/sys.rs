@@ -233,12 +233,13 @@ pub fn address_space_write(space: u64, va: u64, bytes: &[u8]) -> Result<()> {
 
 /// `CSPACE_COPY`: copies the capability in the caller's slot `from` into the empty slot `to` of
 /// the CSpace in slot `cspace`, with `rights` (a subset of the source's; the source needs
-/// `GRANT`). The copy is a child of the source, so revoking the source removes it (ADR-0004).
-pub fn cspace_copy(cspace: u64, from: u64, to: u64, rights: Rights) -> Result<()> {
+/// `GRANT`) and `badge` (0 keeps the source's; ADR-0005). The copy is a child of the source, so
+/// revoking the source removes it (ADR-0004).
+pub fn cspace_copy(cspace: u64, from: u64, to: u64, rights: Rights, badge: u64) -> Result<()> {
     invoke(
         cspace,
         method::CSPACE_COPY,
-        [from, to, u64::from(rights.bits()), 0],
+        [from, to, u64::from(rights.bits()), badge],
     )
     .map(|_| ())
 }
@@ -274,4 +275,22 @@ pub fn thread_read(thread: u64) -> Result<ThreadStatus> {
 /// (ADR-0004).
 pub fn budget_reclaim(budget: u64) -> Result<()> {
     invoke(budget, method::BUDGET_RECLAIM, [0; 4]).map(|_| ())
+}
+
+/// `IO_PORT_GET`: creates an IoPort capability for `count` ports from `base` in the empty slot
+/// `dest`, through the IRQ-control capability `control` (ADR-0005). Returns the slot.
+pub fn io_port_get(control: u64, base: u64, count: u64, dest: u64) -> Result<u64> {
+    invoke(control, method::IO_PORT_GET, [base, count, dest, 0]).map(|(slot, _)| slot)
+}
+
+/// `IO_PORT_IN`: reads `width` (1, 2 or 4) bytes from the port at `offset` of the range in slot
+/// `port` (ADR-0005).
+pub fn io_port_in(port: u64, offset: u64, width: u64) -> Result<u64> {
+    invoke(port, method::IO_PORT_IN, [offset, width, 0, 0]).map(|(value, _)| value)
+}
+
+/// `IO_PORT_OUT`: writes `width` (1, 2 or 4) bytes of `value` to the port at `offset` of the
+/// range in slot `port` (ADR-0005).
+pub fn io_port_out(port: u64, offset: u64, width: u64, value: u64) -> Result<()> {
+    invoke(port, method::IO_PORT_OUT, [offset, width, value, 0]).map(|_| ())
 }

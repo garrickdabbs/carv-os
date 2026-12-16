@@ -790,22 +790,22 @@ fn cspace_objects_are_charged_and_take_granted_copies() {
         k.caps.insert(source, 0, n, Rights::ALL, 0).unwrap();
         k.caps.insert(source, 1, n, Rights::WRITE, 0).unwrap();
         assert_eq!(
-            syscalls::cspace_copy(k, source, 0, c, 3, Rights::WRITE),
+            syscalls::cspace_copy(k, source, 0, c, 3, Rights::WRITE, 0),
             Ok(())
         );
         assert_eq!(k.caps.get(target, 3).unwrap().rights(), Rights::WRITE);
         assert_eq!(
-            syscalls::cspace_copy(k, source, 1, c, 4, Rights::WRITE),
+            syscalls::cspace_copy(k, source, 1, c, 4, Rights::WRITE, 0),
             Err(Error::PermissionDenied),
             "the source needs GRANT"
         );
         assert_eq!(
-            syscalls::cspace_copy(k, source, 0, c, 3, Rights::READ),
+            syscalls::cspace_copy(k, source, 0, c, 3, Rights::READ, 0),
             Err(Error::InvalidArgument),
             "occupied destination"
         );
         assert_eq!(
-            syscalls::cspace_copy(k, source, 0, c, 8, Rights::READ),
+            syscalls::cspace_copy(k, source, 0, c, 8, Rights::READ, 0),
             Err(Error::InvalidArgument),
             "destination out of range"
         );
@@ -945,4 +945,69 @@ fn the_root_budget_cannot_be_reclaimed() {
         );
         assert_eq!(k.objects.ids().count(), live, "nothing was destroyed");
     });
+}
+
+#[test_case]
+fn cspace_copy_stamps_badges_on_unbadged_sources_only() {
+    let b = budget(1);
+    objects::with(|k| {
+        let c = syscalls::create_cspace(k, b, 4).unwrap();
+        let Some(Object::CSpace(target)) = k.objects.get(c) else {
+            panic!("not a cspace");
+        };
+        let target = *target;
+        let ep = k.objects.create(ObjectType::Endpoint, b).unwrap();
+        let source = k.caps.create_space(2);
+        k.caps.insert(source, 0, ep, Rights::ALL, 0).unwrap();
+        k.caps.insert(source, 1, ep, Rights::ALL, 7).unwrap();
+        syscalls::cspace_copy(k, source, 0, c, 0, Rights::WRITE, 42).unwrap();
+        assert_eq!(k.caps.get(target, 0).unwrap().badge(), 42);
+        assert_eq!(
+            syscalls::cspace_copy(k, source, 1, c, 1, Rights::WRITE, 43),
+            Err(Error::PermissionDenied),
+            "a badged capability cannot be re-badged"
+        );
+        syscalls::destroy_object(k, c).unwrap();
+        k.caps.destroy_space(source).unwrap();
+    });
+    reclaim(b);
+}
+
+#[test_case]
+fn io_port_objects_are_exclusive_and_bounded() {
+    let b = budget(1);
+    objects::with(|k| {
+        // The PIT is the kernel's; COM2's scratch register (0x2FF) is free to hand out.
+        assert_eq!(
+            syscalls::create_io_port(k, b, 0x40, 4),
+            Err(Error::PermissionDenied)
+        );
+        assert_eq!(
+            syscalls::create_io_port(k, b, 0x3E, 4),
+            Err(Error::PermissionDenied),
+            "overlapping a kernel range"
+        );
+        assert_eq!(
+            syscalls::create_io_port(k, b, 0x2F8, 0),
+            Err(Error::InvalidArgument)
+        );
+        assert_eq!(
+            syscalls::create_io_port(k, b, 0xFFFF, 2),
+            Err(Error::InvalidArgument)
+        );
+        let p = syscalls::create_io_port(k, b, 0x2F8, 8).expect("COM2");
+        assert_eq!(
+            syscalls::create_io_port(k, b, 0x2FC, 1),
+            Err(Error::InvalidOperation),
+            "a port belongs to one object"
+        );
+        assert_eq!(
+            k.objects.charge_of(p),
+            Some((b, objects::object_bytes(ObjectType::IoPort)))
+        );
+        syscalls::destroy_object(k, p).unwrap();
+        let again = syscalls::create_io_port(k, b, 0x2FC, 1).expect("freed by destroy");
+        syscalls::destroy_object(k, again).unwrap();
+    });
+    reclaim(b);
 }

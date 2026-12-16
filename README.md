@@ -40,18 +40,21 @@ capability-protected kernel object registry. Kernel allocations are charged to b
 preemptive scheduler enforces CPU budgets; blocking IPC transfers badges and revocable
 capabilities; and I/O APIC interrupts can signal user-space Notifications. The kernel then loads
 `userland/init` from a Limine module into a fresh address space and runs it in ring 3 with its root
-CSpace. Forty-two in-kernel tests and nine boot scenarios (UEFI, BIOS, `hello`, `restart`, panic, double fault, page
+CSpace. Forty-four in-kernel tests and ten boot scenarios (UEFI, BIOS, `hello`, `restart`, `console`, panic, double fault, page
 fault, stack overflow, heap exhaustion) run on every PR.
 
 User space is built on `carv-rt` (P3.1): `_start`, one wrapper per syscall, a heap that grows by mapping
 frames charged to the program's budget, panic → exit, and `println!` (to `debug_putc` until a console
 capability is installed), plus typed IPC helpers (P3.2) and `spawn` (P3.3). `init` creates an
 endpoint via `invoke`, then starts the service manager `svcmgr` from the initrd; `svcmgr` checks the
-BLAKE3 hash of each service binary, starts the services `svcmgr.conf` lists (today a stand-in `cons`),
-each on its own budget with its own CSpace, and restarts a service whose thread ends. `userland/hello`
+BLAKE3 hash of each service binary, starts the services `svcmgr.conf` lists, each on its own budget with its own CSpace,
+and restarts a service whose thread ends. The console service `cons` (P3.4) owns COM1 through an
+I/O port capability: each client gets its own badged console capability, `cons` writes each
+client's output a whole line at a time, and serial input goes through a line discipline (echo,
+backspace, ^U). `userland/hello`
 is a hello-world built separately from the kernel, which the `hello` boot scenario runs as the root
-task. There is no console service, filesystem, shell or device driver yet. Phase 3 is under way (epic
-[#66](https://github.com/garrickdabbs/carv-os/issues/66), 2/4 tasks complete, P3.3 in review; scheduled for the
+task. There is no filesystem, shell or device driver yet. Phase 3 is under way (epic
+[#66](https://github.com/garrickdabbs/carv-os/issues/66), 2/4 tasks complete, P3.3 and P3.4 in review; scheduled for the
 project board's Iteration 3 beginning 2026-10-24). Progress is tracked in
 [`docs/PLAN.md` §11](docs/PLAN.md#11-status-tracker),
 [`CHANGELOG.md`](CHANGELOG.md), and the
@@ -118,12 +121,12 @@ Everything goes through `cargo xtask` (a small Rust program in [`xtask/`](xtask/
 
 | Command | What it does |
 |---|---|
-| `cargo xtask build [--release]` | Build the `chisel` kernel for `x86_64-unknown-none` and verify it is linked in the higher half, then build the ring-3 programs `userland/init` and `userland/hello` and the services `services/svcmgr` and `services/cons` into `target/userland/` (every ISO ships `init` as the Limine module `boot():/boot/init`, and the services plus `svcmgr.conf` packed into `boot():/boot/initrd`). |
+| `cargo xtask build [--release]` | Build the `chisel` kernel for `x86_64-unknown-none` and verify it is linked in the higher half, then build the ring-3 programs `userland/init`, `userland/hello` and `userland/chatter` and the services `services/svcmgr` and `services/cons` into `target/userland/` (every ISO ships `init` as the Limine module `boot():/boot/init`, and the services plus `svcmgr.conf` packed into `boot():/boot/initrd`). |
 | `cargo xtask image [--release]` | Build a bootable ISO (`target/carv-os.iso`, UEFI + BIOS) and a blank 64 MiB virtio disk (`target/data.img`). `--release` strips debuginfo from the kernel and init copies inside the ISO; the unstripped ELFs stay in `target/`. |
 | `cargo xtask limine` | Fetch and verify the pinned Limine bootloader files (done automatically by `image`). |
 | `cargo xtask run [flags]` | Build the image and boot it in QEMU with the serial console on your terminal. `--iso PATH` boots an existing image (e.g. a release) instead. |
 | `cargo xtask test [--host] [--kernel] [--integration] [--release] [--timeout SECS]` | **The one command every PR must pass**: host unit tests, the in-kernel test binary booted in QEMU, and the boot smoke scenarios. No selector runs all three. |
-| `cargo xtask smoke [--release] [--timeout SECS] [--iso PATH]` | Boot the image under UEFI and BIOS (checking that `init` starts `svcmgr` and `svcmgr` starts `cons`), with `hello` as the root task, with a `svcmgr.conf` that kills `cons` once to check it is restarted (`restart`), then with a deliberate panic, double fault, page fault, stack overflow and heap exhaustion, and check the serial output (also part of `test`). With `--iso`, boots that image and skips the scenarios that need their own command line, root task or services. |
+| `cargo xtask smoke [--release] [--timeout SECS] [--iso PATH]` | Boot the image under UEFI and BIOS (checking that `init` starts `svcmgr` and `svcmgr` starts `cons`), with `hello` as the root task, with a `svcmgr.conf` that kills `cons` once to check it is restarted (`restart`), with two `chatter` clients writing through `cons` at once while a line is typed on the serial port (`console`; every line must arrive whole), then with a deliberate panic, double fault, page fault, stack overflow and heap exhaustion, and check the serial output (also part of `test`). With `--iso`, boots that image and skips the scenarios that need their own command line, root task or services. |
 | `cargo xtask release-check [--tag vX.Y.Z]` | Gate used by the release workflow: tag ↔ `[workspace.package] version` ↔ `CHANGELOG.md` section. |
 | `cargo xtask docs-gate [--base REF]` | Fail if code changed without matching documentation changes (see [Contributing](#contributing)). |
 | `cargo xtask perf [--runs N]` | Measure release-kernel and ISO size and boot timings (median of N boots) against budgets; report in `target/perf/report.md`. |
@@ -169,7 +172,7 @@ cargo xtask perf                                                        # size a
 cargo fmt --all --check
 cargo clippy --workspace --exclude chisel --all-targets -- -D warnings  # host crates
 cargo clippy -p chisel --target x86_64-unknown-none -- -D warnings      # kernel
-cargo clippy -p carv-rt -p init -p hello -p svcmgr -p cons --target x86_64-unknown-none -- -D warnings  # user space
+cargo clippy -p carv-rt -p init -p hello -p svcmgr -p cons -p chatter --target x86_64-unknown-none -- -D warnings  # user space
 cargo deny check                                                        # advisories, licenses, sources
 cargo audit --deny warnings                                             # fresh RustSec database (cargo install cargo-audit)
 ```
@@ -227,9 +230,10 @@ crates/          pure, host-testable libraries: carv-frames (bitmap frame alloca
                    (user-space runtime: `_start`, syscalls, heap, `println!`, IPC helpers, `spawn`;
                    hardware parts target-gated, P3.1–P3.3)
 services/svcmgr/ service manager: starts services from the initrd, records hashes, restarts (P3.3)
-services/cons/   console service (P3.3 stand-in; the console itself is P3.4)
+services/cons/   console service: COM1 output per client, serial input line discipline (P3.4)
 userland/init/   minimal ring-3 root task loaded as boot():/boot/init (P2.9), built on carv-rt
 userland/hello/  hello-world ring-3 program on carv-rt (P3.1); the `hello` smoke scenario boots it as the root task
+userland/chatter/ console test client (P3.4), run twice by the `console` smoke scenario
 xtask/           cargo xtask: build, limine, image, run, smoke, test, perf, docs-gate, release-check, help
 docs/PLAN.md     design, roadmap with task IDs, GitHub infrastructure, status
 docs/abi.md      syscall and IPC ABI (v1, ADR-0002 plus the accepted ADR-0003 and proposed ADR-0004 addenda)

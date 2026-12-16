@@ -124,7 +124,7 @@ the table and every capability in it.
 | Method | Name | Object | Effect |
 |---:|---|---|---|
 | 9 | `ADDRESS_SPACE_WRITE` | AddressSpace | copies `a2` ≤ 4096 bytes from the caller's memory at `a1` to `a0`, whose pages must be mapped (any permissions); refused (`InvalidOperation`) while a started thread runs in the address space (`WRITE`) |
-| 10 | `CSPACE_COPY` | CSpace | copies the caller's slot `a0` into this CSpace's empty slot `a1` with rights `a2` ⊆ the source's, as a child of the source; the source needs `GRANT`; `a3` must be 0 (`WRITE`) |
+| 10 | `CSPACE_COPY` | CSpace | copies the caller's slot `a0` into this CSpace's empty slot `a1` with rights `a2` ⊆ the source's, as a child of the source; the source needs `GRANT`; `a3` must be 0 (ADR-0005: `a3` is the badge) (`WRITE`) |
 | 11 | `THREAD_BIND_CSPACE` | Thread | the unstarted thread runs in the CSpace in slot `a0` once `THREAD_START`ed (`WRITE` on both) |
 | 12 | `THREAD_BIND_EXIT` | Thread | signals the notification in slot `a0` once when the thread ends, for any reason; at once if it already has (`WRITE` on both) |
 | 13 | `THREAD_READ` | Thread | `rdx` = state (0 inactive, 1 alive, 2 dead), `rsi` = exit (0 none, 1 destroyed, 2 faulted) (`READ`) |
@@ -134,6 +134,24 @@ the table and every capability in it.
 non-executable copy into `init` at `0x2000_0000` (at most 512 MiB; charged to the root budget) and
 starts `init` with its length in `rdi` (0 when there is none). Its format is user-space convention
 (`crates/carv-initrd`), not kernel ABI.
+
+## Addendum: I/O port capabilities and badged copies (ADR-0005)
+
+Additive, like ADR-0003 and ADR-0004.
+
+**Object type 11, `IoPort`:** a range of at most 64 I/O ports, charged like an `Irq`. A port
+belongs to one IoPort object at a time (`InvalidOperation` if claimed). Ports the kernel drives are refused (`PermissionDenied`):
+0x20–0x21, 0x40–0x43, 0x61, 0xa0–0xa1, 0xcf8–0xcff and 0xf4. COM1 (0x3f8) is not: the kernel's
+own log and `debug_putc` keep writing to it while a user-space console drives it too.
+
+| Method | Name | Object | Effect |
+|---:|---|---|---|
+| 15 | `IO_PORT_GET` | IrqControl | creates an IoPort capability for the `a1` ports from port `a0` in the caller's empty slot `a2`; `rdx` = the slot (`WRITE`) |
+| 16 | `IO_PORT_IN` | IoPort | `rdx` = the value read from the port at offset `a0` of the range, width `a1` ∈ {1, 2, 4} (`READ`) |
+| 17 | `IO_PORT_OUT` | IoPort | writes `a2` to the port at offset `a0` of the range, width `a1` ∈ {1, 2, 4} (`WRITE`) |
+
+**`CSPACE_COPY` badge:** `a3` is the copy's badge. 0 keeps the source's badge; a nonzero badge
+needs an unbadged source (`PermissionDenied` otherwise).
 
 ## Compatibility
 
