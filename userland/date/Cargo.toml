@@ -1,0 +1,14 @@
+[package]
+name = "date"
+description = "CarvOS `date`: asks timed for the wall-clock time and prints it (P4.4)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[target.'cfg(target_os = "none")'.dependencies]
+carv-rt = { path = "../../crates/carv-rt" }
+carv-rtc = { path = "../../crates/carv-rtc" }
+timed = { path = "../../services/timed" }

@@ -48,7 +48,8 @@ const INITRD_ISO_PATH: &str = "initrd";
 const USERLAND_PACKAGES: &[&str] = &[INIT_PACKAGE, "hello"];
 /// Programs packed into the initrd (P3.3): the services (`services/*`) and the test clients
 /// `chatter` (console, `userland/chatter`, P3.4) and `blkcheck` (block device,
-/// `userland/blkcheck`, P4.1) and `randcheck` (random numbers, `userland/randcheck`, P4.3).
+/// `userland/blkcheck`, P4.1), `randcheck` (random numbers, `userland/randcheck`, P4.3) and
+/// `date` (wall-clock time, `userland/date`, P4.4).
 /// `svcmgr` is started by `init` and starts the others as `svcmgr.conf` lists them.
 const SERVICE_PACKAGES: &[&str] = &[
     "svcmgr",
@@ -59,16 +60,20 @@ const SERVICE_PACKAGES: &[&str] = &[
     "netd",
     "randd",
     "randcheck",
+    "timed",
+    "date",
 ];
 /// The `svcmgr.conf` of every image except the smoke scenarios that need another: the console
 /// service on COM1 (ports 0x3f8-0x3ff, interrupt 4), the block device service on the
 /// virtio-blk data disk (P4.1), the network driver on virtio-net (P4.2) and the random number
-/// service on virtio-rng (P4.3).
+/// service on virtio-rng (P4.3) and the wall-clock time service on the CMOS RTC (ports
+/// 0x70-0x71, P4.4).
 const DEFAULT_SERVICES: &str = "# name  settings (see services/svcmgr/src/lib.rs)\n\
      cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk console\n\
      netd    memory=8M cpu=1ms pci=1af4:1041 console\n\
-     randd   memory=4M cpu=1ms pci=1af4:1044 serves=rand console\n";
+     randd   memory=4M cpu=1ms pci=1af4:1044 serves=rand console\n\
+     timed   memory=2M cpu=500us ports=0x70:2 serves=time console\n";
 /// The `blk` smoke scenario's `svcmgr.conf`: the default services and `blkcheck`.
 const BLK_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk console\n\
@@ -77,6 +82,10 @@ const BLK_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8
 const RAND_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      randd   memory=4M cpu=1ms pci=1af4:1044 serves=rand console\n\
      randcheck memory=1M cpu=500us uses=rand console restart=no\n";
+/// The `date` smoke scenario's `svcmgr.conf`: the console, `timed` and `date`.
+const DATE_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
+     timed   memory=2M cpu=500us ports=0x70:2 serves=time console\n\
+     date    memory=1M cpu=500us uses=time console restart=no\n";
 /// The `console` smoke scenario's `svcmgr.conf`: the console and two `chatter` clients.
 const CONSOLE_SERVICES: &str = "cons memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      chat1 binary=chatter arg=1 console restart=no\n\
@@ -933,7 +942,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 9 files",
+            "svcmgr: initrd holds 11 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
             "cons: console up (run 1)",
@@ -944,6 +953,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "netd: rx ARP reply 10.0.2.2 is at 52:55:0a:00:02:02",
             "svcmgr: randd: pci 1af4:1044@0 at ",
             "randd: virtio-rng up (run 1)",
+            "timed: rtc up (run 1): ",
         ],
         input: None,
         check: None,
@@ -966,7 +976,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 9 files",
+            "svcmgr: initrd holds 11 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
             "cons: console up (run 1)",
@@ -1066,6 +1076,18 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         ]),
     },
     Scenario {
+        name: "date",
+        bios: false,
+        cmdline: "",
+        root_task: INIT_PACKAGE,
+        services: DATE_SERVICES,
+        // `date: done` follows the time line, so the whole line is in the log once it appears.
+        expect: &["timed: rtc up (run 1): ", " UTC (unix ", "date: done"],
+        input: None,
+        check: Some(check_date),
+        reboot: None,
+    },
+    Scenario {
         name: "panic",
         bios: false,
         cmdline: "panic-test",
@@ -1135,6 +1157,33 @@ fn fresh_disk(path: &Path) -> Result<PathBuf, String> {
     f.set_len(DATA_IMG_BYTES)
         .map_err(|e| format!("sizing {}: {e}", path.display()))?;
     Ok(path.to_path_buf())
+}
+
+/// The `date` scenario's check (P4.4's acceptance criterion): the time `date` printed is
+/// within a minute of the host's clock. QEMU's RTC starts at the host's UTC time
+/// (`-rtc base=utc`, the default), and the log is checked within seconds of the boot.
+fn check_date(log: &str) -> Result<(), String> {
+    let line = log
+        .lines()
+        .find(|l| l.starts_with("date: ") && l.contains(" (unix "))
+        .ok_or("no `date: ... (unix N)` line")?;
+    let unix: i64 = line
+        .rsplit_once("(unix ")
+        .and_then(|(_, rest)| rest.trim_end().strip_suffix(')'))
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| format!("cannot parse the time in {line:?}"))?;
+    let host = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs() as i64;
+    if (host - unix).abs() <= 60 {
+        Ok(())
+    } else {
+        Err(format!(
+            "`date` said unix {unix}, the host says {host} ({}s apart)",
+            host - unix
+        ))
+    }
 }
 
 /// The `rand` scenario's check: each boot's 1 KiB sample has a digest, and the two differ (a
@@ -2029,7 +2078,7 @@ fn test(args: &[String]) -> Result<(), String> {
     }
     if opts.integration {
         results.push((
-            "boot smoke (UEFI, BIOS, hello, restart, console, blk, rand, panic, double fault, page fault, stack overflow, OOM)",
+            "boot smoke (UEFI, BIOS, hello, restart, console, blk, rand, date, panic, double fault, page fault, stack overflow, OOM)",
             run_smoke(opts.release, opts.timeout, None)
                 .map(|()| format!("{} scenarios passed", SMOKE_SCENARIOS.len())),
         ));

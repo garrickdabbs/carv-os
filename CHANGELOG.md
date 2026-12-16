@@ -19,6 +19,13 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P4.4: `timed`, the wall-clock time service, and `date` (#82). New pure crate `carv-rtc` reads
+  the CMOS real-time clock consistently (waits out updates, rereads until two reads agree),
+  decodes BCD/binary and 12/24-hour registers and converts dates to and from Unix time. `timed`
+  gets ports 0x70–0x71 (`svcmgr.conf`: `ports=0x70:2 serves=time`), reads the clock afresh for
+  every `NOW` request and runs in every image. `userland/date` prints
+  `date: YYYY-MM-DD HH:MM:SS UTC (unix N)`; the new `date` smoke scenario checks that it is
+  within a minute of the host's clock.
 - P4.3: `randd`, the random number service (#81). It drives virtio-rng through `carv-virtio`
   (`svcmgr.conf`: `pci=1af4:1044 serves=rand`) and answers `GET` requests of up to 48 bytes
   straight from the device (protocol in `services/randd/src/lib.rs`). It runs in every image;
