@@ -19,6 +19,15 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P4.2: `netd`, driver half — virtio-net receive and transmit (#80). `netd` opens the card
+  through `carv-virtio` (`svcmgr.conf`: `pci=1af4:1041`), reports its MAC, sends an ARP request
+  for QEMU's gateway 10.0.2.2 until it answers, logs received frames and answers ARP requests for
+  its static address 10.0.2.15 (pure Ethernet/ARP parsing in `services/netd/src/lib.rs`). It runs
+  in every image; the UEFI smoke scenario checks that the gateway's ARP reply arrives. Dev builds
+  compile `netd` at `opt-level = 2`, like `blake3`: unoptimized, the generic virtio-net driver
+  overflows a service's 16 KiB stack. `blkd`, `netd` and `blkcheck` now print through `cons`
+  (`console` in `svcmgr.conf`), which writes whole lines: printing byte by byte through the
+  kernel, several services starting at once garbled each other's lines.
 - P4.1: `blkd`, the virtio-blk block device service (#79). ADR-0006 (proposed) adds, without
   changing anything already assigned, a `PciDevice` object type (12) and `invoke` methods 18–25:
   `PCI_DEVICE_GET` on IRQ control (bridges refused, one object per function, BARs sized once),

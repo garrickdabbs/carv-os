@@ -271,7 +271,7 @@ carv-os/
 │   ├── cons/                  # serial console server: per-client output, input line discipline (P3.4)
 │   ├── blkd/                  # virtio-blk driver, sector read/write over shared frames (P4.1)
 │   ├── vstore/                # filesystem service over blkd
-│   ├── netd/                  # virtio-net + smoltcp
+│   ├── netd/                  # virtio-net RX/TX and ARP (P4.2 driver half); smoltcp in P8.1
 │   └── authd/                 # users, login, grants
 ├── userland/
 │   ├── init/                  # minimal root task, loaded from Limine and running in ring 3 (P2.9), built on carv-rt
@@ -335,7 +335,7 @@ locations (override with `CARV_OVMF_CODE`/`CARV_OVMF_VARS`) and falls back to `-
    the root-task ELF, the ADR-0004 methods `spawn` relies on (CSpace objects, writes into a
    stopped address space, exit notifications, reclaim), I/O ports (ADR-0005) and the ADR-0006
    PCI, DMA and shared-frame methods.
-3. **Boot smoke tests**: `cargo xtask smoke` boots UEFI, BIOS, `hello`, `restart` (svcmgr kills and
+3. **Boot smoke tests**: `cargo xtask smoke` boots UEFI (where `netd` must see QEMU's gateway answer its ARP request), BIOS, `hello`, `restart` (svcmgr kills and
    restarts `cons`), `console`, `blk` (a pattern written through `blkd` survives a reboot on the
    same disk; scenarios can boot twice), panic, double-fault, page-fault, stack-overflow and
    out-of-memory scenarios and checks their serial output. A future
@@ -415,7 +415,7 @@ history. All trigger on `pull_request`, `push` to `main`, `merge_group` and `wor
 
 | Workflow (badge) | Job (required check) | What it does | Timeout |
 |---|---|---|---|
-| **Build** `build.yml` | `build` | `cargo fmt --check`; clippy `-D warnings` for host crates, `-p chisel --target x86_64-unknown-none` *and* the user-space crates (`-p carv-rt -p carv-virtio -p init -p hello -p svcmgr -p cons -p blkd -p chatter -p blkcheck`); `cargo xtask build` debug and `--release` (higher-half layout verified); build the kernel test binary; `cargo test --workspace --exclude chisel --locked`; `cargo xtask image --release`; ISO uploaded as a 7-day artifact on `main` | 20 min |
+| **Build** `build.yml` | `build` | `cargo fmt --check`; clippy `-D warnings` for host crates, `-p chisel --target x86_64-unknown-none` *and* the user-space crates (`-p carv-rt -p carv-virtio -p init -p hello -p svcmgr -p cons -p blkd -p netd -p chatter -p blkcheck`); `cargo xtask build` debug and `--release` (higher-half layout verified); build the kernel test binary; `cargo test --workspace --exclude chisel --locked`; `cargo xtask image --release`; ISO uploaded as a 7-day artifact on `main` | 20 min |
 | **CI** `ci.yml` | `boot-smoke` | install `qemu-system-x86 ovmf xorriso`; enable KVM (below); `cargo xtask test --timeout 120`: host unit tests, the in-kernel test kernel booted in QEMU (`isa-debug-exit` 33/35), and all nine boot scenarios (UEFI, BIOS, `hello`, `restart`, panic, double fault, page fault, stack overflow, OOM) with serial output asserted; uploads `target/test/*.log` and `target/smoke/*.log`. Job name stays `boot-smoke` (required check) | 30 min |
 | **Security** `security.yml` | `security` | `cargo deny check` (advisories, licenses, bans, sources); `cargo audit --deny warnings` with a fresh RustSec DB; clippy with only `undocumented_unsafe_blocks` as an error; unsafe inventory in the job summary; every `uses:` pinned to a 40-hex SHA; no `write-all` permissions. Also runs **weekly** so new advisories surface without a code change | 15 min |
 | **Docs** `docs.yml` | `docs` | `docs-gate` run from the **base branch's** xtask against the PR checkout (a PR cannot weaken the gate it is judged by); requires *new content under Unreleased* in CHANGELOG.md, a *new* ADR file for `docs/abi.md`, and a skip marker only with a ≥ 20-character reason (PRs; Dependabot exempt); rustdoc with `RUSTDOCFLAGS=-D warnings` (crate roots deny `missing_docs`); `lychee --offline` checks every local Markdown link and anchor — or, in a release PR, a new `## [x.y.z]` version heading | 15 min |
@@ -605,8 +605,8 @@ phase's interfaces are frozen.
 ### Phase 4 — Drivers ∥
 | ID | Task | AC |
 |---|---|---|
-| P4.1 ∥ | `blkd`: virtio-blk over PCI via `virtio-drivers`, DMA frames from its budget, block read/write IPC API | Integration test: write pattern to sector N, reboot, read it back — **in review** (#79): ADR-0006 (proposed) adds `PciDevice` objects and methods 18–25 (configuration access without BAR writes, BAR mapping, contiguous DMA frames with bus mastering stopped before they are freed, reference-counted shared frames, unmap); `carv-virtio` runs `virtio-drivers` on them with bounce-buffered DMA and polling; `blkd` serves INFO/ATTACH/READ/WRITE/FLUSH over a shared 4 KiB buffer per client; the `blk` smoke scenario writes a pattern to sector 2048 with `userland/blkcheck`, reboots on the same fresh disk and reads it back |
-| P4.2 ∥ | `netd` driver half: virtio-net RX/TX | Receives packets (ARP from QEMU's user net seen in the log) |
+| P4.1 ∥ | `blkd`: virtio-blk over PCI via `virtio-drivers`, DMA frames from its budget, block read/write IPC API | Integration test: write pattern to sector N, reboot, read it back — **done** (#79, PR #177): ADR-0006 (proposed) adds `PciDevice` objects and methods 18–25 (configuration access without BAR writes, BAR mapping, contiguous DMA frames with bus mastering stopped before they are freed, reference-counted shared frames, unmap); `carv-virtio` runs `virtio-drivers` on them with bounce-buffered DMA and polling; `blkd` serves INFO/ATTACH/READ/WRITE/FLUSH over a shared 4 KiB buffer per client; the `blk` smoke scenario writes a pattern to sector 2048 with `userland/blkcheck`, reboots on the same fresh disk and reads it back |
+| P4.2 ∥ | `netd` driver half: virtio-net RX/TX | Receives packets (ARP from QEMU's user net seen in the log) — **in review** (#80): `netd` drives virtio-net through `carv-virtio` with polling, asks for QEMU's gateway with ARP and answers ARP for 10.0.2.15; the `uefi` smoke scenario checks that the gateway's ARP reply (`10.0.2.2 is at 52:55:0a:00:02:02`) arrives |
 | P4.3 ∥ | virtio-rng → `rand` service (seeds for Argon2 salts and TCP ISNs) | 1 KiB of random output, not all zero, differs across boots |
 | P4.4 ∥ | RTC (CMOS) → wall-clock time service | `date` shows a value within 1 minute of the host |
 
@@ -730,7 +730,7 @@ If blocked by a design question, write it up in the PR and stop rather than gues
 | P1 Kernel Core | **done** | P1.1–P1.7 done 2026-09-27 (GDT/IDT, `carv-frames` + frame allocator, paging over Limine's tables, kernel heap, HPET-calibrated LAPIC timer at 1 kHz with PIT fallback/reference (#126, 2026-10-11), ACPI summary, PCI(e) enumeration over ECAM); **Phase 1 complete** |
 | P2 Caps/IPC/Budgets | **done** (2026-10-11) | Epic #55. **Done:** P2.1 `carv-abi` (#56), P2.2 `carv-caps` (#57), P2.3 `carv-budget` (#58), P2.10 ABI freeze (#65); P2.4–P2.9 (#59–#64) completed 2026-10-06 — kernel objects with state behind `invoke`, ring-3 entry and context switch, preemptive budgeted scheduler, blocking IPC with capability transfer, IRQ → Notification, `init` loaded from a Limine module. **Bugs:** #140 fixed 2026-10-01, #142 fixed 2026-10-05, #141 fixed 2026-10-06 (cross-CSpace derivation tree in `carv-caps`). Every kernel allocation charges a `carv-budget` Budget (objects to the creator's budget, the heap to its own). ADR-0003 (ABI v1 addendum: syscall results, `invoke` methods, root CSpace) accepted by the maintainer 2026-10-11; sign-off validated with `cargo xtask test` (host tests, 42 in-kernel tests, 7 smoke scenarios) and epic #55 closed |
 | P3 Runtime & svcmgr | **done** (4/4, 2026-12-16) | Epic #66; scheduled for Iteration 3 beginning 2026-10-24. **Done:** P3.3 `spawn` + `svcmgr` (#69, PR #175) and P3.4 `cons` (#70, PR #176), with ADR-0004 and ADR-0005 proposed; P3.2 IPC helpers (#68); P3.1 `carv-rt` (#67) — `_start` via `entry!`, a wrapper per syscall and `invoke` method, a heap growing page by page through `ADDRESS_SPACE_MAP` (charged to the program's budget), panic → print and exit the thread, `println!` over `debug_putc` or a console capability (provisional `WRITE` message encoding for P3.4); `userland/hello` is built separately and booted as the root task by the `hello` smoke scenario; `init` now uses `carv-rt` |
-| P4 Drivers | in progress (P4.1 in review) | Epic #78. P4.1 `blkd` (#79): ADR-0006 PCI/DMA/shared-frame methods, `carv-pci`, `carv-virtio`, `svcmgr` `pci=`/`serves=`/`uses=`, `blk` reboot smoke scenario |
+| P4 Drivers | in progress 1/4 (P4.1 done, P4.2 in review) | Epic #78. P4.1 `blkd` (#79): ADR-0006 PCI/DMA/shared-frame methods, `carv-pci`, `carv-virtio`, `svcmgr` `pci=`/`serves=`/`uses=`, `blk` reboot smoke scenario. P4.2 `netd` driver half (#80): virtio-net RX/TX, ARP with QEMU's gateway |
 | P5 Versioned Store | not started | Epic #83 |
 | P6 Shell & Coreutils | not started | Epic #90; no iteration assigned yet — only Iterations 1–5 exist |
 | P7 Users & Auth | not started | Epic #104 (created 2026-09-29); no iteration assigned yet — only Iterations 1–5 exist |
