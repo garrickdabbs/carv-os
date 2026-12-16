@@ -50,13 +50,14 @@ const USERLAND_PACKAGES: &[&str] = &[INIT_PACKAGE, "hello"];
 /// `chatter` (console, `userland/chatter`, P3.4) and `blkcheck` (block device,
 /// `userland/blkcheck`, P4.1). `svcmgr` is started by `init` and starts the others as
 /// `svcmgr.conf` lists them.
-const SERVICE_PACKAGES: &[&str] = &["svcmgr", "cons", "chatter", "blkd", "blkcheck"];
+const SERVICE_PACKAGES: &[&str] = &["svcmgr", "cons", "chatter", "blkd", "blkcheck", "netd"];
 /// The `svcmgr.conf` of every image except the smoke scenarios that need another: the console
-/// service on COM1 (ports 0x3f8-0x3ff, interrupt 4) and the block device service on the
-/// virtio-blk data disk (P4.1).
+/// service on COM1 (ports 0x3f8-0x3ff, interrupt 4), the block device service on the
+/// virtio-blk data disk (P4.1) and the network driver on virtio-net (P4.2).
 const DEFAULT_SERVICES: &str = "# name  settings (see services/svcmgr/src/lib.rs)\n\
      cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
-     blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk\n";
+     blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk\n\
+     netd    memory=8M cpu=1ms pci=1af4:1041\n";
 /// The `blk` smoke scenario's `svcmgr.conf`: the default services and `blkcheck`.
 const BLK_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk\n\
@@ -915,12 +916,15 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 6 files",
+            "svcmgr: initrd holds 7 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
             "cons: console up (run 1)",
             "svcmgr: blkd: pci 1af4:1042@0 at ",
             "blkd: virtio-blk up (run 1): 131072 sectors (64 MiB)",
+            "netd: virtio-net up (run 1): mac 52:54:00:12:34:56",
+            "netd: tx ARP who-has 10.0.2.2 tell 10.0.2.15",
+            "netd: rx ARP reply 10.0.2.2 is at 52:55:0a:00:02:02",
         ],
         input: None,
         check: None,
@@ -943,7 +947,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 6 files",
+            "svcmgr: initrd holds 7 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
             "cons: console up (run 1)",

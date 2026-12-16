@@ -18,6 +18,7 @@ members = [
     "services/svcmgr",
     "services/cons",
     "services/blkd",
+    "services/netd",
     "userland/init",
     "userland/hello",
     "userland/chatter",
@@ -40,6 +41,7 @@ default-members = [
     "services/svcmgr",
     "services/cons",
     "services/blkd",
+    "services/netd",
 ]
 
 [workspace.package]
@@ -55,6 +57,12 @@ panic = "abort"
 # svcmgr hash initrd files, P3.3); optimized, it needs a fraction of that and runs far faster.
 [profile.dev.package.blake3]
 opt-level = 3
+
+# Same for netd (P4.2): the virtio-net driver is generic, so it is compiled into netd itself.
+# Unoptimized, `VirtIONet::new` alone takes a ~12 KiB frame (the ~4 KiB device struct is moved
+# by value several times) and netd overflows its 16 KiB stack before it reaches its loop.
+[profile.dev.package.netd]
+opt-level = 2
 
 [profile.release]
 panic = "abort"

@@ -1,0 +1,13 @@
+[package]
+name = "netd"
+description = "CarvOS network service, driver half: virtio-net RX/TX over PCI, ARP probe and replies (P4.2)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[target.'cfg(target_os = "none")'.dependencies]
+carv-rt = { path = "../../crates/carv-rt" }
+carv-virtio = { path = "../../crates/carv-virtio" }
