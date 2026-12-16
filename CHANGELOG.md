@@ -19,6 +19,13 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P4.3: `randd`, the random number service (#81). It drives virtio-rng through `carv-virtio`
+  (`svcmgr.conf`: `pci=1af4:1044 serves=rand`) and answers `GET` requests of up to 48 bytes
+  straight from the device (protocol in `services/randd/src/lib.rs`). It runs in every image;
+  QEMU gets a `virtio-rng-pci` device fed from the host's `/dev/urandom`. New
+  `userland/randcheck` reads 1 KiB and prints a summary; the new `rand` smoke scenario boots
+  twice and checks that each sample looks random and that the two differ. Both print through
+  `cons`, like the other drivers.
 - P4.2: `netd`, driver half — virtio-net receive and transmit (#80). `netd` opens the card
   through `carv-virtio` (`svcmgr.conf`: `pci=1af4:1041`), reports its MAC, sends an ARP request
   for QEMU's gateway 10.0.2.2 until it answers, logs received frames and answers ARP requests for

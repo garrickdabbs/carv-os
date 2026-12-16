@@ -48,20 +48,35 @@ const INITRD_ISO_PATH: &str = "initrd";
 const USERLAND_PACKAGES: &[&str] = &[INIT_PACKAGE, "hello"];
 /// Programs packed into the initrd (P3.3): the services (`services/*`) and the test clients
 /// `chatter` (console, `userland/chatter`, P3.4) and `blkcheck` (block device,
-/// `userland/blkcheck`, P4.1). `svcmgr` is started by `init` and starts the others as
-/// `svcmgr.conf` lists them.
-const SERVICE_PACKAGES: &[&str] = &["svcmgr", "cons", "chatter", "blkd", "blkcheck", "netd"];
+/// `userland/blkcheck`, P4.1) and `randcheck` (random numbers, `userland/randcheck`, P4.3).
+/// `svcmgr` is started by `init` and starts the others as `svcmgr.conf` lists them.
+const SERVICE_PACKAGES: &[&str] = &[
+    "svcmgr",
+    "cons",
+    "chatter",
+    "blkd",
+    "blkcheck",
+    "netd",
+    "randd",
+    "randcheck",
+];
 /// The `svcmgr.conf` of every image except the smoke scenarios that need another: the console
 /// service on COM1 (ports 0x3f8-0x3ff, interrupt 4), the block device service on the
-/// virtio-blk data disk (P4.1) and the network driver on virtio-net (P4.2).
+/// virtio-blk data disk (P4.1), the network driver on virtio-net (P4.2) and the random number
+/// service on virtio-rng (P4.3).
 const DEFAULT_SERVICES: &str = "# name  settings (see services/svcmgr/src/lib.rs)\n\
      cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk console\n\
-     netd    memory=8M cpu=1ms pci=1af4:1041 console\n";
+     netd    memory=8M cpu=1ms pci=1af4:1041 console\n\
+     randd   memory=4M cpu=1ms pci=1af4:1044 serves=rand console\n";
 /// The `blk` smoke scenario's `svcmgr.conf`: the default services and `blkcheck`.
 const BLK_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk console\n\
      blkcheck memory=1M cpu=500us uses=blk console restart=no\n";
+/// The `rand` smoke scenario's `svcmgr.conf`: the console, `randd` and `randcheck`.
+const RAND_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
+     randd   memory=4M cpu=1ms pci=1af4:1044 serves=rand console\n\
+     randcheck memory=1M cpu=500us uses=rand console restart=no\n";
 /// The `console` smoke scenario's `svcmgr.conf`: the console and two `chatter` clients.
 const CONSOLE_SERVICES: &str = "cons memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      chat1 binary=chatter arg=1 console restart=no\n\
@@ -824,6 +839,8 @@ fn qemu_command(iso: &Path, opts: &RunOpts) -> Result<Command, String> {
     cmd.args(["-device", "virtio-blk-pci,drive=d0,disable-legacy=on"]);
     cmd.args(["-netdev", "user,id=n0,hostfwd=tcp::5555-:23"]);
     cmd.args(["-device", "virtio-net-pci,netdev=n0,disable-legacy=on"]);
+    cmd.args(["-object", "rng-random,id=rng0,filename=/dev/urandom"]);
+    cmd.args(["-device", "virtio-rng-pci,rng=rng0,disable-legacy=on"]);
     cmd.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
     cmd.args(["-serial", "stdio", "-display", "none", "-no-reboot"]);
 
@@ -916,7 +933,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 7 files",
+            "svcmgr: initrd holds 9 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
             "cons: console up (run 1)",
@@ -925,6 +942,8 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "netd: virtio-net up (run 1): mac 52:54:00:12:34:56",
             "netd: tx ARP who-has 10.0.2.2 tell 10.0.2.15",
             "netd: rx ARP reply 10.0.2.2 is at 52:55:0a:00:02:02",
+            "svcmgr: randd: pci 1af4:1044@0 at ",
+            "randd: virtio-rng up (run 1)",
         ],
         input: None,
         check: None,
@@ -947,7 +966,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 7 files",
+            "svcmgr: initrd holds 9 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
             "cons: console up (run 1)",
@@ -1029,6 +1048,24 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         ]),
     },
     Scenario {
+        name: "rand",
+        bios: false,
+        cmdline: "",
+        root_task: INIT_PACKAGE,
+        services: RAND_SERVICES,
+        expect: &[
+            "randd: virtio-rng up (run 1)",
+            "randcheck: 1024 bytes from rand: ",
+            "randcheck: sample looks random",
+        ],
+        input: None,
+        check: Some(check_rand_samples),
+        reboot: Some(&[
+            "randcheck: 1024 bytes from rand: ",
+            "randcheck: sample looks random",
+        ]),
+    },
+    Scenario {
         name: "panic",
         bios: false,
         cmdline: "panic-test",
@@ -1098,6 +1135,33 @@ fn fresh_disk(path: &Path) -> Result<PathBuf, String> {
     f.set_len(DATA_IMG_BYTES)
         .map_err(|e| format!("sizing {}: {e}", path.display()))?;
     Ok(path.to_path_buf())
+}
+
+/// The `rand` scenario's check: each boot's 1 KiB sample has a digest, and the two differ (a
+/// source that repeats across boots is no source of seeds).
+fn check_rand_samples(log: &str) -> Result<(), String> {
+    let digests: Vec<&str> = log
+        .split(REBOOT_MARK)
+        .map(|boot| {
+            boot.lines()
+                .find_map(|l| l.split_once("randcheck: 1024 bytes from rand: "))
+                .and_then(|(_, rest)| rest.rsplit_once("digest "))
+                .map(|(_, d)| d.trim())
+                .unwrap_or("")
+        })
+        .collect();
+    match digests.as_slice() {
+        [first, second] if !first.is_empty() && !second.is_empty() => {
+            if first == second {
+                Err(format!("both boots read the same sample (digest {first})"))
+            } else {
+                Ok(())
+            }
+        }
+        _ => Err(format!(
+            "expected one sample digest per boot, found {digests:?}"
+        )),
+    }
 }
 
 /// The `console` scenario's check: every line each `chatter` wrote arrived whole, although the
@@ -1965,7 +2029,7 @@ fn test(args: &[String]) -> Result<(), String> {
     }
     if opts.integration {
         results.push((
-            "boot smoke (UEFI, BIOS, hello, restart, console, blk, panic, double fault, page fault, stack overflow, OOM)",
+            "boot smoke (UEFI, BIOS, hello, restart, console, blk, rand, panic, double fault, page fault, stack overflow, OOM)",
             run_smoke(opts.release, opts.timeout, None)
                 .map(|()| format!("{} scenarios passed", SMOKE_SCENARIOS.len())),
         ));

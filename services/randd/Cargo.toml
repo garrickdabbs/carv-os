@@ -1,0 +1,16 @@
+[package]
+name = "randd"
+description = "CarvOS random number service: virtio-rng over PCI, random bytes over IPC (P4.3)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]
+carv-abi = { path = "../../crates/carv-abi" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+carv-rt = { path = "../../crates/carv-rt" }
+carv-virtio = { path = "../../crates/carv-virtio" }

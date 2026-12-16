@@ -1,0 +1,13 @@
+[package]
+name = "randcheck"
+description = "CarvOS random number test client: reads 1 KiB from randd and summarises it (P4.3)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[target.'cfg(target_os = "none")'.dependencies]
+randd = { path = "../../services/randd" }
+carv-rt = { path = "../../crates/carv-rt" }
