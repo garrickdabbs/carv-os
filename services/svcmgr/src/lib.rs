@@ -49,6 +49,11 @@ pub const CSPACE_SLOTS: u64 = 256;
 pub const MEMORY_BYTES: u64 = 96 << 20;
 /// CPU time per 10 ms period `init` carves out for `svcmgr` (services' CPU comes out of it).
 pub const CPU_NS: u64 = 6_000_000;
+/// Of [`CPU_NS`], what `svcmgr` keeps for itself so it can always run to supervise; services
+/// share the rest ([`SERVICES_CPU_NS`]), and a configuration asking for more is refused.
+pub const OWN_CPU_NS: u64 = 1_000_000;
+/// CPU time per period all services together may reserve.
+pub const SERVICES_CPU_NS: u64 = CPU_NS - OWN_CPU_NS;
 /// Memory budget of a service that sets none.
 pub const DEFAULT_MEMORY_BYTES: u64 = 4 << 20;
 /// CPU budget per period of a service that sets none.
@@ -96,6 +101,7 @@ impl fmt::Display for ConfigError<'_> {
 /// Parses [`CONFIG_FILE`].
 pub fn parse_config(text: &str) -> Result<Vec<Service<'_>>, ConfigError<'_>> {
     let mut services: Vec<Service<'_>> = Vec::new();
+    let mut reserved = 0;
     for (index, raw) in text.lines().enumerate() {
         let line = index + 1;
         let content = raw.split('#').next().unwrap_or("");
@@ -124,13 +130,23 @@ pub fn parse_config(text: &str) -> Result<Vec<Service<'_>>, ConfigError<'_>> {
                 }
                 Some(("cpu", v)) => {
                     service.cpu_ns = parse_cpu(v).ok_or(bad("bad CPU time"))?;
-                    if service.cpu_ns == 0 || service.cpu_ns > CPU_NS {
-                        return Err(bad("CPU time must be above 0 and within svcmgr's own"));
+                    if service.cpu_ns == 0 || service.cpu_ns > SERVICES_CPU_NS {
+                        return Err(bad(
+                            "CPU time must be above 0 and within what services share",
+                        ));
                     }
                 }
                 None if word == "kill-once" => service.kill_once = true,
                 _ => return Err(bad("unknown setting")),
             }
+        }
+        reserved += service.cpu_ns;
+        if reserved > SERVICES_CPU_NS {
+            return Err(ConfigError {
+                line,
+                word: name,
+                reason: "services' CPU times add up to more than svcmgr can give (5 ms per period)",
+            });
         }
         services.push(service);
     }
@@ -243,6 +259,18 @@ mod tests {
             parse_config("a cpu=7ms").unwrap_err().line,
             1,
             "above svcmgr's own"
+        );
+        assert_eq!(
+            parse_config("a cpu=6ms").unwrap_err().word,
+            "cpu=6ms",
+            "would leave svcmgr no CPU to supervise with"
+        );
+        assert!(parse_config("a cpu=5ms").is_ok());
+        let e = parse_config("a cpu=2ms\nb cpu=2ms\nc cpu=2ms\n").unwrap_err();
+        assert_eq!(
+            (e.line, e.word),
+            (3, "c"),
+            "together they leave svcmgr no CPU"
         );
         assert_eq!(
             parse_config("a\na").unwrap_err().reason,

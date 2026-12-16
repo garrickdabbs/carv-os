@@ -248,8 +248,9 @@ pub mod method {
     /// Thread (ADR-0004): returns its [`super::thread_state`] in `rdx` and, once it has ended,
     /// the [`super::thread_exit`] reason in `rsi`. Needs `READ`.
     pub const THREAD_READ: u64 = 13;
-    /// Budget, not the root (ADR-0004): destroys every object it pays for (child budgets
-    /// first, recursively), then the budget itself. Needs `WRITE`.
+    /// Budget, not the root (ADR-0004): stops every thread it or any budget under it pays for,
+    /// then destroys every object the subtree pays for (deepest budgets first) and the budget
+    /// itself. Needs `WRITE`.
     pub const BUDGET_RECLAIM: u64 = 14;
 }
 

@@ -34,6 +34,9 @@ mod service_manager {
         child: Option<Child>,
         restarts: u32,
         killed: bool,
+        /// Its last run ended but could not be reclaimed yet: keep the child (and the slots and
+        /// budget it holds) and retry on the next wake-up instead of starting another run.
+        unreclaimed: bool,
     }
 
     /// The service manager's main loop.
@@ -113,6 +116,7 @@ mod service_manager {
                 child: None,
                 restarts: 0,
                 killed: false,
+                unreclaimed: false,
             });
         }
         for s in &mut services {
@@ -145,15 +149,26 @@ mod service_manager {
         };
         match ended {
             Some(exit) => {
-                println!(
-                    "svcmgr: {} {} (run {})",
-                    s.config.name,
-                    svcmgr::exit_reason(exit),
-                    s.restarts + 1
-                );
-                if let Err(e) = child.reclaim(&mut SysKernel, slots) {
-                    println!("svcmgr: {}: reclaiming failed: {e:?}", s.config.name);
+                if !s.unreclaimed {
+                    println!(
+                        "svcmgr: {} {} (run {})",
+                        s.config.name,
+                        svcmgr::exit_reason(exit),
+                        s.restarts + 1
+                    );
                 }
+                if let Err(e) = child.reclaim(&mut SysKernel, slots) {
+                    if !s.unreclaimed {
+                        println!(
+                            "svcmgr: {}: reclaiming failed ({e:?}); not restarting it until it \
+                             can be reclaimed",
+                            s.config.name
+                        );
+                    }
+                    s.unreclaimed = true;
+                    return;
+                }
+                s.unreclaimed = false;
                 s.child = None;
                 match svcmgr::decide(s.restarts) {
                     Decision::Restart(n) => {

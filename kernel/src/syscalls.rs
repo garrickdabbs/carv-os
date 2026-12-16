@@ -529,30 +529,54 @@ pub fn reclaim_budget(k: &mut Kernel, budget: ObjectId) -> Result<(), Error> {
     if budget == k.objects.root_budget() {
         return Err(Error::InvalidOperation);
     }
+    // The whole subtree, parents before children, found iteratively: budget hierarchies are
+    // built by user space and may be arbitrarily deep, and the kernel stack is not.
+    let mut subtree = alloc::vec![budget];
+    let mut i = 0;
+    while i < subtree.len() {
+        let parent = subtree[i];
+        subtree.extend(
+            k.objects
+                .ids()
+                .filter(|(id, o)| {
+                    matches!(o, Object::Budget(_))
+                        && *id != parent
+                        && k.objects.charge_of(*id).map(|c| c.0) == Some(parent)
+                })
+                .map(|(id, _)| id),
+        );
+        i += 1;
+    }
+    // Every thread the subtree pays for stops first, so none of them pins an address space or
+    // CSpace that another budget of the subtree pays for.
     loop {
-        let next = k
+        let thread = k
             .objects
             .ids()
-            .find(|(i, _)| *i != budget && k.objects.charge_of(*i).map(|c| c.0) == Some(budget))
-            .map(|(i, o)| (i, matches!(o, Object::Budget(_))));
-        match next {
-            Some((child, true)) => reclaim_budget(k, child)?,
-            Some((object, false)) => {
-                // Threads first so no live thread pins an address space.
-                let thread = k
-                    .objects
-                    .ids()
-                    .find(|(i, o)| {
-                        matches!(o, Object::Thread(_))
-                            && k.objects.charge_of(*i).map(|c| c.0) == Some(budget)
-                    })
-                    .map(|(i, _)| i);
-                destroy_object(k, thread.unwrap_or(object))?;
-            }
-            None => break,
-        }
+            .find(|(id, o)| {
+                matches!(o, Object::Thread(_))
+                    && k.objects
+                        .charge_of(*id)
+                        .is_some_and(|c| subtree.contains(&c.0))
+            })
+            .map(|(id, _)| id);
+        let Some(thread) = thread else { break };
+        destroy_object(k, thread)?;
     }
-    destroy_object(k, budget)
+    // Then the rest, deepest budgets first.
+    for &b in subtree.iter().rev() {
+        loop {
+            let object = k
+                .objects
+                .ids()
+                .find(|(id, _)| *id != b && k.objects.charge_of(*id).map(|c| c.0) == Some(b))
+                .map(|(id, _)| id);
+            let Some(object) = object else { break };
+            destroy_object(k, object)?;
+        }
+        destroy_object(k, b)?;
+    }
+    Ok(())
 }
 
 fn now_ns() -> u64 {
@@ -737,14 +761,16 @@ fn invoke(k: &mut Kernel, slot: u64, m: u64, a: [u64; 4]) -> Step {
         }
         method::BUDGET_RECLAIM => {
             let b = typed_cap(k, slot, Rights::WRITE, ObjectType::Budget)?.object();
-            reclaim_budget(k, b)?;
+            let result = reclaim_budget(k, b);
+            // The caller's own thread may have been paid for by the reclaimed budget: it must
+            // not be resumed, even if reclaiming failed part-way.
             if k.sched
                 .thread(k.sched.current())
                 .is_none_or(|t| t.state == State::Dead)
             {
-                // The caller's own thread was paid for by the reclaimed budget.
                 return Ok(Outcome::Exited);
             }
+            result?;
             Ok(Outcome::Done(0, 0))
         }
         _ => Err(Error::InvalidOperation),
@@ -812,14 +838,23 @@ pub fn create_cspace(k: &mut Kernel, budget: ObjectId, slots: u64) -> Result<Obj
         n if n <= carv_abi::cspace::MAX_SLOTS => n,
         _ => return Err(Error::InvalidArgument),
     };
-    let space = k.caps.create_space(slots as usize);
-    match k
+    // Charge before the slot table is allocated, so an exhausted budget allocates nothing.
+    let caps = &mut k.caps;
+    let mut made = None;
+    let result = k
         .objects
-        .insert(budget, Object::CSpace(space), objects::cspace_bytes(slots))
-    {
+        .insert_with(budget, objects::cspace_bytes(slots), || {
+            let space = caps.create_space(slots as usize);
+            made = Some(space);
+            Object::CSpace(space)
+        });
+    match result {
         Ok(id) => Ok(id),
         Err(e) => {
-            let _ = k.caps.destroy_space(space);
+            // `insert` cannot fail once the charge succeeded, but never leak the table.
+            if let Some(space) = made {
+                let _ = k.caps.destroy_space(space);
+            }
             Err(e.into())
         }
     }
@@ -901,7 +936,8 @@ pub fn write_address_space(
     Ok(())
 }
 
-fn create_thread(k: &mut Kernel, budget: ObjectId) -> Result<ObjectId, Error> {
+/// Creates an inactive thread object paid for by `budget`.
+pub fn create_thread(k: &mut Kernel, budget: ObjectId) -> Result<ObjectId, Error> {
     let id = k.objects.insert(
         budget,
         Object::Thread(ThreadObject::default()),

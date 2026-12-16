@@ -40,7 +40,7 @@ capability-protected kernel object registry. Kernel allocations are charged to b
 preemptive scheduler enforces CPU budgets; blocking IPC transfers badges and revocable
 capabilities; and I/O APIC interrupts can signal user-space Notifications. The kernel then loads
 `userland/init` from a Limine module into a fresh address space and runs it in ring 3 with its root
-CSpace. Forty-two in-kernel tests and nine boot scenarios (UEFI, BIOS, `hello`, `restart`, panic, double fault, page
+CSpace. Forty-three in-kernel tests and nine boot scenarios (UEFI, BIOS, `hello`, `restart`, panic, double fault, page
 fault, stack overflow, heap exhaustion) run on every PR.
 
 User space is built on `carv-rt` (P3.1): `_start`, one wrapper per syscall, a heap that grows by mapping
