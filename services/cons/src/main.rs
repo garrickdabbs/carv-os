@@ -168,7 +168,7 @@ mod console {
                 }
                 Message::default()
             }
-            READ => match keyboard.read(MAX_CHUNK) {
+            READ => match keyboard.read(badge, MAX_CHUNK) {
                 Some((chunk, end)) => {
                     let label = if end { LINE } else { LINE_PART };
                     encode_labelled(label, &chunk).unwrap_or_default()

@@ -26,7 +26,7 @@ Additive only — no existing number, code, layout or bit changes, so the ABI st
    creates one in an empty slot, charged to the caller's budget like an `Irq`. A port belongs to
    at most one IoPort object at a time, and ports the kernel drives itself are refused with
    `PermissionDenied`: the PICs (0x20, 0xa0), the PIT (0x40–0x43) and port 0x61, PCI
-   configuration (0xcf8–0xcff) and QEMU's `isa-debug-exit` (0xf4). `IO_PORT_IN` (16, `READ`) and
+   configuration (0xcf8–0xcff) and QEMU's `isa-debug-exit` (0xf4–0xf7). `IO_PORT_IN` (16, `READ`) and
    `IO_PORT_OUT` (17, `WRITE`) access one port of the range with width 1, 2 or 4. The kernel
    performs the access; no I/O privilege is granted to ring 3.
 2. **`CSPACE_COPY` `a3` is the copy's badge** (it had to be 0): 0 keeps the source's badge; a

@@ -3,7 +3,8 @@
 //!
 //! `cons` owns the serial port (COM1, through an IoPort capability, and its interrupt through an
 //! Irq capability; ADR-0005). Every client holds its own capability to the console endpoint,
-//! badged by `svcmgr` with a number unique to that client, and talks the
+//! badged by `svcmgr` with a number unique to that client's run (a restarted client gets a new
+//! one, so nothing a dead run left half-written is glued to its successor's output), and talks the
 //! `carv_rt::console` protocol over it:
 //!
 //! - **Output** ([`Outputs`]): a client's `WRITE` messages are collected per badge and printed a
@@ -11,8 +12,9 @@
 //!   the reason the console exists (before it, every program wrote straight to the kernel's
 //!   `debug_putc`, one byte per syscall).
 //! - **Input** ([`LineDiscipline`]): bytes typed on the serial line are echoed and edited
-//!   (backspace, `^U`) and `Enter` completes a line; a client's `READ` takes the oldest completed
-//!   line.
+//!   (backspace, `^U`) and `Enter` (CR, LF or CR LF) completes a line; a client's `READ` takes
+//!   the oldest completed line. A line longer than one reply is read in pieces, and until its
+//!   last piece no other client can read: each line goes whole to one reader.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -29,8 +31,8 @@ use alloc::vec::Vec;
 
 /// Longest line `cons` buffers for one client before printing it anyway.
 pub const MAX_LINE: usize = 256;
-/// Most clients with a partial line buffered at once; output from further clients is printed
-/// as it arrives.
+/// Most clients with a partial line buffered at once; when one more arrives, the longest-standing
+/// partial line (lowest badge, as `svcmgr` numbers runs in order) is printed to make room.
 pub const MAX_CLIENTS: usize = 64;
 /// Most completed input lines kept for `READ`; older ones are dropped.
 pub const MAX_PENDING_LINES: usize = 16;
@@ -53,9 +55,12 @@ impl Outputs {
     /// newline) to `emit`, in order. A line that reaches [`MAX_LINE`] bytes without a newline is
     /// emitted as it is.
     pub fn write(&mut self, badge: u64, bytes: &[u8], mut emit: impl FnMut(&[u8])) {
-        if !self.partial.contains_key(&badge) && self.partial.len() >= MAX_CLIENTS {
-            emit(bytes);
-            return;
+        if !self.partial.contains_key(&badge)
+            && self.partial.len() >= MAX_CLIENTS
+            && let Some((_, mut stale)) = self.partial.pop_first()
+        {
+            stale.push(b'\n');
+            emit(&stale);
         }
         let buf = self.partial.entry(badge).or_default();
         for &b in bytes {
@@ -83,6 +88,10 @@ pub struct LineDiscipline {
     done: VecDeque<Vec<u8>>,
     /// Read position in the front completed line (for replies split over several messages).
     offset: usize,
+    /// The badge of the client part-way through reading the front line.
+    reader: Option<u64>,
+    /// The last byte fed was a CR: a LF right after it ends no second line.
+    after_cr: bool,
 }
 
 const BACKSPACE: u8 = 0x08;
@@ -97,17 +106,24 @@ impl LineDiscipline {
             line: Vec::new(),
             done: VecDeque::new(),
             offset: 0,
+            reader: None,
+            after_cr: false,
         }
     }
 
     /// Takes one typed byte and passes what to echo to `echo`.
     pub fn feed(&mut self, byte: u8, mut echo: impl FnMut(&[u8])) {
+        let after_cr = core::mem::replace(&mut self.after_cr, byte == b'\r');
         match byte {
+            // CR LF (what many terminals send for Enter) is one line end, not two.
+            b'\n' if after_cr => {}
             b'\r' | b'\n' => {
                 echo(b"\r\n");
                 if self.done.len() == MAX_PENDING_LINES {
-                    self.done.pop_front();
-                    self.offset = 0;
+                    // Drop the oldest line nobody has started reading: a line a client is
+                    // part-way through stays whole.
+                    let oldest_unread = usize::from(self.reader.is_some());
+                    self.done.remove(oldest_unread);
                 }
                 self.done.push_back(core::mem::take(&mut self.line));
             }
@@ -146,18 +162,24 @@ impl LineDiscipline {
         self.done.len()
     }
 
-    /// Takes up to `max` bytes of the oldest completed line. Returns the bytes and whether they
-    /// end the line, or `None` if no line is complete.
-    pub fn read(&mut self, max: usize) -> Option<(Vec<u8>, bool)> {
+    /// Takes up to `max` bytes of the oldest completed line for client `reader`. Returns the
+    /// bytes and whether they end the line, or `None` if no line is complete or another client
+    /// is part-way through reading the oldest one.
+    pub fn read(&mut self, reader: u64, max: usize) -> Option<(Vec<u8>, bool)> {
+        if self.reader.is_some_and(|r| r != reader) {
+            return None;
+        }
         let front = self.done.front()?;
         let end = (self.offset + max).min(front.len());
         let chunk = front[self.offset..end].to_vec();
         if end == front.len() {
             self.done.pop_front();
             self.offset = 0;
+            self.reader = None;
             Some((chunk, true))
         } else {
             self.offset = end;
+            self.reader = Some(reader);
             Some((chunk, false))
         }
     }
@@ -200,12 +222,23 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].len(), MAX_LINE);
         assert_eq!(o.pending(1).len(), 3);
-        for badge in 100..100 + MAX_CLIENTS as u64 {
+        for badge in 100..100 + MAX_CLIENTS as u64 - 1 {
             o.write(badge, b"partial", |_| {});
         }
-        let mut direct = Vec::new();
-        o.write(999, b"straight through", collect(&mut direct));
-        assert_eq!(direct, vec![b"straight through".to_vec()]);
+        // One client too many: the longest-standing partial line (lowest badge) is printed.
+        let mut out = Vec::new();
+        o.write(999, b"newcomer", collect(&mut out));
+        assert_eq!(
+            out,
+            vec![
+                std::vec![b'x'; 3]
+                    .into_iter()
+                    .chain(*b"\n")
+                    .collect::<Vec<u8>>()
+            ]
+        );
+        assert_eq!(o.pending(1), b"");
+        assert_eq!(o.pending(999), b"newcomer");
     }
 
     fn typed(ld: &mut LineDiscipline, input: &[u8]) -> String {
@@ -229,8 +262,8 @@ mod tests {
             "oops\x08 \x08\x08 \x08\x08 \x08\x08 \x08"
         );
         assert_eq!(typed(&mut ld, b"\x08"), "", "nothing to erase");
-        assert_eq!(ld.read(64), Some((b"hello cons".to_vec(), true)));
-        assert_eq!(ld.read(64), None);
+        assert_eq!(ld.read(1, 64), Some((b"hello cons".to_vec(), true)));
+        assert_eq!(ld.read(1, 64), None);
     }
 
     #[test]
@@ -240,15 +273,15 @@ mod tests {
         assert!(echo.ends_with("\x07\x07"), "bell once the line is full");
         typed(&mut ld, b"\n");
         assert_eq!(
-            ld.read(100).map(|(b, end)| (b.len(), end)),
+            ld.read(1, 100).map(|(b, end)| (b.len(), end)),
             Some((100, false))
         );
         assert_eq!(
-            ld.read(100).map(|(b, end)| (b.len(), end)),
+            ld.read(1, 100).map(|(b, end)| (b.len(), end)),
             Some((100, false))
         );
         assert_eq!(
-            ld.read(100).map(|(b, end)| (b.len(), end)),
+            ld.read(1, 100).map(|(b, end)| (b.len(), end)),
             Some((MAX_LINE - 200, true))
         );
     }
@@ -260,6 +293,59 @@ mod tests {
             typed(&mut ld, std::format!("{i}\n").as_bytes());
         }
         assert_eq!(ld.completed(), MAX_PENDING_LINES);
-        assert_eq!(ld.read(8), Some((b"2".to_vec(), true)));
+        assert_eq!(ld.read(1, 8), Some((b"2".to_vec(), true)));
+    }
+
+    #[test]
+    fn cr_lf_ends_one_line_but_lone_cr_and_lf_each_end_one() {
+        let mut ld = LineDiscipline::new();
+        assert_eq!(
+            typed(&mut ld, b"a\r\n"),
+            "a\r\n",
+            "the LF is not echoed again"
+        );
+        typed(&mut ld, b"b\rc\nd\n\n");
+        let lines: Vec<Vec<u8>> = core::iter::from_fn(|| ld.read(1, 64).map(|(l, _)| l)).collect();
+        assert_eq!(
+            lines,
+            vec![
+                b"a".to_vec(),
+                b"b".to_vec(),
+                b"c".to_vec(),
+                b"d".to_vec(),
+                Vec::new()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_part_way_read_belongs_to_its_reader() {
+        let mut ld = LineDiscipline::new();
+        typed(&mut ld, b"0123456789\nnext\n");
+        assert_eq!(ld.read(1, 4), Some((b"0123".to_vec(), false)));
+        assert_eq!(
+            ld.read(2, 64),
+            None,
+            "client 2 waits until client 1 has the whole line"
+        );
+        assert_eq!(ld.read(1, 64), Some((b"456789".to_vec(), true)));
+        assert_eq!(ld.read(2, 64), Some((b"next".to_vec(), true)));
+    }
+
+    #[test]
+    fn a_full_queue_keeps_the_line_being_read() {
+        let mut ld = LineDiscipline::new();
+        typed(&mut ld, b"first line\n");
+        assert_eq!(ld.read(1, 5), Some((b"first".to_vec(), false)));
+        for i in 0..MAX_PENDING_LINES {
+            typed(&mut ld, std::format!("{i}\n").as_bytes());
+        }
+        assert_eq!(ld.completed(), MAX_PENDING_LINES);
+        assert_eq!(ld.read(1, 64), Some((b" line".to_vec(), true)));
+        assert_eq!(
+            ld.read(1, 64),
+            Some((b"1".to_vec(), true)),
+            "line 0 was dropped"
+        );
     }
 }

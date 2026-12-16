@@ -141,7 +141,7 @@ Additive, like ADR-0003 and ADR-0004.
 
 **Object type 11, `IoPort`:** a range of at most 64 I/O ports, charged like an `Irq`. A port
 belongs to one IoPort object at a time (`InvalidOperation` if claimed). Ports the kernel drives are refused (`PermissionDenied`):
-0x20–0x21, 0x40–0x43, 0x61, 0xa0–0xa1, 0xcf8–0xcff and 0xf4. COM1 (0x3f8) is not: the kernel's
+0x20–0x21, 0x40–0x43, 0x61, 0xa0–0xa1, 0xcf8–0xcff and 0xf4–0xf7. COM1 (0x3f8) is not: the kernel's
 own log and `debug_putc` keep writing to it while a user-space console drives it too.
 
 | Method | Name | Object | Effect |

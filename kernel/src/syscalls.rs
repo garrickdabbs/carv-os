@@ -935,9 +935,10 @@ const KERNEL_PORTS: [IoPortRange; 6] = [
         base: 0xCF8,
         count: 8,
     },
+    // `-device isa-debug-exit,iobase=0xf4,iosize=0x04` (xtask): all four ports exit QEMU.
     IoPortRange {
         base: 0xF4,
-        count: 1,
+        count: 4,
     },
 ];
 

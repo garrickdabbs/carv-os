@@ -34,7 +34,8 @@ mod service_manager {
         config: Service<'a>,
         image: &'a [u8],
         hash: Hash,
-        /// Badge on the service's console capability, unique per service and kept across runs.
+        /// Badge on the current run's console capability: a new one for every run, so `cons`
+        /// never glues what a dead run left half-written to its successor's first line.
         badge: u64,
         /// `svcmgr`'s IoPort capability for the service, created once.
         ports: Option<u64>,
@@ -54,6 +55,8 @@ mod service_manager {
         events: u64,
         /// The console endpoint (unbadged), if any service uses the console.
         console: Option<u64>,
+        /// The badge the next console client run gets (0 is the server's).
+        next_badge: core::cell::Cell<u64>,
     }
 
     /// The service manager's main loop.
@@ -105,10 +108,14 @@ mod service_manager {
         } else {
             None
         };
-        let shared = Shared { events, console };
+        let shared = Shared {
+            events,
+            console,
+            next_badge: core::cell::Cell::new(1),
+        };
 
         let mut services: Vec<Running<'_>> = Vec::new();
-        for (i, config) in configs.into_iter().enumerate() {
+        for config in configs {
             let Some(file) = initrd.find(config.binary) else {
                 println!(
                     "svcmgr: {}: {} is not in the initrd; skipped",
@@ -135,7 +142,7 @@ mod service_manager {
                 config,
                 image: file.data,
                 hash: file.hash,
-                badge: i as u64 + 1,
+                badge: 0,
                 ports: None,
                 irq: None,
                 child: None,
@@ -184,6 +191,19 @@ mod service_manager {
     /// IRQ-control capability `init` granted. They are kept for the service's later runs.
     /// Returns false (and logs why) if the service cannot get them.
     fn devices(s: &mut Running<'_>, slots: &mut SlotAllocator) -> bool {
+        if acquire_devices(s, slots) {
+            return true;
+        }
+        // Give back what was acquired, so the ports and interrupt stay free for others.
+        for slot in [s.ports.take(), s.irq.take()].into_iter().flatten() {
+            if sys::destroy(slot).is_ok() {
+                slots.free(slot);
+            }
+        }
+        false
+    }
+
+    fn acquire_devices(s: &mut Running<'_>, slots: &mut SlotAllocator) -> bool {
         if let Some((base, count)) = s.config.ports {
             let Some(slot) = slots.allocate() else {
                 return false;
@@ -348,6 +368,10 @@ mod service_manager {
     /// Starts one run of a service (`spawn` waits out the CPU a just-reclaimed run gives back
     /// only at the next period; see `carv_rt::spawn::BUDGET_RETRIES`).
     fn launch(s: &mut Running<'_>, shared: &Shared, slots: &mut SlotAllocator) {
+        if s.config.console == ConsoleRole::Client {
+            s.badge = shared.next_badge.get();
+            shared.next_badge.set(s.badge + 1);
+        }
         let grants = grants_for(s, shared);
         let spec = Spec {
             grants: &grants,

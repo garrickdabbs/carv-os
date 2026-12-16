@@ -30,7 +30,8 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   each console client its own badged endpoint copy and hands out device capabilities from the IRQ
   control `init` now grants it. `carv-rt::spawn` grants name the child slot and badge. New
   `userland/chatter` and a `console` smoke scenario (two clients at once plus a typed line; `xtask`
-  scenarios can now type on the serial console and check the whole log).
+  scenarios can now type on the serial console and check the whole log)). Console input treats CR LF as one line end, a line part-way read belongs to its reader, and
+  `svcmgr` gives each console client run a fresh badge and frees device capabilities it could not use.
 - P3.3: `spawn` and `svcmgr` (#69). ADR-0004 (proposed) adds, without changing anything already
   assigned, a `CSpace` object type and `invoke` methods 9–14 (`ADDRESS_SPACE_WRITE`, `CSPACE_COPY`,
   `THREAD_BIND_CSPACE`, `THREAD_BIND_EXIT`, `THREAD_READ`, `BUDGET_RECLAIM`), and has the kernel map

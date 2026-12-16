@@ -988,6 +988,11 @@ fn io_port_objects_are_exclusive_and_bounded() {
             "overlapping a kernel range"
         );
         assert_eq!(
+            syscalls::create_io_port(k, b, 0xF7, 1),
+            Err(Error::PermissionDenied),
+            "every isa-debug-exit port exits QEMU"
+        );
+        assert_eq!(
             syscalls::create_io_port(k, b, 0x2F8, 0),
             Err(Error::InvalidArgument)
         );
