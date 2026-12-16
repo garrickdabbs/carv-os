@@ -19,6 +19,22 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P4.1: `blkd`, the virtio-blk block device service (#79). ADR-0006 (proposed) adds, without
+  changing anything already assigned, a `PciDevice` object type (12) and `invoke` methods 18–25:
+  `PCI_DEVICE_GET` on IRQ control (bridges refused, one object per function, BARs sized once),
+  `PCI_CONFIG_READ`/`PCI_CONFIG_WRITE` (BARs and identity registers are not writable),
+  `PCI_BAR_INFO`, `PCI_BAR_MAP` (uncached, tagged as device memory), `PCI_DMA_MAP` (physically
+  contiguous frames; the device's bus mastering is turned off before they are freed),
+  `FRAME_MAP` (reference-counted shared frames) and `ADDRESS_SPACE_UNMAP`. New pure crate
+  `carv-pci` (BAR decoding and emulation), `carv-frames` contiguous allocation, and
+  `carv-virtio`, the `virtio-drivers` 0.13 HAL for user-space drivers (bounce-buffered DMA,
+  polling). `svcmgr.conf` gains `pci=`, `serves=` and `uses=`; `blkd` serves `blk` (INFO, ATTACH a
+  shared 4 KiB buffer, READ, WRITE, FLUSH) and runs in every image. New `userland/blkcheck` and a
+  `blk` smoke scenario that writes a pattern, reboots on the same fresh disk and reads it back
+  (`xtask` scenarios can now boot twice). QEMU's virtio devices are attached modern-only
+  (`disable-legacy=on`). `zerocopy` is held below 0.8.64 and `thiserror` at 2.0.18 until the next
+  toolchain bump (newer zerocopy needs `allocator_api` on the pinned nightly; newer thiserror pulls
+  a second `syn`).
 - P3.4: the `cons` console service (#70). ADR-0005 (proposed) adds, without changing anything
   already assigned, an `IoPort` object type (11) with `invoke` methods 15–17 (`IO_PORT_GET` on IRQ
   control, `IO_PORT_IN`, `IO_PORT_OUT`; ports the kernel drives are refused and a port belongs to

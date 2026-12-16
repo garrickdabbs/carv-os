@@ -1,0 +1,11 @@
+[package]
+name = "carv-pci"
+description = "CarvOS PCI helpers shared by the kernel and drivers: BAR decoding and BAR-register emulation (pure, no_std, host-testable)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+carv-abi = { path = "../carv-abi" }

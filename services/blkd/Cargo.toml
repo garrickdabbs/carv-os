@@ -1,0 +1,16 @@
+[package]
+name = "blkd"
+description = "CarvOS block device service: virtio-blk over PCI, a sector read/write IPC API over shared frames (P4.1)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]
+carv-abi = { path = "../../crates/carv-abi" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+carv-rt = { path = "../../crates/carv-rt" }
+carv-virtio = { path = "../../crates/carv-virtio" }

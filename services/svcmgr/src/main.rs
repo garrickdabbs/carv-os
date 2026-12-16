@@ -25,8 +25,8 @@ mod service_manager {
     use carv_rt::spawn::{self, Child, Grant, Spec, SysKernel};
     use carv_rt::{println, runtime, sys};
     use svcmgr::{
-        CONSOLE_SLOT, ConsoleRole, DEVICE_CONTROL_SLOT, Decision, IRQ_SLOT, PORTS_SLOT, READY_SLOT,
-        Service,
+        CONSOLE_SLOT, ConsoleRole, DEVICE_CONTROL_SLOT, Decision, IRQ_SLOT, PCI_SLOT, PORTS_SLOT,
+        READY_SLOT, SERVES_SLOT, Service, USES_SLOT,
     };
 
     /// A service and what `svcmgr` knows about its current run.
@@ -34,13 +34,16 @@ mod service_manager {
         config: Service<'a>,
         image: &'a [u8],
         hash: Hash,
-        /// Badge on the current run's console capability: a new one for every run, so `cons`
-        /// never glues what a dead run left half-written to its successor's first line.
+        /// Badge on the current run's console and endpoint capabilities: a new one for every
+        /// run, so `cons` never glues what a dead run left half-written to its successor's first
+        /// line and no server mistakes a new run for the old one.
         badge: u64,
         /// `svcmgr`'s IoPort capability for the service, created once.
         ports: Option<u64>,
         /// `svcmgr`'s Irq capability for the service, created once.
         irq: Option<u64>,
+        /// `svcmgr`'s PciDevice capability for the service, created once.
+        pci: Option<u64>,
         child: Option<Child>,
         restarts: u32,
         killed: bool,
@@ -55,6 +58,8 @@ mod service_manager {
         events: u64,
         /// The console endpoint (unbadged), if any service uses the console.
         console: Option<u64>,
+        /// The named endpoints services serve (`serves=`), unbadged.
+        endpoints: Vec<(&'static str, u64)>,
         /// The badge the next console client run gets (0 is the server's).
         next_badge: core::cell::Cell<u64>,
     }
@@ -108,9 +113,17 @@ mod service_manager {
         } else {
             None
         };
+        let mut endpoints = Vec::new();
+        for name in svcmgr::served(&configs) {
+            match create(&mut slots, ObjectType::Endpoint) {
+                Some(ep) => endpoints.push((name, ep)),
+                None => return,
+            }
+        }
         let shared = Shared {
             events,
             console,
+            endpoints,
             next_badge: core::cell::Cell::new(1),
         };
 
@@ -145,6 +158,7 @@ mod service_manager {
                 badge: 0,
                 ports: None,
                 irq: None,
+                pci: None,
                 child: None,
                 restarts: 0,
                 killed: false,
@@ -195,7 +209,10 @@ mod service_manager {
             return true;
         }
         // Give back what was acquired, so the ports and interrupt stay free for others.
-        for slot in [s.ports.take(), s.irq.take()].into_iter().flatten() {
+        for slot in [s.ports.take(), s.irq.take(), s.pci.take()]
+            .into_iter()
+            .flatten()
+        {
             if sys::destroy(slot).is_ok() {
                 slots.free(slot);
             }
@@ -214,6 +231,35 @@ mod service_manager {
                     println!(
                         "svcmgr: {}: ports {base:#x}:{count} refused ({e:?}); skipped",
                         s.config.name
+                    );
+                    slots.free(slot);
+                    return false;
+                }
+            }
+        }
+        if let Some(m) = s.config.pci {
+            let Some(slot) = slots.allocate() else {
+                return false;
+            };
+            let id = carv_rt::carv_abi::pci::id(m.vendor, m.device);
+            match sys::pci_device_get(DEVICE_CONTROL_SLOT, id, u64::from(m.index), slot) {
+                Ok(f) => {
+                    println!(
+                        "svcmgr: {}: pci {:04x}:{:04x}@{} at {:02x}:{:02x}.{}",
+                        s.config.name,
+                        m.vendor,
+                        m.device,
+                        m.index,
+                        (f.location >> 8) & 0xff,
+                        (f.location >> 3) & 31,
+                        f.location & 7
+                    );
+                    s.pci = Some(slot);
+                }
+                Err(e) => {
+                    println!(
+                        "svcmgr: {}: pci {:04x}:{:04x}@{} refused ({e:?}); skipped",
+                        s.config.name, m.vendor, m.device, m.index
                     );
                     slots.free(slot);
                     return false;
@@ -280,6 +326,39 @@ mod service_manager {
                 rights: Rights::WRITE,
                 badge: 0,
             });
+        }
+        if let Some(pci) = s.pci {
+            grants.push(Grant {
+                slot: pci,
+                to: PCI_SLOT,
+                rights: Rights::READ | Rights::WRITE,
+                badge: 0,
+            });
+        }
+        let endpoint = |name: &str| {
+            shared
+                .endpoints
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, ep)| *ep)
+        };
+        if let Some(ep) = s.config.serves.and_then(endpoint) {
+            grants.push(Grant {
+                slot: ep,
+                to: SERVES_SLOT,
+                rights: Rights::READ | Rights::WRITE,
+                badge: 0,
+            });
+        }
+        for (i, name) in s.config.uses.iter().enumerate() {
+            if let Some(ep) = endpoint(name) {
+                grants.push(Grant {
+                    slot: ep,
+                    to: USES_SLOT + i as u64,
+                    rights: Rights::WRITE,
+                    badge: s.badge,
+                });
+            }
         }
         grants
     }
@@ -368,7 +447,7 @@ mod service_manager {
     /// Starts one run of a service (`spawn` waits out the CPU a just-reclaimed run gives back
     /// only at the next period; see `carv_rt::spawn::BUDGET_RETRIES`).
     fn launch(s: &mut Running<'_>, shared: &Shared, slots: &mut SlotAllocator) {
-        if s.config.console == ConsoleRole::Client {
+        if s.config.console == ConsoleRole::Client || !s.config.uses.is_empty() {
             s.badge = shared.next_badge.get();
             shared.next_badge.set(s.badge + 1);
         }

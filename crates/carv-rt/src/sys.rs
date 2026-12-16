@@ -1,4 +1,5 @@
-//! Syscall wrappers: one function per syscall and per `invoke` method (ABI v1 + ADR-0003).
+//! Syscall wrappers: one function per syscall and per `invoke` method (ABI v1, ADR-0003 to
+//! ADR-0006).
 //!
 //! `syscall` takes the number in `rax` and arguments in `rdi, rsi, rdx, r10, r8, r9`; it returns
 //! the status in `rax` and up to two results in `rdx` and `rsi`. All other registers survive.
@@ -293,4 +294,85 @@ pub fn io_port_in(port: u64, offset: u64, width: u64) -> Result<u64> {
 /// range in slot `port` (ADR-0005).
 pub fn io_port_out(port: u64, offset: u64, width: u64, value: u64) -> Result<()> {
     invoke(port, method::IO_PORT_OUT, [offset, width, value, 0]).map(|_| ())
+}
+
+/// Where the mapping methods of ADR-0006 put pages: the address space in a slot, or the
+/// caller's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Space {
+    /// The calling thread's address space.
+    Own,
+    /// The address space in this slot (needs `WRITE`).
+    Slot(u64),
+}
+
+impl Space {
+    const fn raw(self) -> u64 {
+        match self {
+            Self::Own => u64::MAX,
+            Self::Slot(slot) => slot,
+        }
+    }
+}
+
+/// What `PCI_DEVICE_GET` returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciFunction {
+    /// The slot of the new PciDevice capability.
+    pub slot: u64,
+    /// The function's [`carv_abi::pci::location`].
+    pub location: u64,
+}
+
+/// `PCI_DEVICE_GET`: creates a PciDevice capability for the `index`-th function with id `id`
+/// ([`carv_abi::pci::id`]) in the empty slot `dest`, through the IRQ-control capability
+/// `control` (ADR-0006).
+pub fn pci_device_get(control: u64, id: u64, index: u64, dest: u64) -> Result<PciFunction> {
+    let (slot, location) = invoke(control, method::PCI_DEVICE_GET, [id, index, dest, 0])?;
+    Ok(PciFunction { slot, location })
+}
+
+/// `PCI_CONFIG_READ`: the 32-bit configuration register at `offset` of the PciDevice in slot
+/// `device` (ADR-0006).
+pub fn pci_config_read(device: u64, offset: u64) -> Result<u32> {
+    invoke(device, method::PCI_CONFIG_READ, [offset, 0, 0, 0]).map(|(v, _)| v as u32)
+}
+
+/// `PCI_CONFIG_WRITE`: writes the 32-bit configuration register at `offset` (ADR-0006).
+pub fn pci_config_write(device: u64, offset: u64, value: u32) -> Result<()> {
+    invoke(
+        device,
+        method::PCI_CONFIG_WRITE,
+        [offset, u64::from(value), 0, 0],
+    )
+    .map(|_| ())
+}
+
+/// `PCI_BAR_INFO`: the address word (address with [`carv_abi::pci::bar`] flags) and size of
+/// BAR `bar` (ADR-0006).
+pub fn pci_bar_info(device: u64, bar: u64) -> Result<(u64, u64)> {
+    invoke(device, method::PCI_BAR_INFO, [bar, 0, 0, 0])
+}
+
+/// `PCI_BAR_MAP`: maps memory BAR `bar` at page `va` of `space`, uncached (ADR-0006).
+pub fn pci_bar_map(device: u64, bar: u64, va: u64, space: Space) -> Result<()> {
+    invoke(device, method::PCI_BAR_MAP, [bar, va, space.raw(), 0]).map(|_| ())
+}
+
+/// `PCI_DMA_MAP`: maps `pages` physically contiguous zeroed frames at page `va` of `space` and
+/// returns the first frame's physical address (ADR-0006).
+pub fn pci_dma_map(device: u64, va: u64, pages: u64, space: Space) -> Result<u64> {
+    invoke(device, method::PCI_DMA_MAP, [va, pages, space.raw(), 0]).map(|(phys, _)| phys)
+}
+
+/// `FRAME_MAP`: maps the Frame in slot `frame` at page `va` of `space` with
+/// [`carv_abi::map`] `flags` (only `WRITE`) (ADR-0006).
+pub fn frame_map(frame: u64, va: u64, flags: u64, space: Space) -> Result<()> {
+    invoke(frame, method::FRAME_MAP, [va, flags, space.raw(), 0]).map(|_| ())
+}
+
+/// `ADDRESS_SPACE_UNMAP`: unmaps the page at `va` of the address space in slot `space` and
+/// credits its charge (ADR-0006).
+pub fn unmap_page(space: u64, va: u64) -> Result<()> {
+    invoke(space, method::ADDRESS_SPACE_UNMAP, [va, 0, 0, 0]).map(|_| ())
 }

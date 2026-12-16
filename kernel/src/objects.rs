@@ -95,7 +95,39 @@ pub const fn object_bytes(ty: ObjectType) -> u64 {
         ObjectType::Irq | ObjectType::IrqControl => IRQ_BYTES,
         ObjectType::CSpace => cspace_bytes(carv_abi::cspace::DEFAULT_SLOTS),
         ObjectType::IoPort => IRQ_BYTES,
+        ObjectType::PciDevice => PCI_DEVICE_BYTES,
     }
+}
+
+/// Bytes charged for a PciDevice object: its BAR table and up to [`MAX_PCI_RECORDS`] mapping
+/// records.
+const PCI_DEVICE_BYTES: u64 = 512;
+/// Most BAR mappings plus DMA address spaces one PciDevice object records at a time.
+pub const MAX_PCI_RECORDS: usize = 16;
+
+/// A BAR mapped into an address space, so destroying the PciDevice can take it back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarMapping {
+    /// The address space.
+    pub space: ObjectId,
+    /// Where the BAR starts in it.
+    pub va: u64,
+    /// The BAR (index into [`PciDeviceObject::bars`]).
+    pub bar: usize,
+}
+
+/// One PCI function handed to a driver (ADR-0006).
+#[derive(Debug)]
+pub struct PciDeviceObject {
+    /// The function.
+    pub device: crate::platform::pci::PciDevice,
+    /// Its BARs, as sized when the object was created.
+    pub bars: [carv_pci::Bar; 6],
+    /// BARs mapped into address spaces.
+    pub mappings: alloc::vec::Vec<BarMapping>,
+    /// Address spaces holding DMA pages for this device: when one is destroyed the device's bus
+    /// mastering is turned off before its frames are freed.
+    pub dma_spaces: alloc::vec::Vec<ObjectId>,
 }
 
 /// A range of x86 I/O ports a capability holder may read and write (ADR-0005).
@@ -128,7 +160,9 @@ pub struct ThreadObject {
     pub cspace: Option<ObjectId>,
 }
 
-/// A frame object: one zeroed physical frame, freed when the object is destroyed.
+/// A frame object: one zeroed physical frame, which address spaces can map (`FRAME_MAP`). The
+/// object holds one reference (`mm::shared`); the frame is freed when the object is destroyed
+/// and no address space maps it any more (ADR-0006).
 #[derive(Debug)]
 pub struct FrameObject {
     frame: frame::Frame,
@@ -139,11 +173,16 @@ impl FrameObject {
     pub fn start(&self) -> u64 {
         self.frame.start().as_u64()
     }
+
+    /// The frame.
+    pub fn frame(&self) -> frame::Frame {
+        self.frame
+    }
 }
 
 impl Drop for FrameObject {
     fn drop(&mut self) {
-        frame::free(self.frame);
+        crate::mm::shared::release(self.frame);
     }
 }
 
@@ -172,6 +211,8 @@ pub enum Object {
     CSpace(SpaceId),
     /// A range of I/O ports.
     IoPort(IoPortRange),
+    /// A PCI function.
+    PciDevice(PciDeviceObject),
 }
 
 impl Object {
@@ -189,6 +230,7 @@ impl Object {
             Self::IrqControl => ObjectType::IrqControl,
             Self::CSpace(_) => ObjectType::CSpace,
             Self::IoPort(_) => ObjectType::IoPort,
+            Self::PciDevice(_) => ObjectType::PciDevice,
         }
     }
 }
@@ -349,6 +391,7 @@ impl ObjectRegistry {
                         4096,
                     );
                 }
+                crate::mm::shared::adopt(f);
                 Object::Frame(FrameObject { frame: f })
             }),
             ObjectType::Endpoint => Some(Object::Endpoint(Endpoint::new())),
@@ -359,7 +402,8 @@ impl ObjectRegistry {
             | ObjectType::Irq
             | ObjectType::IrqControl
             | ObjectType::CSpace
-            | ObjectType::IoPort => {
+            | ObjectType::IoPort
+            | ObjectType::PciDevice => {
                 self.credit(payer, bytes);
                 return Err(ObjectError::InvalidMethod);
             }

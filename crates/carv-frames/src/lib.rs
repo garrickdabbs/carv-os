@@ -187,6 +187,45 @@ impl<'a> BitmapAllocator<'a> {
         None
     }
 
+    /// Allocates `count` physically contiguous frames (first fit from the lowest index) and
+    /// returns the first one's index; each is freed on its own with [`free`](Self::free).
+    /// `None` when `count` is 0 or no run of that many free frames exists. For DMA buffers a
+    /// device reads by physical address (ADR-0006).
+    pub fn allocate_contiguous(&mut self, count: usize) -> Option<usize> {
+        if count == 0 || count > self.free {
+            return None;
+        }
+        let mut run_start = 0;
+        let mut run = 0;
+        let mut i = 0;
+        while i < self.frame_count {
+            // Skip whole used words quickly.
+            if i % 64 == 0 && self.bits[i / 64] == u64::MAX {
+                run = 0;
+                i += 64;
+                continue;
+            }
+            if self.used_bit(i) {
+                run = 0;
+            } else {
+                if run == 0 {
+                    run_start = i;
+                }
+                run += 1;
+                if run == count {
+                    for f in run_start..run_start + count {
+                        self.set_used(f, true);
+                        self.set_allocated(f, true);
+                    }
+                    self.free -= count;
+                    return Some(run_start);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// Returns a frame obtained from [`allocate`](Self::allocate). Reserved frames and frames that
     /// were never (or are no longer) allocated are rejected with [`FrameError::NotAllocated`].
     pub fn free(&mut self, index: usize) -> Result<(), FrameError> {
@@ -213,6 +252,37 @@ mod tests {
 
     fn fresh(frames: usize) -> (Vec<u64>, usize) {
         (vec![0u64; storage_words(frames)], frames)
+    }
+
+    #[test]
+    fn contiguous_runs_are_first_fit_and_freed_frame_by_frame() {
+        let (mut bits, n) = fresh(300);
+        let mut a = BitmapAllocator::new(&mut bits, n);
+        a.free_range(0, 300);
+        a.mark_used_range(3, 1).unwrap(); // a hole at 3: 0..3 is too short for 4
+        assert_eq!(a.allocate_contiguous(0), None);
+        assert_eq!(a.allocate_contiguous(4), Some(4));
+        assert!((4..8).all(|i| a.is_allocated(i)));
+        assert_eq!(a.free_frames(), 300 - 1 - 4);
+        assert_eq!(
+            a.allocate_contiguous(3),
+            Some(0),
+            "the earlier gap fits three"
+        );
+        // A run crossing a word boundary, past a fully used word.
+        a.mark_used_range(8, 120).unwrap();
+        assert_eq!(a.allocate_contiguous(100), Some(128));
+        assert_eq!(
+            a.allocate_contiguous(100),
+            None,
+            "only 72 frames are left in one run"
+        );
+        for i in 128..228 {
+            a.free(i).unwrap();
+        }
+        assert_eq!(a.allocate_contiguous(172), Some(128));
+        assert_eq!(a.free_frames(), 0);
+        assert_eq!(a.allocate_contiguous(1), None);
     }
 
     #[test]

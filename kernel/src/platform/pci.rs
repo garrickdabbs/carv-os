@@ -96,6 +96,82 @@ fn with_config_page<R>(phys: u64, f: impl FnOnce(u64) -> R) -> R {
     result
 }
 
+/// Reads the 32-bit configuration register at `offset` (4-byte aligned, below 4096) of the
+/// function whose configuration page is at `config_phys`.
+pub fn config_read(config_phys: u64, offset: u64) -> u32 {
+    debug_assert!(carv_pci::config_offset_valid(offset));
+    with_config_page(config_phys, |config| read_u32(config, offset))
+}
+
+/// Writes the 32-bit configuration register at `offset` of the function at `config_phys`.
+pub fn config_write(config_phys: u64, offset: u64, value: u32) {
+    debug_assert!(carv_pci::config_offset_valid(offset));
+    with_config_page(config_phys, |config| {
+        // SAFETY: `config` is a mapped configuration page and `offset` stays inside its 4 KiB;
+        // the caller decides which registers may be written (ADR-0006).
+        unsafe { core::ptr::write_volatile((config + offset) as *mut u32, value) }
+    });
+}
+
+/// Command register bits.
+pub mod command {
+    /// Respond to I/O-space accesses.
+    pub const IO_SPACE: u32 = 1 << 0;
+    /// Respond to memory-space accesses.
+    pub const MEMORY_SPACE: u32 = 1 << 1;
+    /// May master the bus (DMA).
+    pub const BUS_MASTER: u32 = 1 << 2;
+}
+
+/// Turns the function's bus mastering off, so it starts no more DMA. Status bits (the upper
+/// half, write-one-to-clear) are written as zero, which leaves them alone.
+pub fn stop_bus_master(config_phys: u64) {
+    let cmd = config_read(config_phys, 0x04) & 0xffff;
+    config_write(config_phys, 0x04, cmd & !command::BUS_MASTER);
+}
+
+/// Sizes the six BARs of the type-0 function at `config_phys` the standard way: with decoding
+/// off, write all ones to each register, read the mask back, restore the register.
+pub fn size_bars(config_phys: u64) -> [carv_pci::Bar; 6] {
+    let mut bars = [carv_pci::Bar::default(); 6];
+    with_config_page(config_phys, |config| {
+        let write = |offset: u64, value: u32| {
+            // SAFETY: as in `config_write`; only the command register and BARs are touched, and
+            // each is restored before the page is unmapped.
+            unsafe { core::ptr::write_volatile((config + offset) as *mut u32, value) }
+        };
+        let cmd = read_u32(config, 0x04) & 0xffff;
+        write(0x04, cmd & !(command::IO_SPACE | command::MEMORY_SPACE));
+        let mut i = 0u64;
+        while i < 6 {
+            let offset = carv_pci::BAR0 + 4 * i;
+            let lo = read_u32(config, offset);
+            let wide = lo & 1 == 0 && (lo >> 1) & 0b11 == 0b10 && i < 5;
+            let hi = if wide {
+                read_u32(config, offset + 4)
+            } else {
+                0
+            };
+            write(offset, u32::MAX);
+            let sized_lo = read_u32(config, offset);
+            write(offset, lo);
+            let sized_hi = if wide {
+                write(offset + 4, u32::MAX);
+                let v = read_u32(config, offset + 4);
+                write(offset + 4, hi);
+                v
+            } else {
+                0
+            };
+            let (bar, taken) = carv_pci::decode_bar([lo, hi], [sized_lo, sized_hi]);
+            bars[i as usize] = bar;
+            i += taken;
+        }
+        write(0x04, cmd);
+    });
+    bars
+}
+
 fn read_u32(config: u64, offset: u64) -> u32 {
     // SAFETY: `config` is a mapped configuration page and `offset` stays inside its 4 KiB;
     // reading configuration registers has no side effects for the header fields used here.
@@ -183,9 +259,8 @@ pub fn enumerate(regions: &[EcamRegion]) -> Vec<PciDevice> {
     found
 }
 
-/// Every function found by [`enumerate`] (empty before it runs). Consumers: the in-kernel tests
-/// now, the virtio drivers (P4) next.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Every function found by [`enumerate`] (empty before it runs), in enumeration order; the
+/// order `PCI_DEVICE_GET`'s index counts in (ADR-0006).
 pub fn devices() -> Vec<PciDevice> {
     without_interrupts(|| DEVICES.lock().clone())
 }
