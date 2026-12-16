@@ -80,12 +80,17 @@ mod network {
                 let log = received <= LOG_FIRST || received.is_multiple_of(LOG_EVERY);
                 match frame.arp {
                     Some(arp) if arp.op == ARP_REPLY => {
-                        println!(
-                            "netd: rx ARP reply {} is at {} ({} bytes, frame {received})",
-                            arp.sender_ip,
-                            arp.sender_mac,
-                            packet.len()
-                        );
+                        // Sampled like other frames, except the gateway's first answer, which
+                        // the smoke test waits for.
+                        let first_gateway = !gateway_seen && arp.sender_ip == GATEWAY;
+                        if log || first_gateway {
+                            println!(
+                                "netd: rx ARP reply {} is at {} ({} bytes, frame {received})",
+                                arp.sender_ip,
+                                arp.sender_mac,
+                                packet.len()
+                            );
+                        }
                         gateway_seen |= arp.sender_ip == GATEWAY;
                     }
                     Some(arp) => {
