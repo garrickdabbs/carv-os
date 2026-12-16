@@ -102,8 +102,10 @@ mod block {
                 Err(e) => return e,
             };
             loop {
-                // No request carries capabilities. One a client sends anyway lands in a free
-                // slot of ours and stays (ABI v1 has no way to delete just a capability).
+                // No request carries capabilities. One a client sends anyway lands in our first
+                // free slot and stays (ABI v1 has no way to delete just a capability), so the
+                // allocator must not hand that slot out again.
+                self.reserve_received(&message);
                 message = match Request::decode(&message) {
                     Some(request) => self.handle(received.badge, request),
                     None => blkd::error(Status::BadRequest),
@@ -112,6 +114,14 @@ mod block {
                     Ok(r) => r,
                     Err(e) => return e,
                 };
+            }
+        }
+
+        /// Marks the slots that capabilities in `message` arrived in as taken.
+        fn reserve_received(&mut self, message: &Message) {
+            let count = message.info.caps().min(message.caps.len());
+            for &slot in &message.caps[..count] {
+                self.slots.reserve(slot);
             }
         }
 

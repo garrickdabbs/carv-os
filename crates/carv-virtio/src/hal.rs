@@ -7,6 +7,7 @@ use carv_rt::sync::SpinLock;
 use carv_rt::sys::{self, Space};
 use virtio_drivers::transport::pci::PciTransport;
 use virtio_drivers::transport::pci::bus::{DeviceFunction, PciRoot};
+use virtio_drivers::transport::{DeviceStatus, Transport};
 use virtio_drivers::{BufferDirection, Hal, PhysAddr};
 
 use crate::{BAR_STRIDE, BOUNCE_PAGES, BouncePool, DMA_BASE, MMIO_BASE, RawConfig, ShadowConfig};
@@ -62,7 +63,12 @@ pub enum OpenError {
     Sys(carv_rt::SysError),
     /// `virtio-drivers` rejected the device.
     Virtio(virtio_drivers::transport::pci::VirtioPciError),
+    /// The device did not finish resetting within [`RESET_POLLS`] polls.
+    ResetTimeout,
 }
+
+/// Polls (each followed by a yield) to wait for a device reset to complete.
+pub const RESET_POLLS: u32 = 100_000;
 
 impl From<carv_rt::SysError> for OpenError {
     fn from(e: carv_rt::SysError) -> Self {
@@ -71,7 +77,8 @@ impl From<carv_rt::SysError> for OpenError {
 }
 
 /// Sets up the device behind the PciDevice capability in `slot` for `virtio-drivers`: maps its memory BARs at [`MMIO_BASE`], maps the bounce
-/// pool at [`DMA_BASE`], enables memory decoding and bus mastering, and returns the transport.
+/// pool at [`DMA_BASE`], enables memory decoding, resets the device, then enables bus mastering
+/// and returns the transport.
 /// Call once per process.
 pub fn open(slot: u64) -> Result<PciTransport, OpenError> {
     let mut bars = [Bar::default(); 6];
@@ -95,12 +102,13 @@ pub fn open(slot: u64) -> Result<PciTransport, OpenError> {
         pool_phys,
         pool: BouncePool::new((BOUNCE_PAGES * PAGE) as usize),
     });
+    // Memory decoding only for now: a previous run of this driver may have been killed with
+    // its virtqueues live, and the kernel only turned bus mastering off. Bus mastering comes
+    // back on after the device has been reset, so it cannot resume DMA into frames the kernel
+    // has since handed to someone else.
     let mut kernel = Kernel(slot);
-    let command = kernel.read(carv_abi::pci::COMMAND_REGISTER) & 0xffff;
-    kernel.write(
-        carv_abi::pci::COMMAND_REGISTER,
-        command | MEMORY_SPACE | BUS_MASTER,
-    );
+    let command = kernel.read(carv_abi::pci::COMMAND_REGISTER) & 0xffff & !BUS_MASTER;
+    kernel.write(carv_abi::pci::COMMAND_REGISTER, command | MEMORY_SPACE);
     let mut root = PciRoot::new(ShadowConfig::new(kernel, &bars));
     // `ShadowConfig` reaches the one function the capability names, whatever this says.
     let function = DeviceFunction {
@@ -108,7 +116,24 @@ pub fn open(slot: u64) -> Result<PciTransport, OpenError> {
         device: 0,
         function: 0,
     };
-    PciTransport::new::<CarvHal, _>(&mut root, function).map_err(OpenError::Virtio)
+    let mut transport =
+        PciTransport::new::<CarvHal, _>(&mut root, function).map_err(OpenError::Virtio)?;
+    // Virtio 1.2 §4.1.4.3.1: after writing 0 to `device_status` the driver waits until it
+    // reads back 0, which means the reset (and any DMA it stops) is complete.
+    transport.set_status(DeviceStatus::empty());
+    let mut polls = 0u32;
+    while !transport.get_status().is_empty() {
+        polls += 1;
+        if polls >= RESET_POLLS {
+            return Err(OpenError::ResetTimeout);
+        }
+        sys::yield_now();
+    }
+    Kernel(slot).write(
+        carv_abi::pci::COMMAND_REGISTER,
+        command | MEMORY_SPACE | BUS_MASTER,
+    );
+    Ok(transport)
 }
 
 /// The `virtio_drivers` HAL for a CarvOS driver process (after [`open`]).

@@ -40,11 +40,17 @@ impl Bar {
     }
 
     /// Builds a BAR back from `PCI_BAR_INFO`'s two result words.
+    /// An I/O BAR's flags are only bits 0–1 (bits 2–3 are port bits); a memory BAR's are 0–3.
     pub const fn from_words(word: u64, size: u64) -> Self {
+        let flags = if word & bar::IO != 0 {
+            bar::IO_FLAGS
+        } else {
+            bar::FLAGS
+        };
         Self {
-            address: word & !bar::FLAGS,
+            address: word & !flags,
             size,
-            flags: word & bar::FLAGS,
+            flags: word & flags,
         }
     }
 
@@ -250,6 +256,19 @@ mod tests {
         };
         assert_eq!(Bar::from_words(b.word(), b.size), b);
         assert!(b.is_memory());
+        // Four ports at 0xc044: bit 2 is a port bit, not WIDE.
+        let (io, _) = decode_bar([0xc045, 0], [0xffff_fffd, 0]);
+        assert_eq!((io.address, io.size, io.flags), (0xc044, 4, bar::IO));
+        assert_eq!(Bar::from_words(io.word(), io.size), io);
+        let shadow = BarShadow::new(&[
+            io,
+            Bar::default(),
+            Bar::default(),
+            Bar::default(),
+            Bar::default(),
+            Bar::default(),
+        ]);
+        assert_eq!(shadow.read(BAR0), Some(0xc045));
         assert!(b.covers(0x80_0000_4000, 0x4000));
         assert!(b.covers(0x80_0000_7000, 0x1000));
         assert!(!b.covers(0x80_0000_7001, 0x1000));

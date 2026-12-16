@@ -349,8 +349,11 @@ pub mod pci {
         pub const WIDE: u64 = 1 << 2;
         /// Prefetchable memory.
         pub const PREFETCHABLE: u64 = 1 << 3;
-        /// The flag bits; the address is the rest.
+        /// The flag bits of a memory BAR; the address is the rest.
         pub const FLAGS: u64 = 0xf;
+        /// The flag bits of an I/O BAR (only [`IO`]; bits 2 and 3 belong to the port number,
+        /// so an I/O word never carries [`WIDE`] or [`PREFETCHABLE`]).
+        pub const IO_FLAGS: u64 = 0x3;
     }
 }
 
