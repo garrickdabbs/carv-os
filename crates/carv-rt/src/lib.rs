@@ -11,7 +11,10 @@
 //! - [`println!`]/[`print!`], sent to the kernel's `debug_putc` or, once a console capability is
 //!   installed with `console::set_console_cap`, to a console server ([`console`]).
 //!
-//! - typed IPC request/response helpers and a server loop ([`ipc`], P3.2).
+//! - typed IPC request/response helpers and a server loop ([`ipc`], P3.2);
+//! - [`spawn`]: load an ELF image into a new process with its own budget, address space and
+//!   CSpace, holding only the capabilities the parent grants, and [`slots`] to hand out the
+//!   parent's own CSpace slots (P3.3).
 //!
 //! The hardware-facing parts are compiled only for the kernel target (`target_os = "none"`), so
 //! the pure logic — heap growth, console encoding, status decoding — is unit-tested on the host.
@@ -41,6 +44,8 @@ pub mod console;
 pub mod error;
 pub mod heap;
 pub mod ipc;
+pub mod slots;
+pub mod spawn;
 pub mod sync;
 
 #[cfg(target_os = "none")]
@@ -50,16 +55,17 @@ pub mod sys;
 
 pub use error::{Result, SysError};
 
-/// Declares the program's entry point: `entry!(main)` defines `_start`, which calls `fn main()`
-/// and then exits the thread. Use it once, in a `#![no_main]` binary.
+/// Declares the program's entry point: `entry!(main)` defines `_start`, which records the word
+/// the program was started with (`rdi`, see `runtime::start_arg`), calls `fn main()` and then
+/// exits the thread. Use it once, in a `#![no_main]` binary.
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {
         /// The program's entry point, started by the kernel in ring 3.
         #[unsafe(no_mangle)]
-        pub extern "C" fn _start() -> ! {
+        pub extern "C" fn _start(arg: u64) -> ! {
             let main: fn() = $main;
-            $crate::runtime::start(main)
+            $crate::runtime::start(main, arg)
         }
     };
 }

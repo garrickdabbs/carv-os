@@ -15,12 +15,12 @@ use alloc::collections::BTreeMap;
 
 use carv_abi::ObjectType;
 use carv_budget::Budget;
-use carv_caps::CapSpaces;
+use carv_caps::{CapSpaces, SpaceId};
 
 use crate::ipc::{Endpoint, IrqLine, Notification};
 use crate::mm::address_space::AddressSpace;
 use crate::mm::frame;
-use crate::scheduler::Scheduler;
+use crate::scheduler::{Exit, Scheduler};
 use crate::sync::{SpinLock, without_interrupts};
 
 /// Stable identity of a registry object; also the object id stored in capabilities.
@@ -69,6 +69,15 @@ const NOTIFICATION_BYTES: u64 = 64;
 const BUDGET_BYTES: u64 = 128;
 const REPLY_BYTES: u64 = 64;
 const IRQ_BYTES: u64 = 64;
+/// Bytes charged for a CSpace object itself; each slot adds [`CSPACE_SLOT_BYTES`].
+const CSPACE_BYTES: u64 = 64;
+/// Bytes charged per CSpace slot (the slot plus its derivation-tree node).
+pub const CSPACE_SLOT_BYTES: u64 = 64;
+
+/// Bytes charged for a CSpace of `slots` slots.
+pub const fn cspace_bytes(slots: u64) -> u64 {
+    CSPACE_BYTES + slots * CSPACE_SLOT_BYTES
+}
 
 /// CPU period every budget uses (10 ms, ten timer ticks).
 pub const CPU_PERIOD_NS: u64 = 10_000_000;
@@ -84,7 +93,21 @@ pub const fn object_bytes(ty: ObjectType) -> u64 {
         ObjectType::Budget => BUDGET_BYTES,
         ObjectType::Reply => REPLY_BYTES,
         ObjectType::Irq | ObjectType::IrqControl => IRQ_BYTES,
+        ObjectType::CSpace => cspace_bytes(carv_abi::cspace::DEFAULT_SLOTS),
     }
+}
+
+/// Registry state of a thread object; the control block itself lives in the scheduler under the
+/// same id and is freed when the thread ends, so what must outlive it is kept here (ADR-0004).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThreadObject {
+    /// Why the thread ended, once it has.
+    pub exit: Option<Exit>,
+    /// Notification signalled when the thread ends (`THREAD_BIND_EXIT`).
+    pub exit_notification: Option<ObjectId>,
+    /// CSpace object the thread will run in once started (`THREAD_BIND_CSPACE`); `None` runs it
+    /// in the CSpace of the thread that starts it.
+    pub cspace: Option<ObjectId>,
 }
 
 /// A frame object: one zeroed physical frame, freed when the object is destroyed.
@@ -109,7 +132,7 @@ impl Drop for FrameObject {
 /// The state behind one object id.
 pub enum Object {
     /// A thread; its control block lives in the scheduler under the same id.
-    Thread,
+    Thread(ThreadObject),
     /// A user address space.
     AddressSpace(AddressSpace),
     /// One physical frame.
@@ -127,13 +150,15 @@ pub enum Object {
     Irq(IrqLine),
     /// The authority to create Irq objects.
     IrqControl,
+    /// A capability table threads can run in; the table itself lives in [`Kernel::caps`].
+    CSpace(SpaceId),
 }
 
 impl Object {
     /// The ABI type of this object.
     pub fn object_type(&self) -> ObjectType {
         match self {
-            Self::Thread => ObjectType::Thread,
+            Self::Thread(_) => ObjectType::Thread,
             Self::AddressSpace(_) => ObjectType::AddressSpace,
             Self::Frame(_) => ObjectType::Frame,
             Self::Endpoint(_) => ObjectType::Endpoint,
@@ -142,6 +167,7 @@ impl Object {
             Self::Reply => ObjectType::Reply,
             Self::Irq(_) => ObjectType::Irq,
             Self::IrqControl => ObjectType::IrqControl,
+            Self::CSpace(_) => ObjectType::CSpace,
         }
     }
 }
@@ -269,8 +295,8 @@ impl ObjectRegistry {
         Ok(id)
     }
 
-    /// Charges `payer` for an object of type `ty` and builds its initial state (threads and
-    /// IRQ objects are built by their owners and stored with [`Self::insert`]).
+    /// Charges `payer` for an object of type `ty` and builds its initial state (threads, CSpaces
+    /// and IRQ objects are built by their owners and stored with [`Self::insert`]).
     pub fn create(&mut self, ty: ObjectType, payer: ObjectId) -> Result<ObjectId, ObjectError> {
         let bytes = object_bytes(ty);
         // Charge first so an unfunded request allocates nothing.
@@ -292,7 +318,11 @@ impl ObjectRegistry {
             ObjectType::Endpoint => Some(Object::Endpoint(Endpoint::new())),
             ObjectType::Notification => Some(Object::Notification(Notification::new())),
             ObjectType::Reply => Some(Object::Reply),
-            ObjectType::Thread | ObjectType::Budget | ObjectType::Irq | ObjectType::IrqControl => {
+            ObjectType::Thread
+            | ObjectType::Budget
+            | ObjectType::Irq
+            | ObjectType::IrqControl
+            | ObjectType::CSpace => {
                 self.credit(payer, bytes);
                 return Err(ObjectError::InvalidMethod);
             }

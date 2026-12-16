@@ -1,0 +1,12 @@
+[package]
+name = "cons"
+description = "CarvOS console service (P3.3 stand-in: reports in and waits; the console itself is P3.4)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[target.'cfg(target_os = "none")'.dependencies]
+carv-rt = { path = "../../crates/carv-rt" }

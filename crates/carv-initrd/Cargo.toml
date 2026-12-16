@@ -1,0 +1,20 @@
+[package]
+name = "carv-initrd"
+description = "CarvOS initrd archive: a flat file table with a BLAKE3 hash per file (pure, no_std, host-testable)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# Portable Rust only: "pure" drops the C and assembly back ends and the no_* features drop the SIMD
+# intrinsics modules, which x86_64-unknown-none (no SSE in ring 3 or the kernel) cannot use and which
+# trigger a future-incompatibility lint there. The files hashed are small; speed does not matter.
+blake3 = { version = "1", default-features = false, features = [
+    "pure",
+    "no_sse2",
+    "no_sse41",
+    "no_avx2",
+    "no_avx512",
+] }

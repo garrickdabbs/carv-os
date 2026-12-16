@@ -1,0 +1,16 @@
+[package]
+name = "svcmgr"
+description = "CarvOS service manager: starts services from the initrd, records their BLAKE3 hashes and restarts them when they end"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]
+carv-abi = { path = "../../crates/carv-abi" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+carv-initrd = { path = "../../crates/carv-initrd" }
+carv-rt = { path = "../../crates/carv-rt" }

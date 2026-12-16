@@ -19,6 +19,19 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P3.3: `spawn` and `svcmgr` (#69). ADR-0004 (proposed) adds, without changing anything already
+  assigned, a `CSpace` object type and `invoke` methods 9–14 (`ADDRESS_SPACE_WRITE`, `CSPACE_COPY`,
+  `THREAD_BIND_CSPACE`, `THREAD_BIND_EXIT`, `THREAD_READ`, `BUDGET_RECLAIM`), and has the kernel map
+  a read-only copy of a `boot/initrd` module into `init` at `0x2000_0000`. `carv-rt::spawn` starts
+  an ELF image as a new process with its own child budget, address space and CSpace, holding only
+  the capabilities the parent grants, and reclaims it through its budget; `carv-rt::slots` hands out
+  CSpace slots. New crates: `carv-elf` (the kernel's ELF validator, now shared and host-tested) and
+  `carv-initrd` (a flat archive with a BLAKE3 hash per file). New services: `services/svcmgr`
+  (reads `svcmgr.conf` from the initrd, checks and logs each binary's BLAKE3, starts each service,
+  restarts it up to three times when its thread ends) and a stand-in `services/cons` (the console
+  itself is P3.4). `init` starts `svcmgr`. `cargo xtask` builds the services, packs
+  `target/initrd` into every image as `boot():/boot/initrd`, and gains a `restart` smoke scenario
+  that kills `cons` once and checks that `svcmgr` restarts it.
 - P3.2: `carv-rt::ipc`, the IPC helper layer (#68): the `Wire` trait for typed request/response
   messages, a `Client` over a `Channel`, a `serve` loop (and `server!` macro) over an `Endpoint` using
   `recv`/`reply_recv`, `ERROR_LABEL` replies for undecodable requests, and kernel-syscall transports;

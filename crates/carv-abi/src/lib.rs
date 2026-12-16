@@ -173,6 +173,8 @@ pub enum ObjectType {
     Irq = 8,
     /// The authority to create [`ObjectType::Irq`] capabilities.
     IrqControl = 9,
+    /// A capability table a new thread can run in (ADR-0004).
+    CSpace = 10,
 }
 
 impl ObjectType {
@@ -188,6 +190,7 @@ impl ObjectType {
             7 => Some(Self::Reply),
             8 => Some(Self::Irq),
             9 => Some(Self::IrqControl),
+            10 => Some(Self::CSpace),
             _ => None,
         }
     }
@@ -207,7 +210,8 @@ pub mod method {
     /// Budget: creates an object of type `a0` charged to this budget and installs a capability
     /// with all rights in the caller's empty slot `a1`. For a child budget, `a2` is its CPU
     /// allowance per period (ns) and `a3` its memory limit (bytes), both carved out of this
-    /// budget. Needs `WRITE`.
+    /// budget. For a CSpace, `a2` is its slot count (1 to [`super::cspace::MAX_SLOTS`]; 0 means
+    /// [`super::cspace::DEFAULT_SLOTS`]). Needs `WRITE`.
     pub const BUDGET_CREATE: u64 = 3;
     /// Thread (not yet started): starts it at `rip = a0`, `rsp = a1` with `rdi = a2`, sharing the
     /// caller's CSpace, in the address space named by slot `a3` (or the caller's own when
@@ -225,6 +229,59 @@ pub mod method {
     pub const IRQ_BIND: u64 = 7;
     /// Irq: masks the line and drops its notification. Needs `WRITE`.
     pub const IRQ_UNBIND: u64 = 8;
+    /// Address space (ADR-0004): copies `a2` bytes (at most [`super::WRITE_MAX_BYTES`]) from the
+    /// caller's memory at `a1` to `a0` in this address space, whose pages there must already be
+    /// mapped (any permissions). Refused while a live thread runs in the address space. Needs
+    /// `WRITE`.
+    pub const ADDRESS_SPACE_WRITE: u64 = 9;
+    /// CSpace (ADR-0004): copies the capability in the caller's slot `a0` into this CSpace's
+    /// empty slot `a1` with rights `a2` (a subset of the source's), as a child of the source so
+    /// revoking the source removes the copy. Needs `WRITE` on the CSpace and `GRANT` on the
+    /// source; `a3` must be 0.
+    pub const CSPACE_COPY: u64 = 10;
+    /// Thread, not yet started (ADR-0004): it will run in the CSpace in slot `a0` instead of the
+    /// caller's when [`THREAD_START`] starts it. Needs `WRITE` on both.
+    pub const THREAD_BIND_CSPACE: u64 = 11;
+    /// Thread (ADR-0004): signals the notification in slot `a0` once when the thread ends, for
+    /// any reason (exit, destruction, fault). Needs `WRITE` on both.
+    pub const THREAD_BIND_EXIT: u64 = 12;
+    /// Thread (ADR-0004): returns its [`super::thread_state`] in `rdx` and, once it has ended,
+    /// the [`super::thread_exit`] reason in `rsi`. Needs `READ`.
+    pub const THREAD_READ: u64 = 13;
+    /// Budget, not the root (ADR-0004): destroys every object it pays for (child budgets
+    /// first, recursively), then the budget itself. Needs `WRITE`.
+    pub const BUDGET_RECLAIM: u64 = 14;
+}
+
+/// Most bytes one [`method::ADDRESS_SPACE_WRITE`] copies (one page).
+pub const WRITE_MAX_BYTES: u64 = 4096;
+
+/// Sizes of CSpaces created with [`method::BUDGET_CREATE`] (ADR-0004).
+pub mod cspace {
+    /// Slots of a CSpace created with `a2 == 0`.
+    pub const DEFAULT_SLOTS: u64 = 64;
+    /// Most slots a CSpace may have.
+    pub const MAX_SLOTS: u64 = 1024;
+}
+
+/// Thread states reported by [`method::THREAD_READ`] (ADR-0004).
+pub mod thread_state {
+    /// Created, not started yet.
+    pub const INACTIVE: u64 = 0;
+    /// Started and not ended (ready, running or blocked).
+    pub const ALIVE: u64 = 1;
+    /// Ended; the exit reason is in `rsi`.
+    pub const DEAD: u64 = 2;
+}
+
+/// Why a thread ended, as reported by [`method::THREAD_READ`] (ADR-0004).
+pub mod thread_exit {
+    /// Still running (or never started).
+    pub const NONE: u64 = 0;
+    /// Its thread object was destroyed.
+    pub const DESTROYED: u64 = 1;
+    /// It raised a CPU exception in ring 3.
+    pub const FAULTED: u64 = 2;
 }
 
 /// Flags for [`method::ADDRESS_SPACE_MAP`]. Writable and executable together are rejected (W^X).
@@ -253,6 +310,11 @@ pub mod init {
     pub const STACK_TOP: u64 = 0x0000_7fff_0000_0000;
     /// Pages of initial stack.
     pub const STACK_PAGES: u64 = 4;
+    /// Where the kernel maps a read-only copy of the `initrd` boot module, if there is one
+    /// (ADR-0004); its length in bytes is the root task's first argument (`rdi`, 0 without one).
+    pub const INITRD_BASE: u64 = 0x0000_0000_2000_0000;
+    /// Largest initrd the kernel maps (512 MiB, up to the user heap at 1 GiB).
+    pub const INITRD_MAX_BYTES: u64 = 0x2000_0000;
 }
 
 /// First address past the user half of every address space; user pages lie below it.
@@ -349,9 +411,14 @@ mod tests {
     fn object_types_and_methods_are_stable() {
         assert_eq!(ObjectType::from_raw(1), Some(ObjectType::Thread));
         assert_eq!(ObjectType::from_raw(9), Some(ObjectType::IrqControl));
+        assert_eq!(ObjectType::from_raw(10), Some(ObjectType::CSpace));
         assert_eq!(ObjectType::from_raw(0), None);
-        assert_eq!(ObjectType::from_raw(10), None);
+        assert_eq!(ObjectType::from_raw(11), None);
         assert_eq!(method::IRQ_UNBIND, 8);
+        assert_eq!(method::BUDGET_RECLAIM, 14);
+        assert_eq!(thread_state::DEAD, 2);
+        assert_eq!(thread_exit::FAULTED, 2);
+        const { assert!(init::INITRD_BASE + init::INITRD_MAX_BYTES <= 0x4000_0000) };
         assert_eq!(init::FIRST_FREE, 4);
         const { assert!(init::STACK_TOP <= USER_TOP) };
     }

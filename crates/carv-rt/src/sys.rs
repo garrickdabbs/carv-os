@@ -217,3 +217,61 @@ pub fn irq_bind(irq: u64, notification: u64) -> Result<()> {
 pub fn irq_unbind(irq: u64) -> Result<()> {
     invoke(irq, method::IRQ_UNBIND, [0; 4]).map(|_| ())
 }
+
+/// `ADDRESS_SPACE_WRITE`: copies `bytes` (at most [`carv_abi::WRITE_MAX_BYTES`]) to `va` in the
+/// address space in slot `space`, whose pages there must be mapped and which no live thread may
+/// be running in (ADR-0004).
+pub fn address_space_write(space: u64, va: u64, bytes: &[u8]) -> Result<()> {
+    let ptr = bytes.as_ptr() as u64;
+    invoke(
+        space,
+        method::ADDRESS_SPACE_WRITE,
+        [va, ptr, bytes.len() as u64, 0],
+    )
+    .map(|_| ())
+}
+
+/// `CSPACE_COPY`: copies the capability in the caller's slot `from` into the empty slot `to` of
+/// the CSpace in slot `cspace`, with `rights` (a subset of the source's; the source needs
+/// `GRANT`). The copy is a child of the source, so revoking the source removes it (ADR-0004).
+pub fn cspace_copy(cspace: u64, from: u64, to: u64, rights: Rights) -> Result<()> {
+    invoke(
+        cspace,
+        method::CSPACE_COPY,
+        [from, to, u64::from(rights.bits()), 0],
+    )
+    .map(|_| ())
+}
+
+/// `THREAD_BIND_CSPACE`: the not-yet-started thread in slot `thread` will run in the CSpace in
+/// slot `cspace` (ADR-0004).
+pub fn thread_bind_cspace(thread: u64, cspace: u64) -> Result<()> {
+    invoke(thread, method::THREAD_BIND_CSPACE, [cspace, 0, 0, 0]).map(|_| ())
+}
+
+/// `THREAD_BIND_EXIT`: the notification in slot `notification` is signalled once when the
+/// thread in slot `thread` ends (ADR-0004).
+pub fn thread_bind_exit(thread: u64, notification: u64) -> Result<()> {
+    invoke(thread, method::THREAD_BIND_EXIT, [notification, 0, 0, 0]).map(|_| ())
+}
+
+/// What `THREAD_READ` reports about a thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadStatus {
+    /// A [`carv_abi::thread_state`] value.
+    pub state: u64,
+    /// A [`carv_abi::thread_exit`] value.
+    pub exit: u64,
+}
+
+/// `THREAD_READ`: the state of the thread in slot `thread` (ADR-0004).
+pub fn thread_read(thread: u64) -> Result<ThreadStatus> {
+    let (state, exit) = invoke(thread, method::THREAD_READ, [0; 4])?;
+    Ok(ThreadStatus { state, exit })
+}
+
+/// `BUDGET_RECLAIM`: destroys everything the budget in slot `budget` pays for, then the budget
+/// (ADR-0004).
+pub fn budget_reclaim(budget: u64) -> Result<()> {
+    invoke(budget, method::BUDGET_RECLAIM, [0; 4]).map(|_| ())
+}
