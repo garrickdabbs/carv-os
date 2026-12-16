@@ -21,10 +21,12 @@ use crate::arch::x86_64::ioapic;
 use crate::arch::x86_64::syscall::{SyscallFrame, UserContext};
 use crate::ipc::{self, IrqLine};
 use crate::kprintln;
-use crate::mm::address_space::{Access, AddressSpace, MapUserError};
+use crate::mm::address_space::{Access, AddressSpace, MapUserError, UnmapUserError};
 use crate::objects::{
-    self, IoPortRange, Kernel, Object, ObjectError, ObjectId, ThreadObject, object_bytes,
+    self, BarMapping, IoPortRange, Kernel, MAX_PCI_RECORDS, Object, ObjectError, ObjectId,
+    PciDeviceObject, ThreadObject, object_bytes,
 };
+use crate::platform::pci;
 use crate::scheduler::{self, Exit, Ipc, State, TICK_NS, ThreadId, Wait};
 
 const MESSAGE_BYTES: usize = size_of::<Message>();
@@ -487,6 +489,8 @@ pub fn destroy_object(k: &mut Kernel, id: ObjectId) -> Result<(), Error> {
         Object::CSpace(space) if cspace_in_use(k, *space) => {
             return Err(ObjectError::InUse.into());
         }
+        Object::AddressSpace(_) => quiesce_devices_of(k, id),
+        Object::PciDevice(_) => release_pci_device(k, id),
         Object::Thread(_) => kill_thread(k, id, Exit::Destroyed),
         Object::Irq(line) => ioapic::set_masked(line.gsi, true),
         Object::Notification(_) => {
@@ -632,7 +636,10 @@ fn invoke(k: &mut Kernel, slot: u64, m: u64, a: [u64; 4]) -> Step {
                 ObjectType::Budget => k.objects.create_budget(b, a[2], a[3], now_ns())?,
                 ObjectType::Thread => create_thread(k, b)?,
                 ObjectType::CSpace => create_cspace(k, b, a[2])?,
-                ObjectType::Irq | ObjectType::IrqControl | ObjectType::IoPort => {
+                ObjectType::Irq
+                | ObjectType::IrqControl
+                | ObjectType::IoPort
+                | ObjectType::PciDevice => {
                     return Err(Error::InvalidArgument);
                 }
                 _ => k.objects.create(ty, b)?,
@@ -800,7 +807,360 @@ fn invoke(k: &mut Kernel, slot: u64, m: u64, a: [u64; 4]) -> Step {
             result?;
             Ok(Outcome::Done(0, 0))
         }
+        method::PCI_DEVICE_GET => {
+            typed_cap(k, slot, Rights::WRITE, ObjectType::IrqControl)?;
+            let dest = empty_slot(k, space, a[2])?;
+            let payer = k
+                .sched
+                .current_tcb()
+                .budget
+                .unwrap_or_else(|| k.objects.root_budget());
+            let (id, location) = create_pci_device(k, payer, a[0], a[1])?;
+            if let Err(e) = k.caps.insert(space, dest, id, Rights::ALL, 0) {
+                let _ = k.objects.remove(id);
+                return Err(caps_error(e));
+            }
+            Ok(Outcome::Done(dest as u64, location))
+        }
+        method::PCI_CONFIG_READ => {
+            let d = typed_cap(k, slot, Rights::READ, ObjectType::PciDevice)?.object();
+            if !carv_pci::config_offset_valid(a[0]) {
+                return Err(Error::InvalidArgument);
+            }
+            let config = pci_device(k, d)?.device.config_phys;
+            Ok(Outcome::Done(u64::from(pci::config_read(config, a[0])), 0))
+        }
+        method::PCI_CONFIG_WRITE => {
+            let d = typed_cap(k, slot, Rights::WRITE, ObjectType::PciDevice)?.object();
+            let value = u32::try_from(a[1]).map_err(|_| Error::InvalidArgument)?;
+            if !carv_pci::config_offset_valid(a[0]) {
+                return Err(Error::InvalidArgument);
+            }
+            if !carv_pci::config_writable(a[0]) {
+                return Err(Error::PermissionDenied);
+            }
+            let config = pci_device(k, d)?.device.config_phys;
+            pci::config_write(config, a[0], value);
+            Ok(Outcome::Done(0, 0))
+        }
+        method::PCI_BAR_INFO => {
+            let d = typed_cap(k, slot, Rights::READ, ObjectType::PciDevice)?.object();
+            let index = usize::try_from(a[0])
+                .ok()
+                .filter(|i| *i < 6)
+                .ok_or(Error::InvalidArgument)?;
+            let bar = pci_device(k, d)?.bars[index];
+            Ok(Outcome::Done(bar.word(), bar.size))
+        }
+        method::PCI_BAR_MAP => {
+            let d = typed_cap(k, slot, Rights::WRITE, ObjectType::PciDevice)?.object();
+            let target = target_space(k, a[2])?;
+            map_bar(k, d, a[0], a[1], target)?;
+            Ok(Outcome::Done(0, 0))
+        }
+        method::PCI_DMA_MAP => {
+            let d = typed_cap(k, slot, Rights::WRITE, ObjectType::PciDevice)?.object();
+            let target = target_space(k, a[2])?;
+            let phys = map_dma(k, d, a[0], a[1], target)?;
+            Ok(Outcome::Done(phys, 0))
+        }
+        method::FRAME_MAP => {
+            let write = a[1] == map::WRITE;
+            if a[1] != 0 && !write {
+                return Err(Error::InvalidArgument);
+            }
+            let need = if write {
+                Rights::READ | Rights::WRITE
+            } else {
+                Rights::READ
+            };
+            let f = typed_cap(k, slot, need, ObjectType::Frame)?.object();
+            let target = target_space(k, a[2])?;
+            map_frame(k, f, a[0], write, target)?;
+            Ok(Outcome::Done(0, 0))
+        }
+        method::ADDRESS_SPACE_UNMAP => {
+            let s = typed_cap(k, slot, Rights::WRITE, ObjectType::AddressSpace)?.object();
+            unmap_page(k, s, a[0])?;
+            Ok(Outcome::Done(0, 0))
+        }
         _ => Err(Error::InvalidOperation),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// PCI devices, DMA and shared frames (ADR-0006)
+
+/// The address-space object a mapping method names: slot `slot` (needs `WRITE`), or the
+/// caller's own for `u64::MAX`.
+fn target_space(k: &mut Kernel, slot: u64) -> Result<ObjectId, Error> {
+    if slot == u64::MAX {
+        k.sched.current_tcb().space.ok_or(Error::InvalidOperation)
+    } else {
+        Ok(typed_cap(k, slot, Rights::WRITE, ObjectType::AddressSpace)?.object())
+    }
+}
+
+fn pci_device(k: &mut Kernel, id: ObjectId) -> Result<&mut PciDeviceObject, Error> {
+    match k.objects.get_mut(id) {
+        Some(Object::PciDevice(d)) => Ok(d),
+        _ => Err(Error::InvalidCapability),
+    }
+}
+
+fn space_mut(k: &mut Kernel, id: ObjectId) -> Result<&mut AddressSpace, Error> {
+    match k.objects.get_mut(id) {
+        Some(Object::AddressSpace(a)) => Ok(a),
+        _ => Err(Error::InvalidCapability),
+    }
+}
+
+/// `PCI_DEVICE_GET`: a PciDevice object for the `index`-th function with id `id`
+/// (`vendor << 16 | device`), paid for by `payer`. Returns the object and its location.
+pub fn create_pci_device(
+    k: &mut Kernel,
+    payer: ObjectId,
+    id: u64,
+    index: u64,
+) -> Result<(ObjectId, u64), Error> {
+    if id >> 32 != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let (vendor, device_id) = ((id >> 16) as u16, id as u16);
+    let index = usize::try_from(index).map_err(|_| Error::InvalidArgument)?;
+    let device = pci::devices()
+        .into_iter()
+        .filter(|d| d.vendor == vendor && d.device_id == device_id)
+        .nth(index)
+        .ok_or(Error::InvalidArgument)?;
+    // Bridges (host, ISA/LPC, PCI-to-PCI) hold the platform together; only endpoints are
+    // handed out.
+    if device.header_type != 0 || device.class == 0x06 {
+        return Err(Error::PermissionDenied);
+    }
+    let claimed = k.objects.ids().any(
+        |(_, o)| matches!(o, Object::PciDevice(d) if d.device.config_phys == device.config_phys),
+    );
+    if claimed {
+        return Err(Error::InvalidOperation);
+    }
+    let bars = pci::size_bars(device.config_phys);
+    let location =
+        carv_abi::pci::location(device.segment, device.bus, device.device, device.function);
+    let object = Object::PciDevice(PciDeviceObject {
+        device,
+        bars,
+        mappings: Vec::new(),
+        dma_spaces: Vec::new(),
+    });
+    let id = k
+        .objects
+        .insert(payer, object, object_bytes(ObjectType::PciDevice))?;
+    Ok((id, location))
+}
+
+/// Forgets mapping records of address spaces that no longer exist.
+fn prune_pci_records(k: &mut Kernel, d: ObjectId) {
+    let live: Vec<ObjectId> = k
+        .objects
+        .ids()
+        .filter(|(_, o)| matches!(o, Object::AddressSpace(_)))
+        .map(|(id, _)| id)
+        .collect();
+    if let Ok(dev) = pci_device(k, d) {
+        dev.mappings.retain(|m| live.contains(&m.space));
+        dev.dma_spaces.retain(|s| live.contains(s));
+    }
+}
+
+fn records_full(dev: &PciDeviceObject) -> bool {
+    dev.mappings.len() + dev.dma_spaces.len() >= MAX_PCI_RECORDS
+}
+
+/// `PCI_BAR_MAP`: maps memory BAR `bar` of PciDevice `d` at `va` in address space `target`.
+pub fn map_bar(
+    k: &mut Kernel,
+    d: ObjectId,
+    bar: u64,
+    va: u64,
+    target: ObjectId,
+) -> Result<(), Error> {
+    let index = usize::try_from(bar)
+        .ok()
+        .filter(|i| *i < 6)
+        .ok_or(Error::InvalidArgument)?;
+    prune_pci_records(k, d);
+    let dev = pci_device(k, d)?;
+    let b = dev.bars[index];
+    if !b.is_memory() || !b.address.is_multiple_of(4096) || b.size < 4096 {
+        return Err(Error::InvalidArgument);
+    }
+    if records_full(dev) {
+        return Err(Error::InvalidOperation);
+    }
+    if !va.is_multiple_of(4096)
+        || va
+            .checked_add(b.size)
+            .is_none_or(|end| end > carv_abi::USER_TOP)
+    {
+        return Err(Error::InvalidArgument);
+    }
+    let pages = b.size / 4096;
+    let charge = pages
+        .checked_mul(objects::PAGE_BYTES)
+        .ok_or(Error::BudgetExhausted)?;
+    space_mut(k, target)?;
+    k.objects.charge_more(target, charge)?;
+    let aspace = space_mut(k, target).expect("checked above");
+    for i in 0..pages {
+        let phys = x86_64::PhysAddr::new(b.address + i * 4096);
+        if let Err(e) = aspace.map_device(va + i * 4096, phys, true) {
+            for j in 0..i {
+                aspace.unmap_device(va + j * 4096, x86_64::PhysAddr::new(b.address + j * 4096));
+            }
+            k.objects.uncharge(target, charge);
+            return Err(map_error(e));
+        }
+    }
+    pci_device(k, d)?.mappings.push(BarMapping {
+        space: target,
+        va,
+        bar: index,
+    });
+    Ok(())
+}
+
+/// `PCI_DMA_MAP`: maps `pages` contiguous zeroed frames at `va` in `target` for PciDevice `d`
+/// and returns the first frame's physical address.
+pub fn map_dma(
+    k: &mut Kernel,
+    d: ObjectId,
+    va: u64,
+    pages: u64,
+    target: ObjectId,
+) -> Result<u64, Error> {
+    if pages == 0 || pages > carv_abi::pci::MAX_DMA_PAGES {
+        return Err(Error::InvalidArgument);
+    }
+    prune_pci_records(k, d);
+    let dev = pci_device(k, d)?;
+    let known = dev.dma_spaces.contains(&target);
+    if !known && records_full(dev) {
+        return Err(Error::InvalidOperation);
+    }
+    space_mut(k, target)?;
+    let charge = pages * objects::PAGE_BYTES;
+    k.objects.charge_more(target, charge)?;
+    let Some(first) = crate::mm::frame::allocate_contiguous(pages as usize) else {
+        k.objects.uncharge(target, charge);
+        return Err(Error::OutOfMemory);
+    };
+    let base = first.start().as_u64();
+    // SAFETY: the frames were just allocated, so nothing else references them, and the HHDM
+    // maps all usable RAM writable.
+    unsafe {
+        core::ptr::write_bytes(
+            (crate::mm::paging::hhdm_offset() + base) as *mut u8,
+            0,
+            (pages * 4096) as usize,
+        );
+    }
+    let result = space_mut(k, target)
+        .expect("checked above")
+        .map_dma(va, first.start(), pages);
+    if let Err(e) = result {
+        for i in 0..pages as usize {
+            crate::mm::frame::free(crate::mm::frame::Frame::from_index(first.index() + i));
+        }
+        k.objects.uncharge(target, charge);
+        return Err(map_error(e));
+    }
+    if !known {
+        pci_device(k, d)?.dma_spaces.push(target);
+    }
+    Ok(base)
+}
+
+/// `FRAME_MAP`: maps Frame object `f` at `va` in address space `target`.
+pub fn map_frame(
+    k: &mut Kernel,
+    f: ObjectId,
+    va: u64,
+    write: bool,
+    target: ObjectId,
+) -> Result<(), Error> {
+    let frame = match k.objects.get(f) {
+        Some(Object::Frame(fo)) => fo.frame(),
+        _ => return Err(Error::InvalidCapability),
+    };
+    space_mut(k, target)?;
+    k.objects.charge_more(target, objects::PAGE_BYTES)?;
+    if !crate::mm::shared::acquire(frame) {
+        k.objects.uncharge(target, objects::PAGE_BYTES);
+        return Err(Error::InvalidCapability);
+    }
+    let result = space_mut(k, target)
+        .expect("checked above")
+        .map_shared(va, frame.start(), write);
+    if let Err(e) = result {
+        crate::mm::shared::release(frame);
+        k.objects.uncharge(target, objects::PAGE_BYTES);
+        return Err(map_error(e));
+    }
+    Ok(())
+}
+
+/// `ADDRESS_SPACE_UNMAP`: unmaps the page at `va` of address space `s` and credits its charge.
+pub fn unmap_page(k: &mut Kernel, s: ObjectId, va: u64) -> Result<(), Error> {
+    match space_mut(k, s)?.unmap(va) {
+        Ok(_) => {
+            k.objects.uncharge(s, objects::PAGE_BYTES);
+            Ok(())
+        }
+        Err(UnmapUserError::Dma) => Err(Error::InvalidOperation),
+        Err(UnmapUserError::NotMapped) => Err(Error::InvalidArgument),
+    }
+}
+
+/// Before address space `space` goes: every device with DMA pages in it stops mastering the bus
+/// (its frames are about to be freed), and BAR mappings into it are forgotten.
+fn quiesce_devices_of(k: &mut Kernel, space: ObjectId) {
+    let devices: Vec<ObjectId> = k
+        .objects
+        .ids()
+        .filter(|(_, o)| matches!(o, Object::PciDevice(_)))
+        .map(|(id, _)| id)
+        .collect();
+    for d in devices {
+        let Ok(dev) = pci_device(k, d) else { continue };
+        if dev.dma_spaces.contains(&space) {
+            pci::stop_bus_master(dev.device.config_phys);
+            dev.dma_spaces.retain(|s| *s != space);
+        }
+        dev.mappings.retain(|m| m.space != space);
+    }
+}
+
+/// Before PciDevice `d` goes: the device stops mastering the bus and its BARs are unmapped from
+/// every address space that still maps them.
+fn release_pci_device(k: &mut Kernel, d: ObjectId) {
+    prune_pci_records(k, d);
+    let Ok(dev) = pci_device(k, d) else { return };
+    pci::stop_bus_master(dev.device.config_phys);
+    let mappings = core::mem::take(&mut dev.mappings);
+    let bars = dev.bars;
+    for m in mappings {
+        let b = bars[m.bar];
+        let mut unmapped = 0;
+        if let Ok(aspace) = space_mut(k, m.space) {
+            for i in 0..b.size / 4096 {
+                let phys = x86_64::PhysAddr::new(b.address + i * 4096);
+                if aspace.unmap_device(m.va + i * 4096, phys) {
+                    unmapped += 1;
+                }
+            }
+        }
+        k.objects.uncharge(m.space, unmapped * objects::PAGE_BYTES);
     }
 }
 

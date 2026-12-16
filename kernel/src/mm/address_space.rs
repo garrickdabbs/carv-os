@@ -6,6 +6,10 @@
 //! the user: pages are only ever mapped below [`carv_abi::USER_TOP`], each backed by a fresh
 //! zeroed frame the address space owns and frees (together with its page tables) when dropped.
 //!
+//! Besides those owned pages an address space can map device registers, frames shared through
+//! Frame objects, and DMA frames (ADR-0006); software bits in each page-table entry
+//! ([`PageKind`]) say which, so dropping the address space frees exactly what it owns.
+//!
 //! The kernel never dereferences user virtual addresses. [`AddressSpace::read`] and
 //! [`AddressSpace::write`] walk the page tables in software and copy through the HHDM, so a bad
 //! user pointer is an error instead of a kernel page fault, and SMAP stays on.
@@ -18,6 +22,7 @@ use x86_64::{PhysAddr, VirtAddr};
 
 use super::frame::{self, Frame};
 use super::paging::{self, FrameSource};
+use super::shared;
 
 const PAGE: u64 = 4096;
 
@@ -30,6 +35,67 @@ pub enum Access {
     UserRead,
     /// On behalf of user code writing: the page must be user-accessible and writable.
     UserWrite,
+}
+
+/// Who owns the frame behind a user page; kept in the page-table entry's software bits so the
+/// address space knows what to do with the frame when the page goes (ADR-0006).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageKind {
+    /// A frame the address space allocated and frees.
+    Owned,
+    /// Device registers (a PCI BAR): never RAM, never freed.
+    Device,
+    /// A Frame object's frame, reference counted in `mm::shared`.
+    Shared,
+    /// A DMA frame the address space owns; a device may be writing to it, so it cannot be
+    /// unmapped while the address space lives.
+    Dma,
+}
+
+const DEVICE_BIT: PageTableFlags = PageTableFlags::BIT_9;
+const SHARED_BIT: PageTableFlags = PageTableFlags::BIT_10;
+const DMA_BIT: PageTableFlags = PageTableFlags::BIT_11;
+
+impl PageKind {
+    fn of(flags: PageTableFlags) -> Self {
+        if flags.contains(DEVICE_BIT) {
+            Self::Device
+        } else if flags.contains(SHARED_BIT) {
+            Self::Shared
+        } else if flags.contains(DMA_BIT) {
+            Self::Dma
+        } else {
+            Self::Owned
+        }
+    }
+
+    fn bits(self) -> PageTableFlags {
+        match self {
+            Self::Owned => PageTableFlags::empty(),
+            Self::Device => DEVICE_BIT | PageTableFlags::NO_CACHE | PageTableFlags::WRITE_THROUGH,
+            Self::Shared => SHARED_BIT,
+            Self::Dma => DMA_BIT,
+        }
+    }
+}
+
+/// Lets go of the frame behind a user page of `kind` that is no longer mapped.
+fn drop_frame(phys: PhysAddr, kind: PageKind) {
+    let f = Frame::new(phys).expect("page-table entries are aligned");
+    match kind {
+        PageKind::Owned | PageKind::Dma => frame::free(f),
+        PageKind::Shared => shared::release(f),
+        PageKind::Device => {}
+    }
+}
+
+/// Why an unmap was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnmapUserError {
+    /// Not page aligned, not below [`carv_abi::USER_TOP`], or not mapped.
+    NotMapped,
+    /// A DMA page: a device may still be writing to it.
+    Dma,
 }
 
 /// Why a mapping was refused.
@@ -93,6 +159,76 @@ impl AddressSpace {
     /// Maps a fresh zeroed frame at `va` (page aligned, below `USER_TOP`), user-accessible,
     /// writable and/or executable as asked (never both).
     pub fn map_zeroed(&mut self, va: u64, write: bool, exec: bool) -> Result<(), MapUserError> {
+        self.check_free(va, write, exec)?;
+        let f = frame::allocate().ok_or(MapUserError::OutOfMemory)?;
+        zero_frame(f);
+        self.map_frame(va, f.start(), PageKind::Owned, write, exec)
+            .inspect_err(|_| frame::free(f))
+    }
+
+    /// Maps device registers at physical `phys` to `va`: uncached, never executable, never freed
+    /// by this address space (ADR-0006). The caller vouches that `phys` is not RAM.
+    pub fn map_device(&mut self, va: u64, phys: PhysAddr, write: bool) -> Result<(), MapUserError> {
+        self.check_free(va, write, false)?;
+        self.map_frame(va, phys, PageKind::Device, write, false)
+    }
+
+    /// Maps `count` physically contiguous frames from `first` (which this address space now
+    /// owns, zeroed by the caller) at `va` onwards, writable and never executable, as DMA pages
+    /// that cannot be unmapped (ADR-0006). On failure nothing stays mapped and the caller still
+    /// owns every frame.
+    pub fn map_dma(&mut self, va: u64, first: PhysAddr, count: u64) -> Result<(), MapUserError> {
+        for i in 0..count {
+            let at = va.checked_add(i * PAGE).ok_or(MapUserError::BadAddress)?;
+            self.check_free(at, true, false)?;
+        }
+        for i in 0..count {
+            if let Err(e) =
+                self.map_frame(va + i * PAGE, first + i * PAGE, PageKind::Dma, true, false)
+            {
+                for j in 0..i {
+                    let _ = self.remove(va + j * PAGE);
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Maps the shared frame at `phys` (one whose reference this mapping now holds) at `va`
+    /// (ADR-0006). On failure the caller still holds the reference.
+    pub fn map_shared(&mut self, va: u64, phys: PhysAddr, write: bool) -> Result<(), MapUserError> {
+        self.check_free(va, write, false)?;
+        self.map_frame(va, phys, PageKind::Shared, write, false)
+    }
+
+    /// Unmaps the page at `va` and lets go of its frame as its [`PageKind`] says. DMA pages are
+    /// refused.
+    pub fn unmap(&mut self, va: u64) -> Result<PageKind, UnmapUserError> {
+        let kind = self.kind_of(va).ok_or(UnmapUserError::NotMapped)?;
+        if kind == PageKind::Dma {
+            return Err(UnmapUserError::Dma);
+        }
+        let phys = self.remove(va).ok_or(UnmapUserError::NotMapped)?;
+        drop_frame(phys, kind);
+        Ok(kind)
+    }
+
+    /// Unmaps `va` only if it maps device registers at `phys` (a PCI BAR page being revoked);
+    /// whatever else is mapped there now stays.
+    pub fn unmap_device(&mut self, va: u64, phys: PhysAddr) -> bool {
+        let is_it = self.kind_of(va) == Some(PageKind::Device)
+            && self.translate(va).map(|t| t.0) == Some(phys);
+        is_it && self.remove(va).is_some()
+    }
+
+    /// The kind of page mapped at `va`, if any.
+    pub fn kind_of(&self, va: u64) -> Option<PageKind> {
+        let entry = self.leaf(va)?;
+        Some(PageKind::of(entry.flags()))
+    }
+
+    fn check_free(&self, va: u64, write: bool, exec: bool) -> Result<(), MapUserError> {
         if !va.is_multiple_of(PAGE) || va >= carv_abi::USER_TOP {
             return Err(MapUserError::BadAddress);
         }
@@ -102,9 +238,26 @@ impl AddressSpace {
         if self.translate(va).is_some() {
             return Err(MapUserError::AlreadyMapped);
         }
-        let f = frame::allocate().ok_or(MapUserError::OutOfMemory)?;
-        zero_frame(f);
-        let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        Ok(())
+    }
+
+    fn mapper(&mut self) -> OffsetPageTable<'_> {
+        let table: *mut PageTable = hhdm(self.root.start_address());
+        // SAFETY: `table` is this address space's level-4 table, only reached through `&mut self`;
+        // the HHDM offset lets the mapper reach every lower-level table.
+        unsafe { OffsetPageTable::new(&mut *table, VirtAddr::new(paging::hhdm_offset())) }
+    }
+
+    /// Maps `phys` at `va` (checked free by the caller) as a `kind` page.
+    fn map_frame(
+        &mut self,
+        va: u64,
+        phys: PhysAddr,
+        kind: PageKind,
+        write: bool,
+        exec: bool,
+    ) -> Result<(), MapUserError> {
+        let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | kind.bits();
         if write {
             flags |= PageTableFlags::WRITABLE;
         }
@@ -113,18 +266,15 @@ impl AddressSpace {
         }
         let parents =
             PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
-        let table: *mut PageTable = hhdm(self.root.start_address());
-        // SAFETY: `table` is this address space's level-4 table, only reached through `&mut self`;
-        // the HHDM offset lets the mapper reach every lower-level table.
-        let mut mapper =
-            unsafe { OffsetPageTable::new(&mut *table, VirtAddr::new(paging::hhdm_offset())) };
         let page: Page<Size4KiB> = Page::containing_address(VirtAddr::new(va));
-        // SAFETY: the frame is freshly allocated and owned by this address space; the page is in
-        // the user half, which no kernel code relies on.
+        let mut mapper = self.mapper();
+        // SAFETY: the frame is one this address space may map as `kind` (owned, shared with a
+        // reference held, a DMA frame it owns, or device registers the caller vouched for); the
+        // page is in the user half, which no kernel code relies on.
         let result = unsafe {
             mapper.map_to_with_table_flags(
                 page,
-                PhysFrame::containing_address(f.start()),
+                PhysFrame::containing_address(phys),
                 flags,
                 parents,
                 &mut FrameSource,
@@ -137,11 +287,48 @@ impl AddressSpace {
                 self.pages += 1;
                 Ok(())
             }
-            Err(_) => {
-                frame::free(f);
-                Err(MapUserError::OutOfMemory)
-            }
+            Err(_) => Err(MapUserError::OutOfMemory),
         }
+    }
+
+    /// Removes the mapping at `va` without touching its frame; returns the frame's address.
+    fn remove(&mut self, va: u64) -> Option<PhysAddr> {
+        let page: Page<Size4KiB> = Page::containing_address(VirtAddr::new(va));
+        let mut mapper = self.mapper();
+        let (frame, flush) = mapper.unmap(page).ok()?;
+        flush.flush();
+        self.pages -= 1;
+        Some(frame.start_address())
+    }
+
+    /// The level-1 entry mapping `va`, if present.
+    fn leaf(&self, va: u64) -> Option<x86_64::structures::paging::page_table::PageTableEntry> {
+        if va >= carv_abi::USER_TOP {
+            return None;
+        }
+        let indices = [
+            (va >> 39) & 0x1ff,
+            (va >> 30) & 0x1ff,
+            (va >> 21) & 0x1ff,
+            (va >> 12) & 0x1ff,
+        ];
+        let mut table = self.root.start_address();
+        for (level, index) in indices.iter().enumerate() {
+            // SAFETY: `table` is a page table of this address space (the root or one reached
+            // through a present entry), mapped through the HHDM.
+            let entry = unsafe { &(&*hhdm::<PageTable>(table))[*index as usize] };
+            let flags = entry.flags();
+            if !flags.contains(PageTableFlags::PRESENT)
+                || (level < 3 && flags.contains(PageTableFlags::HUGE_PAGE))
+            {
+                return None;
+            }
+            if level == 3 {
+                return Some(entry.clone());
+            }
+            table = entry.addr();
+        }
+        None
     }
 
     /// Walks the tables for `va` in the user half: the physical address and the effective
@@ -177,6 +364,11 @@ impl AddressSpace {
     }
 
     fn check(&self, va: u64, access: Access) -> Option<PhysAddr> {
+        // The kernel copies through the HHDM, which only covers RAM: device registers are never
+        // a valid source or destination of a copy (an IPC buffer pointed at a BAR is refused).
+        if self.kind_of(va) == Some(PageKind::Device) {
+            return None;
+        }
         let (phys, user, writable) = self.translate(va)?;
         let ok = match access {
             Access::Kernel => true,
@@ -297,7 +489,7 @@ fn free_table(table: PhysAddr, level: usize) {
             continue;
         }
         if level == 1 {
-            frame::free(Frame::new(entry.addr()).expect("page-table entries are aligned"));
+            drop_frame(entry.addr(), PageKind::of(entry.flags()));
         } else {
             free_table(entry.addr(), level - 1);
         }

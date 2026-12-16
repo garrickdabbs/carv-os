@@ -1057,3 +1057,182 @@ fn reclaiming_stops_the_whole_subtree_first_and_survives_deep_hierarchies() {
         "the subtree and the test budget itself are gone"
     );
 }
+
+/// The first virtio function on the bus (QEMU always has the virtio-blk data disk), as the id
+/// `PCI_DEVICE_GET` takes.
+fn some_virtio_device() -> u64 {
+    let d = crate::platform::pci::devices()
+        .into_iter()
+        .find(|d| d.virtio_name().is_some())
+        .expect("the test VM has a virtio device");
+    carv_abi::pci::id(d.vendor, d.device_id)
+}
+
+#[test_case]
+fn pci_devices_are_exclusive_endpoints_with_sized_bars() {
+    let b = budget(1);
+    let id = some_virtio_device();
+    objects::with(|k| {
+        let (d, _location) = syscalls::create_pci_device(k, b, id, 0).expect("a virtio device");
+        assert_eq!(
+            syscalls::create_pci_device(k, b, id, 0).err(),
+            Some(Error::InvalidOperation),
+            "a function belongs to one PciDevice object"
+        );
+        assert_eq!(
+            syscalls::create_pci_device(k, b, id, 99).err(),
+            Some(Error::InvalidArgument)
+        );
+        // q35's host bridge (8086:29c0) is never handed out.
+        assert_eq!(
+            syscalls::create_pci_device(k, b, carv_abi::pci::id(0x8086, 0x29c0), 0).err(),
+            Some(Error::PermissionDenied)
+        );
+        let Some(Object::PciDevice(dev)) = k.objects.get(d) else {
+            panic!("not a PciDevice");
+        };
+        // Modern virtio puts its registers in a page-aligned memory BAR.
+        assert!(
+            dev.bars
+                .iter()
+                .any(|bar| bar.is_memory() && bar.size >= 4096 && bar.address % 4096 == 0),
+            "{:?}",
+            dev.bars
+        );
+        assert_eq!(
+            k.objects.charge_of(d).map(|c| c.0),
+            Some(b),
+            "charged to the caller"
+        );
+        syscalls::destroy_object(k, d).unwrap();
+        let (again, _) = syscalls::create_pci_device(k, b, id, 0).expect("freed by destroy");
+        syscalls::destroy_object(k, again).unwrap();
+    });
+    reclaim(b);
+}
+
+#[test_case]
+fn bar_and_dma_mappings_are_typed_and_released_safely() {
+    use crate::mm::address_space::PageKind;
+    use crate::platform::pci;
+
+    const BAR_VA: u64 = 0x10_0000_0000;
+    const DMA_VA: u64 = 0x20_0000_0000;
+    let b = budget(1);
+    let id = some_virtio_device();
+    let free_before = crate::mm::frame::stats().0;
+    objects::with(|k| {
+        let (d, _) = syscalls::create_pci_device(k, b, id, 0).unwrap();
+        let space = k.objects.create(ObjectType::AddressSpace, b).unwrap();
+        let (index, bar, config) = match k.objects.get(d) {
+            Some(Object::PciDevice(dev)) => {
+                let i = dev
+                    .bars
+                    .iter()
+                    .position(|bar| bar.is_memory() && bar.size >= 4096)
+                    .unwrap();
+                (i, dev.bars[i], dev.device.config_phys)
+            }
+            _ => panic!("not a PciDevice"),
+        };
+        syscalls::map_bar(k, d, index as u64, BAR_VA, space).expect("mapping the BAR");
+        assert_eq!(
+            syscalls::map_bar(k, d, index as u64, BAR_VA + 1, space),
+            Err(Error::InvalidArgument)
+        );
+        let phys = syscalls::map_dma(k, d, DMA_VA, 4, space).expect("DMA pages");
+        assert_eq!(
+            syscalls::map_dma(k, d, DMA_VA, 65, space),
+            Err(Error::InvalidArgument)
+        );
+        {
+            let Some(Object::AddressSpace(a)) = k.objects.get(space) else {
+                panic!("not an address space");
+            };
+            assert_eq!(a.kind_of(BAR_VA), Some(PageKind::Device));
+            assert_eq!(a.translate(BAR_VA).map(|t| t.0.as_u64()), Some(bar.address));
+            assert!(
+                !a.accessible(BAR_VA, 8, crate::mm::address_space::Access::Kernel),
+                "the kernel never copies through device registers"
+            );
+            for i in 0..4 {
+                assert_eq!(a.kind_of(DMA_VA + i * 4096), Some(PageKind::Dma));
+                assert_eq!(
+                    a.translate(DMA_VA + i * 4096).map(|t| t.0.as_u64()),
+                    Some(phys + i * 4096),
+                    "DMA pages are physically contiguous"
+                );
+            }
+        }
+        assert_eq!(
+            syscalls::unmap_page(k, space, DMA_VA),
+            Err(Error::InvalidOperation),
+            "a device may be writing to a DMA page"
+        );
+        // A device that masters the bus is stopped before its DMA pages' frames are freed.
+        let cmd = pci::config_read(config, 4) & 0xffff;
+        pci::config_write(config, 4, cmd | pci::command::BUS_MASTER);
+        syscalls::destroy_object(k, space).unwrap();
+        assert_eq!(pci::config_read(config, 4) & pci::command::BUS_MASTER, 0);
+        syscalls::destroy_object(k, d).unwrap();
+    });
+    reclaim(b);
+    assert_eq!(
+        crate::mm::frame::stats().0,
+        free_before,
+        "DMA frames and page tables came back; device pages were never freed"
+    );
+}
+
+#[test_case]
+fn shared_frames_live_while_any_address_space_maps_them() {
+    use crate::mm::shared;
+
+    const VA: u64 = 0x30_0000_0000;
+    let b = budget(1);
+    let free_before = crate::mm::frame::stats().0;
+    objects::with(|k| {
+        let f = k.objects.create(ObjectType::Frame, b).unwrap();
+        let frame = match k.objects.get(f) {
+            Some(Object::Frame(fo)) => fo.frame(),
+            _ => panic!("not a frame"),
+        };
+        let one = k.objects.create(ObjectType::AddressSpace, b).unwrap();
+        let two = k.objects.create(ObjectType::AddressSpace, b).unwrap();
+        syscalls::map_frame(k, f, VA, true, one).unwrap();
+        syscalls::map_frame(k, f, VA, false, two).unwrap();
+        assert_eq!(shared::holders(frame), 3);
+        let write = |k: &mut objects::Kernel, s, v: u64| match k.objects.get_mut(s) {
+            Some(Object::AddressSpace(a)) => a.write(
+                VA,
+                &v.to_le_bytes(),
+                crate::mm::address_space::Access::UserWrite,
+            ),
+            _ => false,
+        };
+        assert!(write(k, one, 0x5eed));
+        assert!(!write(k, two, 1), "mapped read-only in the second");
+        syscalls::destroy_object(k, f).unwrap();
+        assert_eq!(
+            shared::holders(frame),
+            2,
+            "the object let go, the mappings did not"
+        );
+        let read = |k: &objects::Kernel, s| match k.objects.get(s) {
+            Some(Object::AddressSpace(a)) => a.read_u64(VA),
+            _ => None,
+        };
+        assert_eq!(read(k, two), Some(0x5eed), "one memory, seen by both");
+        syscalls::unmap_page(k, one, VA).unwrap();
+        assert_eq!(shared::holders(frame), 1);
+        assert_eq!(
+            syscalls::unmap_page(k, one, VA),
+            Err(Error::InvalidArgument)
+        );
+        syscalls::destroy_object(k, two).unwrap();
+        assert_eq!(shared::holders(frame), 0, "freed with its last mapping");
+        syscalls::destroy_object(k, one).unwrap();
+    });
+    reclaim(b);
+    assert_eq!(crate::mm::frame::stats().0, free_before);
+}

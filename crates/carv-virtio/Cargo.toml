@@ -1,0 +1,21 @@
+[package]
+name = "carv-virtio"
+description = "CarvOS user-space virtio driver support: virtio-drivers HAL over PciDevice capabilities, DMA bounce buffers and BAR-register emulation (no_std)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+carv-abi = { path = "../carv-abi" }
+carv-pci = { path = "../carv-pci" }
+# Virtio guest drivers (PCI transport, blk/net/rng devices); `alloc` only: drivers here have a heap.
+virtio-drivers = { version = "0.13.0", default-features = false, features = ["alloc"] }
+# virtio-drivers' zerocopy, held below 0.8.64: from 0.8.64 zerocopy uses `core::alloc::Allocator`
+# on any rustc reporting 1.100 or later, which the pinned nightly still gates behind
+# `allocator_api`. Lift this with the next toolchain bump.
+zerocopy = { version = ">=0.8.50, <0.8.64", default-features = false }
+
+[target.'cfg(target_os = "none")'.dependencies]
+carv-rt = { path = "../carv-rt" }

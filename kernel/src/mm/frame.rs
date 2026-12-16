@@ -127,6 +127,12 @@ pub fn allocate() -> Option<Frame> {
     with_allocator(|a| a.allocate()).map(Frame::from_index)
 }
 
+/// Allocates `count` physically contiguous frames and returns the first; each is freed on its
+/// own with [`free`]. `None` when no such run is free. For DMA buffers (ADR-0006).
+pub fn allocate_contiguous(count: usize) -> Option<Frame> {
+    with_allocator(|a| a.allocate_contiguous(count)).map(Frame::from_index)
+}
+
 /// Returns a frame obtained from [`allocate`]. Frames that were never handed out — including
 /// reservations such as frame 0 and the bitmap's own storage — are rejected.
 ///

@@ -23,16 +23,23 @@
 //! | `console` | a console client: gets the console endpoint, write-only, badged with a number of its own (slot [`CONSOLE_SLOT`]) | off |
 //! | `ports=<base>:<count>` | an IoPort capability (slot [`PORTS_SLOT`]); base in hex with `0x` or decimal | none |
 //! | `irq=<gsi>` | an Irq capability for that global system interrupt (slot [`IRQ_SLOT`]) | none |
+//! | `pci=<vendor>:<device>[@<n>]` | a PciDevice capability for the `n`-th (from 0) function with that id, ids in hex (slot [`PCI_SLOT`], ADR-0006) | none |
+//! | `serves=<name>` | serves the endpoint called `name`: gets it unbadged (slot [`SERVES_SLOT`]) | none |
+//! | `uses=<name>[,<name>…]` | a client of those endpoints: gets each, write-only and badged with a number of its own, at slots [`USES_SLOT`] onwards in the order listed (at most [`MAX_USES`]) | none |
 //! | `restart=no` | leave the service stopped when it ends (for programs that finish) | restart |
 //! | `kill-once` | test hook: kill the service once after it reports ready, to exercise restarts | off |
 //!
 //! Every service also gets, in slot [`READY_SLOT`], a notification it signals once it is ready.
+//! Every endpoint a service `uses=` must be one some service `serves=`. Each run of a client gets
+//! a new badge, shared by all its endpoint and console capabilities, so a server never mixes up
+//! a dead run's state with its successor's.
 //! Device capabilities are created once, from the IRQ-control capability `init` grants `svcmgr`,
 //! and granted afresh to every run of the service.
 //!
 //! ```text
 //! # name  settings
 //! cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4
+//! blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk
 //! ```
 
 #![no_std]
@@ -80,6 +87,14 @@ pub const CONSOLE_SLOT: u64 = carv_abi::init::FIRST_FREE + 1;
 pub const PORTS_SLOT: u64 = carv_abi::init::FIRST_FREE + 2;
 /// The service's Irq capability (`irq=`).
 pub const IRQ_SLOT: u64 = carv_abi::init::FIRST_FREE + 3;
+/// The service's PciDevice capability (`pci=`).
+pub const PCI_SLOT: u64 = carv_abi::init::FIRST_FREE + 4;
+/// The endpoint the service serves (`serves=`).
+pub const SERVES_SLOT: u64 = carv_abi::init::FIRST_FREE + 5;
+/// The first endpoint the service uses (`uses=`); the rest follow in order.
+pub const USES_SLOT: u64 = carv_abi::init::FIRST_FREE + 6;
+/// Most endpoints one service may use.
+pub const MAX_USES: usize = 4;
 /// The slot in `svcmgr`'s own CSpace where `init` puts the IRQ-control capability, from which
 /// `svcmgr` creates device capabilities.
 pub const DEVICE_CONTROL_SLOT: u64 = carv_abi::init::FIRST_FREE;
@@ -116,8 +131,25 @@ pub struct Service<'a> {
     pub ports: Option<(u16, u16)>,
     /// Global system interrupt.
     pub irq: Option<u8>,
+    /// PCI function: vendor, device and which match (from 0).
+    pub pci: Option<PciMatch>,
+    /// The endpoint it serves.
+    pub serves: Option<&'a str>,
+    /// The endpoints it uses, in slot order.
+    pub uses: Vec<&'a str>,
     /// Restart when it ends.
     pub restart: bool,
+}
+
+/// Which PCI function a `pci=` setting names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciMatch {
+    /// Vendor id.
+    pub vendor: u16,
+    /// Device id.
+    pub device: u16,
+    /// Which of the functions with that id, from 0 in enumeration order.
+    pub index: u16,
 }
 
 impl<'a> Service<'a> {
@@ -133,6 +165,9 @@ impl<'a> Service<'a> {
             console: ConsoleRole::None,
             ports: None,
             irq: None,
+            pci: None,
+            serves: None,
+            uses: Vec::new(),
             restart: true,
         }
     }
@@ -193,6 +228,33 @@ pub fn parse_config(text: &str) -> Result<Vec<Service<'_>>, ConfigError<'_>> {
                         _ => return Err(bad("bad port range")),
                     }
                 }
+                Some(("pci", v)) => {
+                    service.pci =
+                        Some(parse_pci(v).ok_or(bad("want <vendor>:<device>[@<n>] in hex"))?);
+                }
+                Some(("serves", v)) => {
+                    if !is_name(v) {
+                        return Err(bad("bad endpoint name"));
+                    }
+                    if service.serves.is_some() {
+                        return Err(bad("a service serves one endpoint"));
+                    }
+                    service.serves = Some(v);
+                }
+                Some(("uses", v)) => {
+                    for name in v.split(',') {
+                        if !is_name(name) {
+                            return Err(bad("bad endpoint name"));
+                        }
+                        if service.uses.contains(&name) {
+                            return Err(bad("endpoint used twice"));
+                        }
+                        service.uses.push(name);
+                    }
+                    if service.uses.len() > MAX_USES {
+                        return Err(bad("too many endpoints"));
+                    }
+                }
                 Some(("irq", v)) => {
                     let gsi = parse_number(v).and_then(|g| u8::try_from(g).ok());
                     service.irq = Some(gsi.ok_or(bad("bad interrupt number"))?);
@@ -243,7 +305,52 @@ pub fn parse_config(text: &str) -> Result<Vec<Service<'_>>, ConfigError<'_>> {
             reason: "only one service can serve the console",
         });
     }
+    for (i, s) in services.iter().enumerate() {
+        if let Some(name) = s.serves
+            && services[..i].iter().any(|o| o.serves == Some(name))
+        {
+            return Err(ConfigError {
+                line: 0,
+                word: name,
+                reason: "two services serve this endpoint",
+            });
+        }
+        for name in &s.uses {
+            if !services.iter().any(|o| o.serves == Some(name)) {
+                return Err(ConfigError {
+                    line: 0,
+                    word: name,
+                    reason: "no service serves this endpoint",
+                });
+            }
+        }
+    }
     Ok(services)
+}
+
+/// Endpoint names: 1 to 16 ASCII letters, digits, `-` or `_`.
+fn is_name(v: &str) -> bool {
+    (1..=16).contains(&v.len())
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn parse_pci(v: &str) -> Option<PciMatch> {
+    let (id, index) = match v.split_once('@') {
+        Some((id, n)) => (id, n.parse().ok()?),
+        None => (v, 0),
+    };
+    let (vendor, device) = id.split_once(':')?;
+    Some(PciMatch {
+        vendor: u16::from_str_radix(vendor, 16).ok()?,
+        device: u16::from_str_radix(device, 16).ok()?,
+        index,
+    })
+}
+
+/// The endpoints the services serve, each once, in the order first served.
+pub fn served<'a>(services: &[Service<'a>]) -> Vec<&'a str> {
+    services.iter().filter_map(|s| s.serves).collect()
 }
 
 fn parse_number(v: &str) -> Option<u64> {
@@ -365,6 +472,55 @@ mod tests {
         assert_eq!(
             reason("a console-server\nb console-server"),
             "only one service can serve the console"
+        );
+    }
+
+    #[test]
+    fn parses_pci_functions_and_named_endpoints() {
+        let text = "blkd pci=1af4:1042 serves=blk\nnetd pci=1af4:1041@1 serves=net uses=blk\nchk restart=no uses=blk,net\n";
+        let services = parse_config(text).unwrap();
+        assert_eq!(
+            services[0].pci,
+            Some(PciMatch {
+                vendor: 0x1af4,
+                device: 0x1042,
+                index: 0
+            })
+        );
+        assert_eq!(services[0].serves, Some("blk"));
+        assert_eq!(services[1].pci.unwrap().index, 1);
+        assert_eq!(services[2].uses, vec!["blk", "net"]);
+        assert_eq!(served(&services), vec!["blk", "net"]);
+        let reason = |t| parse_config(t).unwrap_err().reason;
+        assert_eq!(reason("a pci=1af4"), "want <vendor>:<device>[@<n>] in hex");
+        assert_eq!(
+            reason("a pci=1af4:xyz"),
+            "want <vendor>:<device>[@<n>] in hex"
+        );
+        assert_eq!(
+            reason("a pci=1af4:1042@-1"),
+            "want <vendor>:<device>[@<n>] in hex"
+        );
+        assert_eq!(reason("a uses=blk"), "no service serves this endpoint");
+        assert_eq!(
+            reason("a serves=blk\nb serves=blk"),
+            "two services serve this endpoint"
+        );
+        assert_eq!(
+            reason("a serves=x serves=y"),
+            "a service serves one endpoint"
+        );
+        assert_eq!(reason("a serves="), "bad endpoint name");
+        assert_eq!(reason("a serves=no/slash"), "bad endpoint name");
+        assert_eq!(reason("a serves=x uses=x,x"), "endpoint used twice");
+        assert_eq!(reason("a serves=x uses=x uses=x"), "endpoint used twice");
+        assert_eq!(
+            reason("a serves=a\nb serves=b\nc serves=c\nd serves=d\ne serves=e uses=a,b,c,d,e"),
+            "too many endpoints"
+        );
+        assert!(
+            parse_config("a serves=a uses=a").is_ok(),
+            "a server may call itself"
         );
     }
 

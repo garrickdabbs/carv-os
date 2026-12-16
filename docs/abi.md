@@ -153,6 +153,29 @@ own log and `debug_putc` keep writing to it while a user-space console drives it
 **`CSPACE_COPY` badge:** `a3` is the copy's badge. 0 keeps the source's badge; a nonzero badge
 needs an unbadged source (`PermissionDenied` otherwise).
 
+## Addendum: PCI devices, DMA memory and shared frames (ADR-0006)
+
+Additive, like ADR-0003 to ADR-0005.
+
+**Object type 12, `PciDevice`:** one PCI function (not a bridge), charged like an `Irq`; a
+function belongs to one PciDevice object at a time. Its BARs are sized when it is created.
+Destroying it turns the device's bus mastering off and unmaps its BARs everywhere.
+
+| Method | Name | Object | Effect |
+|---:|---|---|---|
+| 18 | `PCI_DEVICE_GET` | IrqControl | creates a PciDevice capability for the `a1`-th function (from 0) with id `a0 = vendor << 16 \| device` in the caller's empty slot `a2`; `rdx` = the slot, `rsi` = the location (segment ≪ 16 \| bus ≪ 8 \| device ≪ 3 \| function) (`WRITE`) |
+| 19 | `PCI_CONFIG_READ` | PciDevice | `rdx` = the 32-bit configuration register at offset `a0` (4-aligned, < 4096) (`READ`) |
+| 20 | `PCI_CONFIG_WRITE` | PciDevice | writes `a1` to the register at `a0`; only offset 0x04 (command/status) and offsets ≥ 0x40 are writable (`PermissionDenied` otherwise) (`WRITE`) |
+| 21 | `PCI_BAR_INFO` | PciDevice | BAR `a0` (0–5): `rdx` = address \| flags (bit 0 I/O, bit 2 64-bit, bit 3 prefetchable), `rsi` = size (0: none, or the upper half of a 64-bit BAR) (`READ`) |
+| 22 | `PCI_BAR_MAP` | PciDevice | maps memory BAR `a0` (page aligned, ≥ 4096 bytes) at page `a1` of the address space in slot `a2` (`u64::MAX` = the caller's), uncached, writable, not executable; page tables charged to that address space (`WRITE` on both) |
+| 23 | `PCI_DMA_MAP` | PciDevice | maps `a1` (1–64) physically contiguous zeroed frames at page `a0` of the address space in slot `a2` (`u64::MAX` = the caller's), writable, not executable, charged to it; `rdx` = the first frame's physical address. They cannot be unmapped; when that address space is destroyed the device's bus mastering is turned off first (`WRITE` on both) |
+| 24 | `FRAME_MAP` | Frame | maps the frame at page `a0` of the address space in slot `a2` (`u64::MAX` = the caller's) with `map` flags `a1` (`WRITE` only, which needs `WRITE` on the frame); the frame lives while any address space maps it (`READ` on the frame, `WRITE` on the address space) |
+| 25 | `ADDRESS_SPACE_UNMAP` | AddressSpace | unmaps the page at `a0` and credits its charge; DMA pages are refused (`InvalidOperation`), an unmapped address is `InvalidArgument` (`WRITE`) |
+
+Mapping methods fail with `InvalidArgument` for an unaligned or out-of-range address and
+`InvalidOperation` if a page is already mapped. The kernel never copies IPC data through a BAR
+mapping.
+
 ## Compatibility
 
 This is v1. Any change to syscall numbers, error values, message layout, rights bits, or the root

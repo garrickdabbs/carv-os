@@ -177,6 +177,8 @@ pub enum ObjectType {
     CSpace = 10,
     /// A range of x86 I/O ports (ADR-0005).
     IoPort = 11,
+    /// One PCI function: its configuration space, memory BARs and DMA (ADR-0006).
+    PciDevice = 12,
 }
 
 impl ObjectType {
@@ -194,6 +196,7 @@ impl ObjectType {
             9 => Some(Self::IrqControl),
             10 => Some(Self::CSpace),
             11 => Some(Self::IoPort),
+            12 => Some(Self::PciDevice),
             _ => None,
         }
     }
@@ -267,6 +270,88 @@ pub mod method {
     /// IoPort (ADR-0005): writes `a2` to the port at offset `a0` of the range with width `a1`
     /// (1, 2 or 4 bytes). Needs `WRITE`.
     pub const IO_PORT_OUT: u64 = 17;
+    /// IRQ control (ADR-0006): creates a [`super::ObjectType::PciDevice`] capability for the
+    /// `a1`-th function (counting from 0, in enumeration order) whose vendor and device id are
+    /// `a0 = vendor << 16 | device`, in the caller's empty slot `a2`, charged to the calling
+    /// thread's budget. Returns the slot in `rdx` and the function's [`super::pci::location`]
+    /// in `rsi`. Bridges are refused, and a function belongs to one PciDevice object at a time.
+    /// Needs `WRITE`.
+    pub const PCI_DEVICE_GET: u64 = 18;
+    /// PciDevice (ADR-0006): returns the 32-bit configuration register at offset `a0` (a
+    /// multiple of 4 below 4096) in `rdx`. Needs `READ`.
+    pub const PCI_CONFIG_READ: u64 = 19;
+    /// PciDevice (ADR-0006): writes `a1` to the 32-bit configuration register at offset `a0`.
+    /// Only the command/status register and offsets from [`super::pci::FIRST_OPEN_REGISTER`]
+    /// on are writable; the rest (BARs above all) are refused with `PermissionDenied`. Needs
+    /// `WRITE`.
+    pub const PCI_CONFIG_WRITE: u64 = 20;
+    /// PciDevice (ADR-0006): describes BAR `a0` (0–5) as the firmware assigned it: the base
+    /// address with [`super::pci::bar`] flags in its low bits in `rdx`, the size in bytes in
+    /// `rsi` (0: no such BAR, or the upper half of a 64-bit one). Needs `READ`.
+    pub const PCI_BAR_INFO: u64 = 21;
+    /// PciDevice (ADR-0006): maps the whole memory BAR `a0` at page `a1` of the address space
+    /// in slot `a2` (`u64::MAX`: the caller's own), uncached, writable, never executable. The
+    /// BAR must be page aligned and at least a page long. Page tables are charged to the
+    /// address space's budget. Needs `WRITE` on both.
+    pub const PCI_BAR_MAP: u64 = 22;
+    /// PciDevice (ADR-0006): maps `a1` (1 to [`super::pci::MAX_DMA_PAGES`]) physically
+    /// contiguous zeroed frames at page `a0` of the address space in slot `a2` (`u64::MAX`:
+    /// the caller's own), writable and never executable, charged to its budget, and returns the
+    /// first frame's physical address in `rdx`. The pages cannot be unmapped; when that address
+    /// space is destroyed the kernel first turns the device's bus mastering off. Needs `WRITE`
+    /// on both.
+    pub const PCI_DMA_MAP: u64 = 23;
+    /// Frame (ADR-0006): maps the frame at page `a0` of the address space in slot `a2`
+    /// (`u64::MAX`: the caller's own) with [`super::map`] flags `a1` (only `WRITE`, which needs
+    /// `WRITE` on the frame). The frame stays allocated while any address space maps it, even
+    /// after the Frame object is destroyed. Page tables are charged to the address space's
+    /// budget. Needs `READ` on the frame and `WRITE` on the address space.
+    pub const FRAME_MAP: u64 = 24;
+    /// Address space (ADR-0006): unmaps the page at `a0` and credits its charge. A page of its
+    /// own is freed; a shared frame is freed once nothing maps it; DMA pages are refused. Needs
+    /// `WRITE`.
+    pub const ADDRESS_SPACE_UNMAP: u64 = 25;
+}
+
+/// PCI devices (ADR-0006).
+pub mod pci {
+    /// Most frames one [`super::method::PCI_DMA_MAP`] maps.
+    pub const MAX_DMA_PAGES: u64 = 64;
+    /// The command/status register: the only writable register below
+    /// [`FIRST_OPEN_REGISTER`].
+    pub const COMMAND_REGISTER: u64 = 0x04;
+    /// Configuration registers from here on (capabilities, device-specific space) are writable.
+    pub const FIRST_OPEN_REGISTER: u64 = 0x40;
+    /// Size of one function's configuration space (PCI Express).
+    pub const CONFIG_BYTES: u64 = 4096;
+    /// Number of BARs of a type-0 header.
+    pub const BARS: u64 = 6;
+
+    /// `vendor << 16 | device`, the id [`super::method::PCI_DEVICE_GET`] looks for.
+    pub const fn id(vendor: u16, device: u16) -> u64 {
+        (vendor as u64) << 16 | device as u64
+    }
+
+    /// The location [`super::method::PCI_DEVICE_GET`] reports: segment in bits 16–31, bus in
+    /// bits 8–15, device in bits 3–7 and function in bits 0–2.
+    pub const fn location(segment: u16, bus: u8, device: u8, function: u8) -> u64 {
+        (segment as u64) << 16
+            | (bus as u64) << 8
+            | ((device as u64) & 31) << 3
+            | (function as u64) & 7
+    }
+
+    /// Flags in the low bits of [`super::method::PCI_BAR_INFO`]'s address word.
+    pub mod bar {
+        /// An I/O-port BAR (the address is a port number; it cannot be mapped).
+        pub const IO: u64 = 1 << 0;
+        /// A 64-bit memory BAR (it also occupies the next BAR register).
+        pub const WIDE: u64 = 1 << 2;
+        /// Prefetchable memory.
+        pub const PREFETCHABLE: u64 = 1 << 3;
+        /// The flag bits; the address is the rest.
+        pub const FLAGS: u64 = 0xf;
+    }
 }
 
 /// Limits of [`ObjectType::IoPort`] objects (ADR-0005).
@@ -436,8 +521,14 @@ mod tests {
         assert_eq!(ObjectType::from_raw(10), Some(ObjectType::CSpace));
         assert_eq!(ObjectType::from_raw(11), Some(ObjectType::IoPort));
         assert_eq!(ObjectType::from_raw(0), None);
-        assert_eq!(ObjectType::from_raw(12), None);
+        assert_eq!(ObjectType::from_raw(12), Some(ObjectType::PciDevice));
+        assert_eq!(ObjectType::from_raw(13), None);
         assert_eq!(method::IO_PORT_OUT, 17);
+        assert_eq!(method::PCI_DEVICE_GET, 18);
+        assert_eq!(method::ADDRESS_SPACE_UNMAP, 25);
+        assert_eq!(pci::id(0x1af4, 0x1042), 0x1af4_1042);
+        assert_eq!(pci::location(0, 0, 3, 0), 0x18);
+        assert_eq!(pci::location(1, 2, 31, 7), 0x1_02ff);
         assert_eq!(method::IRQ_UNBIND, 8);
         assert_eq!(method::BUDGET_RECLAIM, 14);
         assert_eq!(thread_state::DEAD, 2);

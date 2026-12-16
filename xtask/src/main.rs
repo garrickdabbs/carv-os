@@ -8,8 +8,9 @@
 //! - `run [--release] [--bios] [--debug] [--timeout SECS] [--cmdline STR]`: boot the image in QEMU
 //!   with serial on stdio. Uses KVM when `/dev/kvm` is usable, TCG otherwise.
 //!
-//! - `smoke [--release] [--timeout SECS]`: boot the UEFI, BIOS, panic, double-fault, page-fault,
-//!   stack-overflow and out-of-memory scenarios in QEMU and check the serial output.
+//! - `smoke [--release] [--timeout SECS]`: boot the UEFI, BIOS, hello, restart, console, blk
+//!   (two boots on one fresh data disk), panic, double-fault, page-fault, stack-overflow and
+//!   out-of-memory scenarios in QEMU and check the serial output.
 //! - `docs-gate [--base REF] [--repo PATH]`: fail when code changed without matching documentation
 //!   changes (content-checked CHANGELOG growth, new-ADR rule, reasoned skip marker).
 //! - `perf [--runs N]`: measure kernel/ISO size and boot-to-banner time against budgets.
@@ -45,14 +46,21 @@ const INITRD_ISO_PATH: &str = "initrd";
 /// can be the root task: `init`, or `hello`, the P3.1 hello-world, standing in for it (see the
 /// `hello` smoke scenario).
 const USERLAND_PACKAGES: &[&str] = &[INIT_PACKAGE, "hello"];
-/// Programs packed into the initrd (P3.3): the services (`services/*`) and `chatter`, the
-/// console test client (`userland/chatter`, P3.4). `svcmgr` is started by `init` and starts the
-/// others as `svcmgr.conf` lists them.
-const SERVICE_PACKAGES: &[&str] = &["svcmgr", "cons", "chatter"];
+/// Programs packed into the initrd (P3.3): the services (`services/*`) and the test clients
+/// `chatter` (console, `userland/chatter`, P3.4) and `blkcheck` (block device,
+/// `userland/blkcheck`, P4.1). `svcmgr` is started by `init` and starts the others as
+/// `svcmgr.conf` lists them.
+const SERVICE_PACKAGES: &[&str] = &["svcmgr", "cons", "chatter", "blkd", "blkcheck"];
 /// The `svcmgr.conf` of every image except the smoke scenarios that need another: the console
-/// service on COM1 (ports 0x3f8-0x3ff, interrupt 4).
+/// service on COM1 (ports 0x3f8-0x3ff, interrupt 4) and the block device service on the
+/// virtio-blk data disk (P4.1).
 const DEFAULT_SERVICES: &str = "# name  settings (see services/svcmgr/src/lib.rs)\n\
-     cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n";
+     cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
+     blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk\n";
+/// The `blk` smoke scenario's `svcmgr.conf`: the default services and `blkcheck`.
+const BLK_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
+     blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk\n\
+     blkcheck memory=1M cpu=500us uses=blk restart=no\n";
 /// The `console` smoke scenario's `svcmgr.conf`: the console and two `chatter` clients.
 const CONSOLE_SERVICES: &str = "cons memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      chat1 binary=chatter arg=1 console restart=no\n\
@@ -693,6 +701,8 @@ struct RunOpts {
     cmdline: String,
     /// Boot this image instead of building one.
     iso: Option<PathBuf>,
+    /// Attach this data disk instead of `target/data.img`.
+    disk: Option<PathBuf>,
 }
 
 fn parse_run_opts(args: &[String]) -> Result<RunOpts, String> {
@@ -703,6 +713,7 @@ fn parse_run_opts(args: &[String]) -> Result<RunOpts, String> {
         timeout: None,
         cmdline: String::new(),
         iso: None,
+        disk: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -803,12 +814,15 @@ fn qemu_command(iso: &Path, opts: &RunOpts) -> Result<Command, String> {
     }
 
     cmd.arg("-cdrom").arg(iso).args(["-boot", "d"]);
-    let data = ensure_data_disk()?;
+    let data = match &opts.disk {
+        Some(d) => d.clone(),
+        None => ensure_data_disk()?,
+    };
     cmd.arg("-drive")
         .arg(format!("file={},if=none,id=d0,format=raw", data.display()));
-    cmd.args(["-device", "virtio-blk-pci,drive=d0"]);
+    cmd.args(["-device", "virtio-blk-pci,drive=d0,disable-legacy=on"]);
     cmd.args(["-netdev", "user,id=n0,hostfwd=tcp::5555-:23"]);
-    cmd.args(["-device", "virtio-net-pci,netdev=n0"]);
+    cmd.args(["-device", "virtio-net-pci,netdev=n0,disable-legacy=on"]);
     cmd.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
     cmd.args(["-serial", "stdio", "-display", "none", "-no-reboot"]);
 
@@ -875,7 +889,13 @@ struct Scenario {
     input: Option<(&'static str, &'static [u8])>,
     /// A further check of the whole serial log, once every `expect` entry has appeared.
     check: Option<LogCheck>,
+    /// Boot a second time, on the same fresh data disk, and expect these there. The log of a
+    /// rebooting scenario is both boots' output, separated by [`REBOOT_MARK`].
+    reboot: Option<&'static [&'static str]>,
 }
+
+/// Separates the two boots in the log of a rebooting scenario.
+const REBOOT_MARK: &str = "\n=== xtask: reboot on the same data disk ===\n";
 
 const SMOKE_SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -895,13 +915,16 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 4 files",
+            "svcmgr: initrd holds 6 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
             "cons: console up (run 1)",
+            "svcmgr: blkd: pci 1af4:1042@0 at ",
+            "blkd: virtio-blk up (run 1): 131072 sectors (64 MiB)",
         ],
         input: None,
         check: None,
+        reboot: None,
     },
     Scenario {
         name: "bios",
@@ -920,13 +943,14 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 4 files",
+            "svcmgr: initrd holds 6 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
             "cons: console up (run 1)",
         ],
         input: None,
         check: None,
+        reboot: None,
     },
     Scenario {
         name: "hello",
@@ -942,6 +966,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         ],
         input: None,
         check: None,
+        reboot: None,
     },
     Scenario {
         name: "restart",
@@ -960,6 +985,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         ],
         input: None,
         check: None,
+        reboot: None,
     },
     Scenario {
         name: "console",
@@ -977,6 +1003,26 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         ],
         input: Some(("chatter 2: waiting for a line", CONSOLE_INPUT)),
         check: Some(check_console_lines),
+        reboot: None,
+    },
+    Scenario {
+        name: "blk",
+        bios: false,
+        cmdline: "",
+        root_task: INIT_PACKAGE,
+        services: BLK_SERVICES,
+        expect: &[
+            "blkd: virtio-blk up (run 1)",
+            "blkcheck: disk has 131072 sectors",
+            "blkcheck: sector 2048 holds no pattern",
+            "blkcheck: wrote pattern 1 to sector 2048",
+        ],
+        input: None,
+        check: None,
+        reboot: Some(&[
+            "blkcheck: read back pattern 1 from sector 2048",
+            "blkcheck: wrote pattern 2 to sector 2048",
+        ]),
     },
     Scenario {
         name: "panic",
@@ -987,6 +1033,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         expect: &["CarvOS chisel v", "chisel: PANIC at "],
         input: None,
         check: None,
+        reboot: None,
     },
     Scenario {
         name: "dfault",
@@ -997,6 +1044,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         expect: &["CarvOS chisel v", "chisel: DOUBLE FAULT"],
         input: None,
         check: None,
+        reboot: None,
     },
     Scenario {
         name: "pfault",
@@ -1010,6 +1058,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         ],
         input: None,
         check: None,
+        reboot: None,
     },
     Scenario {
         name: "sovflw",
@@ -1020,6 +1069,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         expect: &["recursing on a 16 KiB stack", "chisel: DOUBLE FAULT"],
         input: None,
         check: None,
+        reboot: None,
     },
     Scenario {
         name: "oom",
@@ -1034,8 +1084,17 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         ],
         input: None,
         check: None,
+        reboot: None,
     },
 ];
+
+/// Creates (or truncates to blank) a data disk at `path`.
+fn fresh_disk(path: &Path) -> Result<PathBuf, String> {
+    let f = fs::File::create(path).map_err(|e| format!("creating {}: {e}", path.display()))?;
+    f.set_len(DATA_IMG_BYTES)
+        .map_err(|e| format!("sizing {}: {e}", path.display()))?;
+    Ok(path.to_path_buf())
+}
 
 /// The `console` scenario's check: every line each `chatter` wrote arrived whole, although the
 /// two copies wrote them at the same time and in pieces (`userland/chatter`).
@@ -1117,6 +1176,12 @@ fn run_smoke(release: bool, timeout: Duration, iso: Option<&Path>) -> Result<(),
             }
             None => build_image_with(release, sc.cmdline, sc.root_task, sc.services)?,
         };
+        // A rebooting scenario gets a blank disk of its own, so what the first boot writes is
+        // all the second can find.
+        let disk = match sc.reboot {
+            Some(_) => Some(fresh_disk(&log_dir.join(format!("{}-data.img", sc.name)))?),
+            None => None,
+        };
         let opts = RunOpts {
             release,
             bios: sc.bios,
@@ -1124,10 +1189,29 @@ fn run_smoke(release: bool, timeout: Duration, iso: Option<&Path>) -> Result<(),
             timeout: Some(timeout),
             cmdline: sc.cmdline.to_string(),
             iso: None,
+            disk,
         };
-        let mut cmd = qemu_command(&iso, &opts)?;
         let started = Instant::now();
-        let (output, satisfied) = run_qemu_capture(&mut cmd, timeout, sc.expect, sc.input)?;
+        let mut cmd = qemu_command(&iso, &opts)?;
+        let (mut output, mut satisfied) = run_qemu_capture(&mut cmd, timeout, sc.expect, sc.input)?;
+        let mut missing: Vec<&str> = sc
+            .expect
+            .iter()
+            .copied()
+            .filter(|e| !output.contains(e))
+            .collect();
+        if let (true, Some(again)) = (satisfied, sc.reboot) {
+            let mut cmd = qemu_command(&iso, &opts)?;
+            let (second, ok) = run_qemu_capture(&mut cmd, timeout, again, None)?;
+            missing = again
+                .iter()
+                .copied()
+                .filter(|e| !second.contains(e))
+                .collect();
+            output.push_str(REBOOT_MARK);
+            output.push_str(&second);
+            satisfied = ok;
+        }
         let log = log_dir.join(format!("{}.log", sc.name));
         fs::write(&log, &output).map_err(|e| format!("writing {}: {e}", log.display()))?;
         let checked = match (satisfied, sc.check) {
@@ -1145,12 +1229,6 @@ fn run_smoke(release: bool, timeout: Duration, iso: Option<&Path>) -> Result<(),
                 log.display()
             );
         } else {
-            let missing: Vec<&str> = sc
-                .expect
-                .iter()
-                .copied()
-                .filter(|e| !output.contains(e))
-                .collect();
             eprintln!(
                 "smoke: {:<6} FAIL  missing {:?} after {:.1}s (log: {})",
                 sc.name,
@@ -1654,6 +1732,7 @@ fn perf(args: &[String]) -> Result<(), String> {
             timeout: Some(BOOT_TO_BANNER_MAX * 4),
             cmdline: String::new(),
             iso: None,
+            disk: None,
         };
         let mut cmd = qemu_command(&iso, &opts)?;
         let (out, timing) = boot_timing(
@@ -1882,7 +1961,7 @@ fn test(args: &[String]) -> Result<(), String> {
     }
     if opts.integration {
         results.push((
-            "boot smoke (UEFI, BIOS, hello, restart, console, panic, double fault, page fault, stack overflow, OOM)",
+            "boot smoke (UEFI, BIOS, hello, restart, console, blk, panic, double fault, page fault, stack overflow, OOM)",
             run_smoke(opts.release, opts.timeout, None)
                 .map(|()| format!("{} scenarios passed", SMOKE_SCENARIOS.len())),
         ));
@@ -1951,6 +2030,7 @@ fn kernel_tests(opts: &TestOpts) -> Result<String, String> {
         timeout: Some(opts.timeout),
         cmdline: String::new(),
         iso: None,
+        disk: None,
     };
     let mut cmd = qemu_command(&iso, &run_opts)?;
     let (output, status) = run_qemu_until_exit(&mut cmd, opts.timeout)?;
