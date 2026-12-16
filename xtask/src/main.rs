@@ -66,17 +66,17 @@ const SERVICE_PACKAGES: &[&str] = &[
 /// service on virtio-rng (P4.3).
 const DEFAULT_SERVICES: &str = "# name  settings (see services/svcmgr/src/lib.rs)\n\
      cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
-     blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk\n\
-     netd    memory=8M cpu=1ms pci=1af4:1041\n\
-     randd   memory=4M cpu=1ms pci=1af4:1044 serves=rand\n";
+     blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk console\n\
+     netd    memory=8M cpu=1ms pci=1af4:1041 console\n\
+     randd   memory=4M cpu=1ms pci=1af4:1044 serves=rand console\n";
 /// The `blk` smoke scenario's `svcmgr.conf`: the default services and `blkcheck`.
 const BLK_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
-     blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk\n\
-     blkcheck memory=1M cpu=500us uses=blk restart=no\n";
+     blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk console\n\
+     blkcheck memory=1M cpu=500us uses=blk console restart=no\n";
 /// The `rand` smoke scenario's `svcmgr.conf`: the console, `randd` and `randcheck`.
 const RAND_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
-     randd   memory=4M cpu=1ms pci=1af4:1044 serves=rand\n\
-     randcheck memory=1M cpu=500us uses=rand restart=no\n";
+     randd   memory=4M cpu=1ms pci=1af4:1044 serves=rand console\n\
+     randcheck memory=1M cpu=500us uses=rand console restart=no\n";
 /// The `console` smoke scenario's `svcmgr.conf`: the console and two `chatter` clients.
 const CONSOLE_SERVICES: &str = "cons memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      chat1 binary=chatter arg=1 console restart=no\n\

@@ -24,6 +24,8 @@ mod service {
 
     // The CSpace `svcmgr` gives a service (services/svcmgr/src/lib.rs).
     const READY: u64 = init::FIRST_FREE;
+    /// The console endpoint (`svcmgr.conf` `console`, svcmgr::CONSOLE_SLOT).
+    const CONSOLE: u64 = init::FIRST_FREE + 1;
     const PCI: u64 = init::FIRST_FREE + 4;
     const ENDPOINT: u64 = init::FIRST_FREE + 5;
     /// Device reads that may come back short before a request fails.
@@ -34,6 +36,8 @@ mod service {
     /// Opens the device, reports ready and serves `rand` until the endpoint fails.
     pub fn main() {
         let run = runtime::start_arg();
+        // Whole lines through `cons`: per-byte kernel output from several services interleaves.
+        carv_rt::console::set_console_cap(CONSOLE);
         let transport = match carv_virtio::open(PCI) {
             Ok(t) => t,
             Err(e) => {

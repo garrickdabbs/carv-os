@@ -23,9 +23,12 @@ mod check {
 
     /// The `rand` endpoint (svcmgr::USES_SLOT).
     const RAND: u64 = init::FIRST_FREE + 6;
+    /// The console endpoint (svcmgr::CONSOLE_SLOT).
+    const CONSOLE: u64 = init::FIRST_FREE + 1;
 
     /// Reads the sample and prints its summary.
     pub fn main() {
+        carv_rt::console::set_console_cap(CONSOLE);
         let mut sample = [0u8; SAMPLE_BYTES];
         if let Err(e) = read(&mut sample) {
             println!("randcheck: failed: {e:?}");

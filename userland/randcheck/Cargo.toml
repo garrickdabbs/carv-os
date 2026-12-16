@@ -8,8 +8,6 @@ license.workspace = true
 publish = false
 build = "build.rs"
 
-[dependencies]
-randd = { path = "../../services/randd" }
-
 [target.'cfg(target_os = "none")'.dependencies]
+randd = { path = "../../services/randd" }
 carv-rt = { path = "../../crates/carv-rt" }
