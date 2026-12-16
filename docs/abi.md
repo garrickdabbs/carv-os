@@ -112,6 +112,29 @@ memory left after boot — the system's untyped authority), slot 1 its own threa
 address space, slot 3 the IRQ control capability; slots 4–63 are empty. Its stack is 4 pages
 below `0x7fff_0000_0000`; user pages lie below `0x7fff_ffff_f000`.
 
+## Addendum: spawning from user space and the initrd (ADR-0004)
+
+Additive, like ADR-0003: nothing assigned above changes.
+
+**Object type 10, `CSpace`:** a capability table a thread can run in. `BUDGET_CREATE` with type 10
+takes the slot count in `a2` (0 = 64, at most 1024) and charges 64 bytes plus 64 per slot. It
+outlives the threads that run in it; `DESTROY` (refused while a started thread runs in it) removes
+the table and every capability in it.
+
+| Method | Name | Object | Effect |
+|---:|---|---|---|
+| 9 | `ADDRESS_SPACE_WRITE` | AddressSpace | copies `a2` ≤ 4096 bytes from the caller's memory at `a1` to `a0`, whose pages must be mapped (any permissions); refused (`InvalidOperation`) while a started thread runs in the address space (`WRITE`) |
+| 10 | `CSPACE_COPY` | CSpace | copies the caller's slot `a0` into this CSpace's empty slot `a1` with rights `a2` ⊆ the source's, as a child of the source; the source needs `GRANT`; `a3` must be 0 (`WRITE`) |
+| 11 | `THREAD_BIND_CSPACE` | Thread | the unstarted thread runs in the CSpace in slot `a0` once `THREAD_START`ed (`WRITE` on both) |
+| 12 | `THREAD_BIND_EXIT` | Thread | signals the notification in slot `a0` once when the thread ends, for any reason; at once if it already has (`WRITE` on both) |
+| 13 | `THREAD_READ` | Thread | `rdx` = state (0 inactive, 1 alive, 2 dead), `rsi` = exit (0 none, 1 destroyed, 2 faulted) (`READ`) |
+| 14 | `BUDGET_RECLAIM` | Budget | stops every thread the budget or any budget under it pays for, then destroys everything they pay for (deepest budgets first) and the budget; refuses the root budget (`WRITE`). If the caller's own thread was among them, the call does not return |
+
+**Initrd.** If Limine supplies a module whose path ends in `/initrd`, the kernel maps a read-only,
+non-executable copy into `init` at `0x2000_0000` (at most 512 MiB; charged to the root budget) and
+starts `init` with its length in `rdi` (0 when there is none). Its format is user-space convention
+(`crates/carv-initrd`), not kernel ABI.
+
 ## Compatibility
 
 This is v1. Any change to syscall numbers, error values, message layout, rights bits, or the root

@@ -44,7 +44,8 @@ use limine::request::{
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 
 mod arch;
-pub mod elf;
+/// ELF validation and mapping, shared with `carv-rt` (`crates/carv-elf`).
+pub use carv_elf as elf;
 pub mod ipc;
 mod mm;
 pub mod objects;
@@ -90,7 +91,8 @@ static MEMMAP: MemmapRequest = MemmapRequest::new();
 #[unsafe(link_section = ".requests")]
 static RSDP: RsdpRequest = RsdpRequest::new();
 
-/// Boot modules: the root task's ELF image, `boot/init` (P2.9).
+/// Boot modules: the root task's ELF image, `boot/init` (P2.9), and the initrd, `boot/initrd`
+/// (P3.3).
 #[used]
 #[unsafe(link_section = ".requests")]
 static MODULES: ModulesRequest = ModulesRequest::new();
@@ -333,30 +335,56 @@ extern "C" fn kmain() -> ! {
 }
 
 /// Loads the `boot/init` module into a fresh address space and starts it in ring 3 on the root
-/// budget, with the CSpace layout of `carv_abi::init` (P2.9). Halts if there is no init.
+/// budget, with the CSpace layout of `carv_abi::init` (P2.9). If a `boot/initrd` module is
+/// present, a read-only copy is mapped at `carv_abi::init::INITRD_BASE` (charged to the root
+/// budget like any page) and its length is init's first argument (ADR-0004). Halts if there is
+/// no init.
 fn start_init() {
-    let module = MODULES.response().and_then(|r| {
-        r.modules()
-            .iter()
-            .find(|m| m.path().ends_with("/init"))
-            .copied()
-    });
-    let Some(module) = module else {
+    let module = |name: &str| {
+        MODULES.response().and_then(|r| {
+            r.modules()
+                .iter()
+                .find(|m| m.path().ends_with(name))
+                .copied()
+        })
+    };
+    let Some(init_module) = module("/init") else {
         kprintln!("chisel: no init module; nothing to run; halting");
         halt_forever()
     };
-    let bytes = module.data();
+    let bytes = init_module.data();
+    let initrd = module("/initrd").map(|m| m.data()).filter(|d| {
+        let fits = !d.is_empty() && d.len() as u64 <= carv_abi::init::INITRD_MAX_BYTES;
+        if !fits {
+            kprintln!("chisel: initrd of {} bytes ignored", d.len());
+        }
+        fits
+    });
     let started = objects::with(|k| {
         let root = k.objects.root_budget();
         let process = syscalls::create_process(k, root, true)?;
         let entry = syscalls::load_elf(k, process.space, bytes)?;
         let rsp = syscalls::map_stack(k, process.space)?;
-        syscalls::start(k, &process, entry, rsp, 0)?;
-        Ok::<_, carv_abi::Error>((process.thread, entry))
+        let initrd_len = match initrd {
+            Some(data) => {
+                syscalls::load(
+                    k,
+                    process.space,
+                    carv_abi::init::INITRD_BASE,
+                    data,
+                    false,
+                    false,
+                )?;
+                data.len() as u64
+            }
+            None => 0,
+        };
+        syscalls::start(k, &process, entry, rsp, initrd_len)?;
+        Ok::<_, carv_abi::Error>((process.thread, entry, initrd_len))
     });
     match started {
-        Ok((thread, entry)) => kprintln!(
-            "chisel: starting init ({} bytes, entry {entry:#x}) as thread {thread}",
+        Ok((thread, entry, initrd_len)) => kprintln!(
+            "chisel: starting init ({} bytes, entry {entry:#x}, initrd {initrd_len} bytes) as thread {thread}",
             bytes.len()
         ),
         Err(e) => panic!("loading init: {e:?}"),

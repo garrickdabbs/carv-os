@@ -40,10 +40,17 @@ const KERNEL_TARGET: &str = "x86_64-unknown-none";
 const KERNEL_PACKAGE: &str = "chisel";
 const INIT_PACKAGE: &str = "init";
 const INIT_ISO_PATH: &str = "init";
+const INITRD_ISO_PATH: &str = "initrd";
 /// Ring-3 programs built separately from the kernel (`userland/*`, linked with `carv-rt`).
 /// `init` is the root task; `hello` is the P3.1 hello-world and can stand in for it (see the
 /// `hello` smoke scenario).
 const USERLAND_PACKAGES: &[&str] = &[INIT_PACKAGE, "hello"];
+/// Services packed into the initrd (`services/*`, P3.3); `svcmgr` is started by `init` and
+/// starts the others as `svcmgr.conf` lists them.
+const SERVICE_PACKAGES: &[&str] = &["svcmgr", "cons"];
+/// The `svcmgr.conf` of every image except the smoke scenarios that need another.
+const DEFAULT_SERVICES: &str =
+    "# name  settings (see services/svcmgr/src/lib.rs)\ncons    memory=4M cpu=1ms\n";
 /// Start of the top 2 GiB of the address space, where `kernel/linker.ld` places the kernel.
 const HIGHER_HALF_BASE: u64 = 0xffff_ffff_8000_0000;
 const ISO_NAME: &str = "carv-os.iso";
@@ -193,7 +200,7 @@ fn build(args: &[String]) -> Result<PathBuf, String> {
         _ => return Err(format!("unexpected arguments to build: {args:?}")),
     };
     let kernel = build_kernel(release)?;
-    for package in USERLAND_PACKAGES {
+    for package in USERLAND_PACKAGES.iter().chain(SERVICE_PACKAGES) {
         build_userland(package, release)?;
     }
     Ok(kernel)
@@ -347,11 +354,17 @@ fn image(args: &[String]) -> Result<PathBuf, String> {
 }
 
 fn build_image(release: bool, cmdline: &str) -> Result<PathBuf, String> {
-    build_image_with(release, cmdline, INIT_PACKAGE)
+    build_image_with(release, cmdline, INIT_PACKAGE, DEFAULT_SERVICES)
 }
 
-/// Like [`build_image`], but boots `root_task` (a [`USERLAND_PACKAGES`] entry) as `boot/init`.
-fn build_image_with(release: bool, cmdline: &str, root_task: &str) -> Result<PathBuf, String> {
+/// Like [`build_image`], but boots `root_task` (a [`USERLAND_PACKAGES`] entry) as `boot/init`,
+/// with `services` as the initrd's `svcmgr.conf`.
+fn build_image_with(
+    release: bool,
+    cmdline: &str,
+    root_task: &str,
+    services: &str,
+) -> Result<PathBuf, String> {
     let kernel = build_kernel(release)?;
     let iso = assemble_iso(
         &kernel,
@@ -360,6 +373,7 @@ fn build_image_with(release: bool, cmdline: &str, root_task: &str) -> Result<Pat
         ISO_NAME,
         release,
         root_task,
+        services,
     )?;
     ensure_data_disk()?;
     println!("image: {}", iso.display());
@@ -383,8 +397,45 @@ fn ensure_data_disk() -> Result<PathBuf, String> {
     Ok(data)
 }
 
+/// Builds the initrd (`carv-initrd` format): every [`SERVICE_PACKAGES`] binary, with its
+/// debuginfo stripped (it is never read in the guest and would only cost memory), plus
+/// `services` as `svcmgr.conf`. Written to `out_dir/initrd`.
+fn build_initrd(release: bool, services: &str, out_dir: &Path) -> Result<PathBuf, String> {
+    let stage = out_dir.join("initrd.d");
+    fs::create_dir_all(&stage).map_err(|e| format!("creating {}: {e}", stage.display()))?;
+    let objcopy = llvm_objcopy()?;
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for package in SERVICE_PACKAGES {
+        let built = build_userland(package, release)?;
+        let staged = stage.join(package);
+        copy(&built, &staged)?;
+        let mut strip = Command::new(&objcopy);
+        strip.arg("--strip-debug").arg(&staged);
+        run_tool(&mut strip, &format!("llvm-objcopy --strip-debug {package}"))?;
+        let bytes = fs::read(&staged).map_err(|e| format!("reading {}: {e}", staged.display()))?;
+        files.push(((*package).to_string(), bytes));
+    }
+    files.push(("svcmgr.conf".to_string(), services.as_bytes().to_vec()));
+    let table: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    let archive = carv_initrd::build(&table).map_err(|e| format!("building the initrd: {e:?}"))?;
+    let path = out_dir.join(INITRD_ISO_PATH);
+    fs::write(&path, &archive).map_err(|e| format!("writing {}: {e}", path.display()))?;
+    for (name, bytes) in &files {
+        println!(
+            "initrd: {name} ({} bytes, blake3 {})",
+            bytes.len(),
+            carv_initrd::Hex(&carv_initrd::hash(bytes))
+        );
+    }
+    Ok(path)
+}
+
 /// Assembles a bootable ISO around `kernel` (any ELF built for the kernel target — the normal
-/// kernel or a test kernel) and the root-task module (`root_task`, installed as `boot/init`) in
+/// kernel or a test kernel), the root-task module (`root_task`, installed as `boot/init`) and the
+/// initrd ([`build_initrd`] with `services`, installed as `boot/initrd`) in
 /// `out_dir/iso_root`, writing
 /// `out_dir/iso_name`. Release images get debuginfo-stripped copies of the kernel and init (#29);
 /// the unstripped kernel ELF stays in `target/` and ships separately as `chisel-vX.Y.Z.elf`.
@@ -395,9 +446,11 @@ fn assemble_iso(
     iso_name: &str,
     release: bool,
     root_task: &str,
+    services: &str,
 ) -> Result<PathBuf, String> {
     let limine = ensure_limine()?;
     let init = build_userland(root_task, release)?;
+    let initrd = build_initrd(release, services, out_dir)?;
 
     let root = out_dir.join("iso_root");
     if root.exists() {
@@ -414,6 +467,7 @@ fn assemble_iso(
     copy(kernel, &kernel_iso)?;
     let init_iso = boot.join(INIT_ISO_PATH);
     copy(&init, &init_iso)?;
+    copy(&initrd, &boot.join(INITRD_ISO_PATH))?;
     if release {
         // Smaller image, and immune to any DWARF detail that could still differ between machines.
         let objcopy = llvm_objcopy()?;
@@ -569,7 +623,7 @@ fn run_tool(cmd: &mut Command, what: &str) -> Result<(), String> {
 /// visible (and testable) on `-serial stdio`. `cmdline` is passed to the kernel verbatim.
 fn limine_conf(cmdline: &str) -> String {
     let mut conf = format!(
-        "timeout: 1\nserial: yes\n\n/CarvOS\n    protocol: limine\n    path: boot():/boot/{KERNEL_PACKAGE}\n    module_path: boot():/boot/{INIT_ISO_PATH}\n    kaslr: no\n"
+        "timeout: 1\nserial: yes\n\n/CarvOS\n    protocol: limine\n    path: boot():/boot/{KERNEL_PACKAGE}\n    module_path: boot():/boot/{INIT_ISO_PATH}\n    module_path: boot():/boot/{INITRD_ISO_PATH}\n    kaslr: no\n"
     );
     if !cmdline.is_empty() {
         assert!(
@@ -802,6 +856,8 @@ struct Scenario {
     cmdline: &'static str,
     /// The `userland/*` program booted as the root task.
     root_task: &'static str,
+    /// The initrd's `svcmgr.conf`.
+    services: &'static str,
     /// Every entry must appear on the serial console for the scenario to pass.
     expect: &'static [&'static str],
 }
@@ -812,6 +868,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         bios: false,
         cmdline: "",
         root_task: INIT_PACKAGE,
+        services: DEFAULT_SERVICES,
         expect: &[
             "CarvOS chisel v",
             "bootloader: Limine",
@@ -821,7 +878,12 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "virtio-net",
             "init: hello from ring 3",
             "init: created an endpoint via invoke",
+            "init: starting svcmgr (blake3 ",
             "init: idle",
+            "svcmgr: initrd holds 3 files",
+            "svcmgr: cons: ",
+            "svcmgr: starting cons (run 1, blake3 ",
+            "cons: up (run 1)",
         ],
     },
     Scenario {
@@ -829,6 +891,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         bios: true,
         cmdline: "",
         root_task: INIT_PACKAGE,
+        services: DEFAULT_SERVICES,
         expect: &[
             "CarvOS chisel v",
             "bootloader: Limine",
@@ -838,7 +901,12 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "virtio-net",
             "init: hello from ring 3",
             "init: created an endpoint via invoke",
+            "init: starting svcmgr (blake3 ",
             "init: idle",
+            "svcmgr: initrd holds 3 files",
+            "svcmgr: cons: ",
+            "svcmgr: starting cons (run 1, blake3 ",
+            "cons: up (run 1)",
         ],
     },
     Scenario {
@@ -846,6 +914,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         bios: false,
         cmdline: "",
         root_task: "hello",
+        services: DEFAULT_SERVICES,
         expect: &[
             "hello: hello, world from carv-rt",
             "hello: sum of the first ten squares is 385",
@@ -854,10 +923,27 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        name: "restart",
+        bios: false,
+        cmdline: "",
+        root_task: INIT_PACKAGE,
+        services: "cons memory=4M cpu=1ms kill-once\n",
+        expect: &[
+            "svcmgr: starting cons (run 1, blake3 ",
+            "cons: up (run 1)",
+            "svcmgr: killing cons (kill-once test)",
+            "svcmgr: cons was destroyed (run 1)",
+            "svcmgr: restarting cons (1 of 3)",
+            "svcmgr: starting cons (run 2, blake3 ",
+            "cons: up (run 2)",
+        ],
+    },
+    Scenario {
         name: "panic",
         bios: false,
         cmdline: "panic-test",
         root_task: INIT_PACKAGE,
+        services: DEFAULT_SERVICES,
         expect: &["CarvOS chisel v", "chisel: PANIC at "],
     },
     Scenario {
@@ -865,6 +951,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         bios: false,
         cmdline: "double-fault-test",
         root_task: INIT_PACKAGE,
+        services: DEFAULT_SERVICES,
         expect: &["CarvOS chisel v", "chisel: DOUBLE FAULT"],
     },
     Scenario {
@@ -872,6 +959,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         bios: false,
         cmdline: "page-fault-test",
         root_task: INIT_PACKAGE,
+        services: DEFAULT_SERVICES,
         expect: &[
             "touching unmapped page",
             "PAGE FAULT accessing 0xffff900000100000",
@@ -882,6 +970,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         bios: false,
         cmdline: "stack-overflow-test",
         root_task: INIT_PACKAGE,
+        services: DEFAULT_SERVICES,
         expect: &["recursing on a 16 KiB stack", "chisel: DOUBLE FAULT"],
     },
     Scenario {
@@ -889,6 +978,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         bios: false,
         cmdline: "oom-test",
         root_task: INIT_PACKAGE,
+        services: DEFAULT_SERVICES,
         expect: &[
             "allocating 2 MiB from a 1024 KiB heap on purpose",
             "kernel heap exhausted: allocation of 2097152 bytes",
@@ -934,19 +1024,23 @@ fn run_smoke(release: bool, timeout: Duration, iso: Option<&Path>) -> Result<(),
     let mut skipped = 0usize;
     for sc in SMOKE_SCENARIOS {
         let iso = match iso {
-            Some(p) if sc.cmdline.is_empty() && sc.root_task == INIT_PACKAGE => {
+            Some(p)
+                if sc.cmdline.is_empty()
+                    && sc.root_task == INIT_PACKAGE
+                    && sc.services == DEFAULT_SERVICES =>
+            {
                 ensure_data_disk()?;
                 p.to_path_buf()
             }
             Some(_) => {
                 println!(
-                    "smoke: {:<6} SKIP  (needs its own cmdline or root task; not applicable to --iso)",
+                    "smoke: {:<6} SKIP  (needs its own cmdline, root task or services; not applicable to --iso)",
                     sc.name
                 );
                 skipped += 1;
                 continue;
             }
-            None => build_image_with(release, sc.cmdline, sc.root_task)?,
+            None => build_image_with(release, sc.cmdline, sc.root_task, sc.services)?,
         };
         let opts = RunOpts {
             release,
@@ -1683,7 +1777,7 @@ fn test(args: &[String]) -> Result<(), String> {
     }
     if opts.integration {
         results.push((
-            "boot smoke (UEFI, BIOS, hello, panic, double fault, page fault, stack overflow, OOM)",
+            "boot smoke (UEFI, BIOS, hello, restart, panic, double fault, page fault, stack overflow, OOM)",
             run_smoke(opts.release, opts.timeout, None)
                 .map(|()| format!("{} scenarios passed", SMOKE_SCENARIOS.len())),
         ));
@@ -1743,6 +1837,7 @@ fn kernel_tests(opts: &TestOpts) -> Result<String, String> {
         "carv-os-test.iso",
         opts.release,
         INIT_PACKAGE,
+        DEFAULT_SERVICES,
     )?;
     let run_opts = RunOpts {
         release: opts.release,
@@ -2118,6 +2213,7 @@ mod tests {
         assert!(conf.contains("protocol: limine"));
         assert!(conf.contains(&format!("path: boot():/boot/{KERNEL_PACKAGE}")));
         assert!(conf.contains(&format!("module_path: boot():/boot/{INIT_ISO_PATH}")));
+        assert!(conf.contains(&format!("module_path: boot():/boot/{INITRD_ISO_PATH}")));
         assert!(conf.contains("serial: yes"));
         assert!(!conf.contains("cmdline:"));
         assert!(limine_conf("panic-test").contains("    cmdline: panic-test\n"));

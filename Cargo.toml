@@ -10,7 +10,11 @@ members = [
     "crates/carv-budget",
     "crates/carv-caps",
     "crates/carv-abi",
+    "crates/carv-elf",
+    "crates/carv-initrd",
     "crates/carv-rt",
+    "services/svcmgr",
+    "services/cons",
     "userland/init",
     "userland/hello",
 ]
@@ -22,7 +26,10 @@ default-members = [
     "crates/carv-budget",
     "crates/carv-caps",
     "crates/carv-abi",
+    "crates/carv-elf",
+    "crates/carv-initrd",
     "crates/carv-rt",
+    "services/svcmgr",
 ]
 
 [workspace.package]
@@ -33,6 +40,11 @@ license = "MIT"
 
 [profile.dev]
 panic = "abort"
+
+# Unoptimized BLAKE3 needs more stack than a ring-3 program's 16 KiB initial stack (init and
+# svcmgr hash initrd files, P3.3); optimized, it needs a fraction of that and runs far faster.
+[profile.dev.package.blake3]
+opt-level = 3
 
 [profile.release]
 panic = "abort"

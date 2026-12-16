@@ -22,7 +22,7 @@ use crate::arch::x86_64::syscall::{SyscallFrame, UserContext};
 use crate::ipc::{self, IrqLine};
 use crate::kprintln;
 use crate::mm::address_space::{Access, AddressSpace, MapUserError};
-use crate::objects::{self, Kernel, Object, ObjectError, ObjectId, object_bytes};
+use crate::objects::{self, Kernel, Object, ObjectError, ObjectId, ThreadObject, object_bytes};
 use crate::scheduler::{self, Exit, Ipc, State, TICK_NS, ThreadId, Wait};
 
 const MESSAGE_BYTES: usize = size_of::<Message>();
@@ -411,7 +411,20 @@ pub fn kill_thread(k: &mut Kernel, id: ThreadId, why: Exit) {
         k.sched.wake(c, [Error::Closed.raw(), 0, 0]);
     }
     k.sched.kill(id, why);
+    let notify = match k.objects.get_mut(id) {
+        Some(Object::Thread(t)) => {
+            t.exit = Some(why);
+            t.exit_notification.take()
+        }
+        _ => None,
+    };
+    if let Some(n) = notify {
+        signal(k, n);
+    }
+    // A CSpace that a CSpace object owns lives until that object is destroyed; the others
+    // (made by the kernel for init and its test processes) end with their last thread.
     if let Some(space) = cspace
+        && !cspace_is_object(k, space)
         && !k
             .sched
             .threads()
@@ -419,6 +432,20 @@ pub fn kill_thread(k: &mut Kernel, id: ThreadId, why: Exit) {
     {
         let _ = k.caps.destroy_space(space);
     }
+}
+
+/// Whether a CSpace object owns `space`.
+fn cspace_is_object(k: &Kernel, space: SpaceId) -> bool {
+    k.objects
+        .ids()
+        .any(|(_, o)| matches!(o, Object::CSpace(s) if *s == space))
+}
+
+/// Whether a thread that has not ended runs in `space`.
+fn cspace_in_use(k: &Kernel, space: SpaceId) -> bool {
+    k.sched
+        .threads()
+        .any(|t| t.cspace == Some(space) && !matches!(t.state, State::Dead | State::Inactive))
 }
 
 /// Kills the running user thread after a CPU exception in ring 3 and runs something else.
@@ -455,7 +482,10 @@ pub fn destroy_object(k: &mut Kernel, id: ObjectId) -> Result<(), Error> {
         {
             return Err(ObjectError::InUse.into());
         }
-        Object::Thread => kill_thread(k, id, Exit::Destroyed),
+        Object::CSpace(space) if cspace_in_use(k, *space) => {
+            return Err(ObjectError::InUse.into());
+        }
+        Object::Thread(_) => kill_thread(k, id, Exit::Destroyed),
         Object::Irq(line) => ioapic::set_masked(line.gsi, true),
         Object::Notification(_) => {
             let lines: Vec<ObjectId> = k
@@ -478,8 +508,15 @@ pub fn destroy_object(k: &mut Kernel, id: ObjectId) -> Result<(), Error> {
         Object::Notification(n) => n.waiters.iter().copied().collect(),
         _ => Vec::new(),
     };
+    let cspace = match k.objects.get(id) {
+        Some(Object::CSpace(space)) => Some(*space),
+        _ => None,
+    };
     k.objects.remove(id)?;
     k.caps.delete_object(id);
+    if let Some(space) = cspace {
+        let _ = k.caps.destroy_space(space);
+    }
     for t in waiters {
         k.sched.wake(t, [Error::Closed.raw(), 0, 0]);
     }
@@ -487,32 +524,59 @@ pub fn destroy_object(k: &mut Kernel, id: ObjectId) -> Result<(), Error> {
 }
 
 /// Destroys everything `budget` pays for (child budgets first, recursively), then the budget.
-#[cfg_attr(not(test), allow(dead_code))]
+/// The root budget is refused before anything is destroyed.
 pub fn reclaim_budget(k: &mut Kernel, budget: ObjectId) -> Result<(), Error> {
+    if budget == k.objects.root_budget() {
+        return Err(Error::InvalidOperation);
+    }
+    // The whole subtree, parents before children, found iteratively: budget hierarchies are
+    // built by user space and may be arbitrarily deep, and the kernel stack is not.
+    let mut subtree = alloc::vec![budget];
+    let mut i = 0;
+    while i < subtree.len() {
+        let parent = subtree[i];
+        subtree.extend(
+            k.objects
+                .ids()
+                .filter(|(id, o)| {
+                    matches!(o, Object::Budget(_))
+                        && *id != parent
+                        && k.objects.charge_of(*id).map(|c| c.0) == Some(parent)
+                })
+                .map(|(id, _)| id),
+        );
+        i += 1;
+    }
+    // Every thread the subtree pays for stops first, so none of them pins an address space or
+    // CSpace that another budget of the subtree pays for.
     loop {
-        let next = k
+        let thread = k
             .objects
             .ids()
-            .find(|(i, _)| *i != budget && k.objects.charge_of(*i).map(|c| c.0) == Some(budget))
-            .map(|(i, o)| (i, matches!(o, Object::Budget(_))));
-        match next {
-            Some((child, true)) => reclaim_budget(k, child)?,
-            Some((object, false)) => {
-                // Threads first so no live thread pins an address space.
-                let thread = k
-                    .objects
-                    .ids()
-                    .find(|(i, o)| {
-                        matches!(o, Object::Thread)
-                            && k.objects.charge_of(*i).map(|c| c.0) == Some(budget)
-                    })
-                    .map(|(i, _)| i);
-                destroy_object(k, thread.unwrap_or(object))?;
-            }
-            None => break,
-        }
+            .find(|(id, o)| {
+                matches!(o, Object::Thread(_))
+                    && k.objects
+                        .charge_of(*id)
+                        .is_some_and(|c| subtree.contains(&c.0))
+            })
+            .map(|(id, _)| id);
+        let Some(thread) = thread else { break };
+        destroy_object(k, thread)?;
     }
-    destroy_object(k, budget)
+    // Then the rest, deepest budgets first.
+    for &b in subtree.iter().rev() {
+        loop {
+            let object = k
+                .objects
+                .ids()
+                .find(|(id, _)| *id != b && k.objects.charge_of(*id).map(|c| c.0) == Some(b))
+                .map(|(id, _)| id);
+            let Some(object) = object else { break };
+            destroy_object(k, object)?;
+        }
+        destroy_object(k, b)?;
+    }
+    Ok(())
 }
 
 fn now_ns() -> u64 {
@@ -565,6 +629,7 @@ fn invoke(k: &mut Kernel, slot: u64, m: u64, a: [u64; 4]) -> Step {
             let id = match ty {
                 ObjectType::Budget => k.objects.create_budget(b, a[2], a[3], now_ns())?,
                 ObjectType::Thread => create_thread(k, b)?,
+                ObjectType::CSpace => create_cspace(k, b, a[2])?,
                 ObjectType::Irq | ObjectType::IrqControl => return Err(Error::InvalidArgument),
                 _ => k.objects.create(ty, b)?,
             };
@@ -590,9 +655,7 @@ fn invoke(k: &mut Kernel, slot: u64, m: u64, a: [u64; 4]) -> Step {
             let root = aspace.root();
             let mut entry = UserContext::new(rip, rsp);
             entry.rdi = rdi;
-            if !k.sched.start(t, as_id, space, root, entry) {
-                return Err(Error::InvalidOperation);
-            }
+            start_thread(k, t, as_id, root, space, entry)?;
             Ok(Outcome::Done(0, 0))
         }
         method::ADDRESS_SPACE_MAP => {
@@ -653,14 +716,233 @@ fn invoke(k: &mut Kernel, slot: u64, m: u64, a: [u64; 4]) -> Step {
             ioapic::set_masked(line.gsi, notification.is_none());
             Ok(Outcome::Done(0, 0))
         }
+        method::ADDRESS_SPACE_WRITE => {
+            let s = typed_cap(k, slot, Rights::WRITE, ObjectType::AddressSpace)?.object();
+            let cur = k.sched.current();
+            write_address_space(k, cur, s, a[0], a[1], a[2])?;
+            Ok(Outcome::Done(0, 0))
+        }
+        method::CSPACE_COPY => {
+            let target = typed_cap(k, slot, Rights::WRITE, ObjectType::CSpace)?.object();
+            if a[3] != 0 {
+                return Err(Error::InvalidArgument);
+            }
+            let rights = u8::try_from(a[2])
+                .ok()
+                .and_then(Rights::from_bits)
+                .ok_or(Error::InvalidArgument)?;
+            cspace_copy(k, space, a[0], target, a[1], rights)?;
+            Ok(Outcome::Done(0, 0))
+        }
+        method::THREAD_BIND_CSPACE => {
+            let t = typed_cap(k, slot, Rights::WRITE, ObjectType::Thread)?.object();
+            let c = typed_cap(k, a[0], Rights::WRITE, ObjectType::CSpace)?.object();
+            if k.sched.thread(t).map(|tcb| tcb.state) != Some(State::Inactive) {
+                return Err(Error::InvalidOperation);
+            }
+            thread_object(k, t)?.cspace = Some(c);
+            Ok(Outcome::Done(0, 0))
+        }
+        method::THREAD_BIND_EXIT => {
+            let t = typed_cap(k, slot, Rights::WRITE, ObjectType::Thread)?.object();
+            let n = typed_cap(k, a[0], Rights::WRITE, ObjectType::Notification)?.object();
+            let ended = thread_object(k, t)?.exit.is_some();
+            if ended {
+                // Too late to wait for: report the end at once.
+                signal(k, n);
+            } else {
+                thread_object(k, t)?.exit_notification = Some(n);
+            }
+            Ok(Outcome::Done(0, 0))
+        }
+        method::THREAD_READ => {
+            let t = typed_cap(k, slot, Rights::READ, ObjectType::Thread)?.object();
+            Ok(Outcome::Done(thread_state(k, t)?, thread_exit(k, t)?))
+        }
+        method::BUDGET_RECLAIM => {
+            let b = typed_cap(k, slot, Rights::WRITE, ObjectType::Budget)?.object();
+            let result = reclaim_budget(k, b);
+            // The caller's own thread may have been paid for by the reclaimed budget: it must
+            // not be resumed, even if reclaiming failed part-way.
+            if k.sched
+                .thread(k.sched.current())
+                .is_none_or(|t| t.state == State::Dead)
+            {
+                return Ok(Outcome::Exited);
+            }
+            result?;
+            Ok(Outcome::Done(0, 0))
+        }
         _ => Err(Error::InvalidOperation),
     }
 }
 
-fn create_thread(k: &mut Kernel, budget: ObjectId) -> Result<ObjectId, Error> {
-    let id = k
+/// Starts inactive thread `t` in address space `as_id` (page-table root `root`) at `entry`, in
+/// the CSpace bound with `THREAD_BIND_CSPACE` or else `caller_space`.
+pub fn start_thread(
+    k: &mut Kernel,
+    t: ObjectId,
+    as_id: ObjectId,
+    root: x86_64::structures::paging::PhysFrame,
+    caller_space: SpaceId,
+    entry: UserContext,
+) -> Result<(), Error> {
+    let cspace = match thread_object(k, t)?.cspace {
+        Some(bound) => match k.objects.get(bound) {
+            Some(Object::CSpace(s)) => *s,
+            // The bound CSpace was destroyed before the thread started.
+            _ => return Err(Error::InvalidCapability),
+        },
+        None => caller_space,
+    };
+    if k.sched.start(t, as_id, cspace, root, entry) {
+        Ok(())
+    } else {
+        Err(Error::InvalidOperation)
+    }
+}
+
+/// The registry state of thread object `t`.
+pub fn thread_object(k: &mut Kernel, t: ObjectId) -> Result<&mut ThreadObject, Error> {
+    match k.objects.get_mut(t) {
+        Some(Object::Thread(o)) => Ok(o),
+        _ => Err(Error::InvalidCapability),
+    }
+}
+
+/// `THREAD_READ`'s state word for thread object `t`.
+pub fn thread_state(k: &mut Kernel, t: ObjectId) -> Result<u64, Error> {
+    if thread_object(k, t)?.exit.is_some() {
+        return Ok(carv_abi::thread_state::DEAD);
+    }
+    Ok(match k.sched.thread(t).map(|tcb| tcb.state) {
+        Some(State::Inactive) => carv_abi::thread_state::INACTIVE,
+        Some(State::Dead) | None => carv_abi::thread_state::DEAD,
+        Some(_) => carv_abi::thread_state::ALIVE,
+    })
+}
+
+/// `THREAD_READ`'s exit word for thread object `t`.
+pub fn thread_exit(k: &mut Kernel, t: ObjectId) -> Result<u64, Error> {
+    Ok(match thread_object(k, t)?.exit {
+        None => carv_abi::thread_exit::NONE,
+        Some(Exit::Destroyed) => carv_abi::thread_exit::DESTROYED,
+        Some(Exit::Faulted) => carv_abi::thread_exit::FAULTED,
+    })
+}
+
+/// Creates a CSpace object of `slots` slots (0: the default size) paid for by `budget`.
+pub fn create_cspace(k: &mut Kernel, budget: ObjectId, slots: u64) -> Result<ObjectId, Error> {
+    let slots = match slots {
+        0 => carv_abi::cspace::DEFAULT_SLOTS,
+        n if n <= carv_abi::cspace::MAX_SLOTS => n,
+        _ => return Err(Error::InvalidArgument),
+    };
+    // Charge before the slot table is allocated, so an exhausted budget allocates nothing.
+    let caps = &mut k.caps;
+    let mut made = None;
+    let result = k
         .objects
-        .insert(budget, Object::Thread, object_bytes(ObjectType::Thread))?;
+        .insert_with(budget, objects::cspace_bytes(slots), || {
+            let space = caps.create_space(slots as usize);
+            made = Some(space);
+            Object::CSpace(space)
+        });
+    match result {
+        Ok(id) => Ok(id),
+        Err(e) => {
+            // `insert` cannot fail once the charge succeeded, but never leak the table.
+            if let Some(space) = made {
+                let _ = k.caps.destroy_space(space);
+            }
+            Err(e.into())
+        }
+    }
+}
+
+/// `CSPACE_COPY`: copies the capability in slot `from` of `space` into empty slot `to` of
+/// CSpace object `target` with `rights`, as a child of the source (needs `GRANT` on it).
+pub fn cspace_copy(
+    k: &mut Kernel,
+    space: SpaceId,
+    from: u64,
+    target: ObjectId,
+    to: u64,
+    rights: Rights,
+) -> Result<(), Error> {
+    let Some(Object::CSpace(target_space)) = k.objects.get(target) else {
+        return Err(Error::InvalidCapability);
+    };
+    let target_space = *target_space;
+    let from = usize::try_from(from).map_err(|_| Error::InvalidCapability)?;
+    k.caps.get(space, from).map_err(caps_error)?;
+    let to = empty_slot(k, target_space, to)?;
+    k.caps
+        .transfer((space, from), (target_space, to), rights)
+        .map_err(caps_error)
+}
+
+/// `ADDRESS_SPACE_WRITE`: copies `len` bytes from `thread`'s memory at `src` to `va` in
+/// address-space object `target`, which no live thread may be running in (so a running
+/// program's code stays unwritable: W^X holds for every address space in use).
+pub fn write_address_space(
+    k: &mut Kernel,
+    thread: ThreadId,
+    target: ObjectId,
+    va: u64,
+    src: u64,
+    len: u64,
+) -> Result<(), Error> {
+    if len > carv_abi::WRITE_MAX_BYTES {
+        return Err(Error::InvalidArgument);
+    }
+    if k.sched
+        .threads()
+        .any(|t| t.space == Some(target) && !matches!(t.state, State::Dead | State::Inactive))
+    {
+        return Err(Error::InvalidOperation);
+    }
+    let source_ok =
+        address_space(k, thread).is_some_and(|a| a.accessible(src, len as usize, Access::UserRead));
+    let target_ok = va
+        .checked_add(len)
+        .is_some_and(|end| end <= carv_abi::USER_TOP)
+        && match k.objects.get(target) {
+            Some(Object::AddressSpace(a)) => a.accessible(va, len as usize, Access::Kernel),
+            _ => return Err(Error::InvalidCapability),
+        };
+    if !source_ok || !target_ok {
+        return Err(Error::InvalidArgument);
+    }
+    // Both ranges were checked whole, so the copy cannot stop part-way; a small bounce buffer
+    // keeps the kernel stack shallow.
+    let mut buffer = [0u8; 256];
+    let mut done = 0u64;
+    while done < len {
+        let n = (len - done).min(buffer.len() as u64);
+        let chunk = &mut buffer[..n as usize];
+        let read =
+            address_space(k, thread).is_some_and(|a| a.read(src + done, chunk, Access::UserRead));
+        let written = read
+            && match k.objects.get_mut(target) {
+                Some(Object::AddressSpace(a)) => a.write(va + done, chunk, Access::Kernel),
+                _ => false,
+            };
+        if !written {
+            return Err(Error::InvalidArgument);
+        }
+        done += n;
+    }
+    Ok(())
+}
+
+/// Creates an inactive thread object paid for by `budget`.
+pub fn create_thread(k: &mut Kernel, budget: ObjectId) -> Result<ObjectId, Error> {
+    let id = k.objects.insert(
+        budget,
+        Object::Thread(ThreadObject::default()),
+        object_bytes(ObjectType::Thread),
+    )?;
     if k.sched.create_user_thread(id, budget).is_none() {
         let _ = k.objects.remove(id);
         return Err(Error::OutOfMemory);
@@ -758,7 +1040,6 @@ pub fn create_process(
 
 /// Maps `bytes` at page-aligned `va` into `space` (fresh pages with the given permissions) and
 /// copies them in.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn load(
     k: &mut Kernel,
     space: ObjectId,

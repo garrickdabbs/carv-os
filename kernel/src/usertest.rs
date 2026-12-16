@@ -735,3 +735,255 @@ fn init_module_is_a_valid_user_image() {
     assert_eq!(entry, CODE);
     reclaim(b);
 }
+
+// ---- ADR-0004: what user-space spawn and svcmgr need (P3.3)
+
+/// Builds a process running `code` like [`spawn`] but leaves its thread inactive.
+fn build(budget: ObjectId, code: &[u8]) -> Process {
+    objects::with(|k| {
+        let p = syscalls::create_process(k, budget, false)?;
+        syscalls::load(k, p.space, CODE, code, false, true)?;
+        syscalls::load(k, p.space, DATA, &[0u8; 4096], true, false)?;
+        syscalls::map_stack(k, p.space)?;
+        Ok::<_, Error>(p)
+    })
+    .expect("building a test process")
+}
+
+/// Starts a process from [`build`] in `cspace` (`None`: its own).
+fn start_in(p: &Process, cspace: Option<ObjectId>) {
+    objects::with(|k| {
+        if let Some(c) = cspace {
+            syscalls::thread_object(k, p.thread)?.cspace = Some(c);
+        }
+        let Some(Object::AddressSpace(a)) = k.objects.get(p.space) else {
+            return Err(Error::InvalidCapability);
+        };
+        let root = a.root();
+        let entry =
+            crate::arch::x86_64::syscall::UserContext::new(CODE, carv_abi::init::STACK_TOP - 8);
+        syscalls::start_thread(k, p.thread, p.space, root, p.cspace, entry)
+    })
+    .expect("starting a test process");
+}
+
+#[test_case]
+fn cspace_objects_are_charged_and_take_granted_copies() {
+    let b = budget(1);
+    objects::with(|k| {
+        let before = k.objects.budget_mut(b).unwrap().memory_used_bytes();
+        let c = syscalls::create_cspace(k, b, 8).expect("cspace");
+        assert_eq!(
+            k.objects.budget_mut(b).unwrap().memory_used_bytes() - before,
+            objects::cspace_bytes(8)
+        );
+        assert_eq!(
+            syscalls::create_cspace(k, b, carv_abi::cspace::MAX_SLOTS + 1),
+            Err(Error::InvalidArgument)
+        );
+        let Some(Object::CSpace(target)) = k.objects.get(c) else {
+            panic!("not a cspace");
+        };
+        let target = *target;
+        let n = k.objects.create(ObjectType::Notification, b).unwrap();
+        let source = k.caps.create_space(4);
+        k.caps.insert(source, 0, n, Rights::ALL, 0).unwrap();
+        k.caps.insert(source, 1, n, Rights::WRITE, 0).unwrap();
+        assert_eq!(
+            syscalls::cspace_copy(k, source, 0, c, 3, Rights::WRITE),
+            Ok(())
+        );
+        assert_eq!(k.caps.get(target, 3).unwrap().rights(), Rights::WRITE);
+        assert_eq!(
+            syscalls::cspace_copy(k, source, 1, c, 4, Rights::WRITE),
+            Err(Error::PermissionDenied),
+            "the source needs GRANT"
+        );
+        assert_eq!(
+            syscalls::cspace_copy(k, source, 0, c, 3, Rights::READ),
+            Err(Error::InvalidArgument),
+            "occupied destination"
+        );
+        assert_eq!(
+            syscalls::cspace_copy(k, source, 0, c, 8, Rights::READ),
+            Err(Error::InvalidArgument),
+            "destination out of range"
+        );
+        k.caps.revoke(source, 0).unwrap();
+        assert!(
+            k.caps.get(target, 3).is_err(),
+            "revoking the source removes the copy"
+        );
+        syscalls::destroy_object(k, c).expect("destroy the cspace");
+        assert!(k.caps.capacity(target).is_err(), "its table went with it");
+        k.caps.destroy_space(source).unwrap();
+    });
+    reclaim(b);
+}
+
+#[test_case]
+fn a_thread_runs_in_its_bound_cspace_which_outlives_it() {
+    let b = budget(5);
+    let p = build(b, prog!(ut_hello_start, ut_hello_end));
+    let (c, space) = objects::with(|k| {
+        let c = syscalls::create_cspace(k, b, 4).unwrap();
+        let Some(Object::CSpace(space)) = k.objects.get(c) else {
+            panic!("not a cspace");
+        };
+        let space = *space;
+        // The hello program destroys its own thread through slot 1 of the CSpace it runs in.
+        k.caps.insert(space, 1, p.thread, Rights::ALL, 0).unwrap();
+        k.caps.delete(p.cspace, 1).unwrap();
+        (c, space)
+    });
+    start_in(&p, Some(c));
+    assert!(wait_until(500, || exit_of(p.thread) == Some(Exit::Destroyed)));
+    objects::with(|k| {
+        assert!(
+            k.caps.capacity(space).is_ok(),
+            "a CSpace object is not torn down with its last thread"
+        );
+        syscalls::destroy_object(k, c).expect("destroy the cspace");
+    });
+    reclaim(b);
+}
+
+#[test_case]
+fn a_thread_end_is_recorded_and_signalled() {
+    let b = budget(5);
+    let p = build(b, prog!(ut_fault_start, ut_fault_end));
+    let n = objects::with(|k| {
+        let n = k.objects.create(ObjectType::Notification, b).unwrap();
+        syscalls::thread_object(k, p.thread)
+            .unwrap()
+            .exit_notification = Some(n);
+        assert_eq!(
+            syscalls::thread_state(k, p.thread),
+            Ok(carv_abi::thread_state::INACTIVE)
+        );
+        n
+    });
+    start_in(&p, None);
+    assert!(wait_until(500, || exit_of(p.thread) == Some(Exit::Faulted)));
+    objects::with(|k| {
+        assert_eq!(
+            syscalls::thread_state(k, p.thread),
+            Ok(carv_abi::thread_state::DEAD)
+        );
+        assert_eq!(
+            syscalls::thread_exit(k, p.thread),
+            Ok(carv_abi::thread_exit::FAULTED)
+        );
+        let Some(Object::Notification(note)) = k.objects.get_mut(n) else {
+            panic!("notification gone");
+        };
+        assert_eq!(note.poll(), Some(1), "signalled once");
+    });
+    reclaim(b);
+}
+
+#[test_case]
+fn address_space_write_fills_only_address_spaces_not_in_use() {
+    let b = budget(5);
+    // The source: a running spinner whose data page holds the bytes to copy.
+    let src = build(b, prog!(ut_spin_start, ut_spin_end));
+    objects::with(|k| {
+        let Some(Object::AddressSpace(a)) = k.objects.get_mut(src.space) else {
+            panic!("no address space");
+        };
+        assert!(a.write(
+            DATA + 0x100,
+            b"carv-os!",
+            crate::mm::address_space::Access::Kernel
+        ));
+    });
+    start_in(&src, None);
+    objects::with(|k| {
+        let target = k.objects.create(ObjectType::AddressSpace, b).unwrap();
+        syscalls::map_page(k, target, 0x60_0000, false, true).unwrap();
+        let write = |k: &mut objects::Kernel, space, va, len| {
+            syscalls::write_address_space(k, src.thread, space, va, DATA + 0x100, len)
+        };
+        assert_eq!(
+            write(k, target, 0x60_0ffc, 8),
+            Err(Error::InvalidArgument),
+            "runs off the page"
+        );
+        assert_eq!(
+            write(k, target, 0x60_0008, 8),
+            Ok(()),
+            "into a read-only executable page"
+        );
+        let Some(Object::AddressSpace(a)) = k.objects.get(target) else {
+            panic!("no address space");
+        };
+        assert_eq!(
+            a.read_u64(0x60_0008),
+            Some(u64::from_le_bytes(*b"carv-os!"))
+        );
+        assert_eq!(
+            write(k, target, 0x60_0000, carv_abi::WRITE_MAX_BYTES + 1),
+            Err(Error::InvalidArgument)
+        );
+        assert_eq!(
+            write(k, src.space, DATA + 0x200, 8),
+            Err(Error::InvalidOperation),
+            "a live thread runs there: its pages stay W^X"
+        );
+    });
+    reclaim(b);
+}
+
+#[test_case]
+fn the_root_budget_cannot_be_reclaimed() {
+    objects::with(|k| {
+        let root = k.objects.root_budget();
+        let live = k.objects.ids().count();
+        assert_eq!(
+            syscalls::reclaim_budget(k, root),
+            Err(Error::InvalidOperation)
+        );
+        assert_eq!(k.objects.ids().count(), live, "nothing was destroyed");
+    });
+}
+
+#[test_case]
+fn reclaiming_stops_the_whole_subtree_first_and_survives_deep_hierarchies() {
+    let b = budget(5);
+    let before = objects::with(|k| k.objects.ids().count());
+    // A child budget pays for an address space; a thread paid for by the *parent* runs in it,
+    // so reclaiming must stop that thread before the child's address space can go.
+    let child = objects::with(|k| {
+        let now = scheduler::now_ticks() * scheduler::TICK_NS;
+        k.objects.create_budget(b, 0, 1 << 20, now).unwrap()
+    });
+    let p = build(child, prog!(ut_spin_start, ut_spin_end));
+    let runner = objects::with(|k| syscalls::create_thread(k, b)).unwrap();
+    objects::with(|k| {
+        let Some(Object::AddressSpace(a)) = k.objects.get(p.space) else {
+            return Err(Error::InvalidCapability);
+        };
+        let root = a.root();
+        let entry =
+            crate::arch::x86_64::syscall::UserContext::new(CODE, carv_abi::init::STACK_TOP - 8);
+        syscalls::start_thread(k, runner, p.space, root, p.cspace, entry)
+    })
+    .expect("starting the parent-paid thread in the child's address space");
+    // A chain of budgets far deeper than a recursive walk could afford on a kernel stack.
+    objects::with(|k| {
+        let now = scheduler::now_ticks() * scheduler::TICK_NS;
+        let mut parent = child;
+        for depth in 0..300u64 {
+            parent = k
+                .objects
+                .create_budget(parent, 0, (512 << 10) - depth * 1024, now)
+                .expect("nesting a budget");
+        }
+    });
+    reclaim(b);
+    assert_eq!(
+        objects::with(|k| k.objects.ids().count()),
+        before - 1,
+        "the subtree and the test budget itself are gone"
+    );
+}

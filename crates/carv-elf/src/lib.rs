@@ -1,8 +1,18 @@
-//! Validation and mapping primitives for the root task's ELF image.
+//! Validation and mapping primitives for CarvOS program images (ELF64, x86-64).
 //!
-//! This module deliberately does not depend on the scheduler, address-space objects, or the
-//! Limine request globals.  P2.5 supplies the concrete [`SegmentMapper`] implementation; until
-//! then the parser can validate a Limine module without giving it any authority.
+//! Pure logic with no kernel or runtime dependencies, shared by the kernel (which loads the root
+//! task from a Limine module, P2.9) and `carv-rt`'s `spawn` (which loads programs into a child
+//! address space from user space, P3.3). [`validate`] checks an image against the root-task ELF
+//! contract in `docs/abi.md` without allocating; [`Image::map_into`] materializes it through a
+//! caller-supplied [`SegmentMapper`], so the parser itself never gains any authority.
+
+#![no_std]
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+#[cfg(test)]
+extern crate std;
 
 use core::ops::Range;
 
@@ -18,12 +28,11 @@ const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PAGE_SIZE: u64 = 4096;
 
-/// A Limine module viewed as a bounded byte slice.
+/// A program image viewed as a bounded byte slice (a Limine module, or a file from the initrd).
 ///
-/// The caller must construct this slice from Limine's module address and size through the HHDM;
-/// no address arithmetic is performed by this parser.
+/// No address arithmetic is performed on the slice by this parser; offsets are bounds-checked.
 pub struct Module<'a> {
-    /// Bytes handed over by Limine.
+    /// The image's bytes.
     pub bytes: &'a [u8],
 }
 
@@ -56,7 +65,7 @@ impl LoadSegment {
     }
 }
 
-/// Validated root-task image and its load segments.
+/// A validated program image and its load segments.
 pub struct Image<'a, 's> {
     bytes: &'a [u8],
     /// Entry point for the initial user thread.
@@ -65,7 +74,7 @@ pub struct Image<'a, 's> {
     pub segments: &'s [LoadSegment],
 }
 
-/// Errors returned while validating a root-task ELF image.
+/// Errors returned while validating or mapping an ELF image.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     /// The module is too short for the ELF header.
@@ -84,7 +93,7 @@ pub enum Error {
     WritableExecutable,
     /// No PT_LOAD segment contains the entry point.
     EntryNotMapped,
-    /// The image has more load segments than the fixed kernel scratch array.
+    /// The image has more load segments than the fixed scratch array.
     TooManySegments,
     /// The mapper rejected a segment.
     MappingFailed,
@@ -93,7 +102,7 @@ pub enum Error {
 /// Scratch capacity used by [`validate`]. A normal root image should need only a handful.
 pub const MAX_SEGMENTS: usize = 32;
 
-/// Validates a Limine module and returns its entry point and load segments.
+/// Validates an image and returns its entry point and load segments.
 ///
 /// The returned image borrows the module and a caller-provided fixed-size segment array, so this
 /// function performs no allocation. `ET_EXEC` and `ET_DYN` are accepted; PIE relocation is not
@@ -264,8 +273,8 @@ fn u64le(bytes: &[u8], offset: u64) -> Result<u64, Error> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use alloc::vec;
-    use alloc::vec::Vec;
+    use std::vec;
+    use std::vec::Vec;
 
     const PF_R: u32 = 4;
     const PHOFF: usize = 64;
@@ -320,7 +329,7 @@ mod test {
         validate(Module { bytes }, &mut scratch).map(|i| (i.entry, i.segments.to_vec()))
     }
 
-    #[test_case]
+    #[test]
     fn elf_accepts_a_valid_image_and_skips_non_load_headers() {
         let note = (4, PF_R, 0, 0, 0, 0, 0);
         let bytes = image(0x40_1004, &[TEXT, note, DATA], 0x2008);
@@ -332,7 +341,7 @@ mod test {
         assert_eq!(segments[1].memory_size, 0x1800);
     }
 
-    #[test_case]
+    #[test]
     fn elf_rejects_malformed_headers() {
         let good = image(0x40_1004, &[TEXT], 0x1010);
         assert_eq!(check(&good[..63]), Err(Error::TruncatedHeader));
@@ -354,7 +363,7 @@ mod test {
         assert_eq!(check(&bad), Err(Error::InvalidProgramHeaders));
     }
 
-    #[test_case]
+    #[test]
     fn elf_rejects_unsafe_or_inconsistent_segments() {
         let wx = (
             PT_LOAD,
@@ -417,7 +426,7 @@ mod test {
         );
     }
 
-    #[test_case]
+    #[test]
     fn elf_requires_an_executable_segment_at_the_entry_point() {
         // Entry inside the writable data segment, not the text segment.
         let bytes = image(0x40_2000, &[TEXT, DATA], 0x2008);
@@ -426,7 +435,7 @@ mod test {
         assert_eq!(check(&bytes), Err(Error::EntryNotMapped));
     }
 
-    #[test_case]
+    #[test]
     fn elf_rejects_more_load_segments_than_scratch_space() {
         let headers: Vec<Header> = (0..=MAX_SEGMENTS as u64)
             .map(|i| {
@@ -470,7 +479,7 @@ mod test {
         }
     }
 
-    #[test_case]
+    #[test]
     fn elf_maps_page_rounded_ranges_and_copies_exact_file_bytes() {
         let mut bytes = image(0x40_1004, &[TEXT, DATA], 0x2008);
         put(&mut bytes, 0x1000, &[0xAA; 0x10]);

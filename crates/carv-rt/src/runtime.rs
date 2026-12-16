@@ -3,7 +3,7 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use carv_abi::{init, map};
 
@@ -54,10 +54,21 @@ unsafe impl GlobalAlloc for Allocator {
     }
 }
 
-/// Runs `main` and exits. This is what [`entry!`](crate::entry) calls from `_start`.
-pub fn start(main: fn()) -> ! {
+static START_ARG: AtomicU64 = AtomicU64::new(0);
+
+/// Records `arg`, runs `main` and exits. This is what [`entry!`](crate::entry) calls from
+/// `_start`.
+pub fn start(main: fn(), arg: u64) -> ! {
+    START_ARG.store(arg, Ordering::Relaxed);
     main();
     exit()
+}
+
+/// The word the program was started with (`rdi` at entry). For the root task it is the length of
+/// the initrd mapped at [`init::INITRD_BASE`] (0 without one, ADR-0004); for a program started by
+/// [`crate::spawn`] it is whatever the parent passed.
+pub fn start_arg() -> u64 {
+    START_ARG.load(Ordering::Relaxed)
 }
 
 /// Ends the calling thread by destroying its thread capability, which the kernel installs in

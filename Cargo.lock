@@ -17,6 +17,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -52,6 +58,19 @@ name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+
+[[package]]
+name = "blake3"
+version = "1.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures",
+]
 
 [[package]]
 name = "block-buffer"
@@ -114,15 +133,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "carv-elf"
+version = "0.1.1"
+
+[[package]]
 name = "carv-frames"
 version = "0.1.1"
+
+[[package]]
+name = "carv-initrd"
+version = "0.1.1"
+dependencies = [
+ "blake3",
+]
 
 [[package]]
 name = "carv-rt"
 version = "0.1.1"
 dependencies = [
  "carv-abi",
+ "carv-elf",
  "linked_list_allocator",
+]
+
+[[package]]
+name = "cc"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
+dependencies = [
+ "find-msvc-tools",
+ "shlex",
 ]
 
 [[package]]
@@ -156,10 +197,18 @@ dependencies = [
  "carv-abi",
  "carv-budget",
  "carv-caps",
+ "carv-elf",
  "carv-frames",
  "limine",
  "linked_list_allocator",
  "x86_64",
+]
+
+[[package]]
+name = "cons"
+version = "0.1.1"
+dependencies = [
+ "carv-rt",
 ]
 
 [[package]]
@@ -173,6 +222,15 @@ name = "const_fn"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "413d67b29ef1021b4d60f4aa1e925ca031751e213832b4b1d588fae623c05c60"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "core_detect"
@@ -232,6 +290,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "find-msvc-tools"
+version = "0.1.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -286,7 +350,9 @@ name = "init"
 version = "0.1.1"
 dependencies = [
  "carv-abi",
+ "carv-initrd",
  "carv-rt",
+ "svcmgr",
 ]
 
 [[package]]
@@ -547,12 +613,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "shlex"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
 name = "spinning_top"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d96d2d1d716fb500937168cc09353ffdc7a012be8475ac7308e1bdf0e3923300"
 dependencies = [
  "lock_api",
+]
+
+[[package]]
+name = "svcmgr"
+version = "0.1.1"
+dependencies = [
+ "carv-abi",
+ "carv-initrd",
+ "carv-rt",
 ]
 
 [[package]]
@@ -683,6 +764,7 @@ dependencies = [
 name = "xtask"
 version = "0.1.1"
 dependencies = [
+ "carv-initrd",
  "serde_json",
  "sha2",
 ]
