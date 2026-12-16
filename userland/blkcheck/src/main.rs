@@ -25,6 +25,8 @@ mod check {
 
     /// The `blk` endpoint (svcmgr::USES_SLOT).
     const BLK: u64 = init::FIRST_FREE + 6;
+    /// The console endpoint (svcmgr::CONSOLE_SLOT).
+    const CONSOLE: u64 = init::FIRST_FREE + 1;
     /// Where the buffer frame is mapped.
     const BUFFER: u64 = 0x30_0000_0000;
 
@@ -43,6 +45,7 @@ mod check {
 
     /// Runs the check, printing each step.
     pub fn main() {
+        carv_rt::console::set_console_cap(CONSOLE);
         if let Err(e) = run() {
             println!("blkcheck: failed: {e:?}");
         }

@@ -23,6 +23,8 @@ mod network {
 
     // The CSpace `svcmgr` gives a service (services/svcmgr/src/lib.rs).
     const READY: u64 = init::FIRST_FREE;
+    /// The console endpoint (`svcmgr.conf` `console`, svcmgr::CONSOLE_SLOT).
+    const CONSOLE: u64 = init::FIRST_FREE + 1;
     const PCI: u64 = init::FIRST_FREE + 4;
 
     /// Receive buffers in the device's queue.
@@ -40,6 +42,8 @@ mod network {
     /// Opens the card, reports ready, probes the gateway and handles frames forever.
     pub fn main() {
         let run = runtime::start_arg();
+        // Whole lines through `cons`: per-byte kernel output from several services interleaves.
+        carv_rt::console::set_console_cap(CONSOLE);
         let transport = match carv_virtio::open(PCI) {
             Ok(t) => t,
             Err(e) => {

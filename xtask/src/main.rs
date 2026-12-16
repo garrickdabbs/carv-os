@@ -56,12 +56,12 @@ const SERVICE_PACKAGES: &[&str] = &["svcmgr", "cons", "chatter", "blkd", "blkche
 /// virtio-blk data disk (P4.1) and the network driver on virtio-net (P4.2).
 const DEFAULT_SERVICES: &str = "# name  settings (see services/svcmgr/src/lib.rs)\n\
      cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
-     blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk\n\
-     netd    memory=8M cpu=1ms pci=1af4:1041\n";
+     blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk console\n\
+     netd    memory=8M cpu=1ms pci=1af4:1041 console\n";
 /// The `blk` smoke scenario's `svcmgr.conf`: the default services and `blkcheck`.
 const BLK_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
-     blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk\n\
-     blkcheck memory=1M cpu=500us uses=blk restart=no\n";
+     blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk console\n\
+     blkcheck memory=1M cpu=500us uses=blk console restart=no\n";
 /// The `console` smoke scenario's `svcmgr.conf`: the console and two `chatter` clients.
 const CONSOLE_SERVICES: &str = "cons memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      chat1 binary=chatter arg=1 console restart=no\n\

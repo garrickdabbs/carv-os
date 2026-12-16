@@ -25,7 +25,9 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   its static address 10.0.2.15 (pure Ethernet/ARP parsing in `services/netd/src/lib.rs`). It runs
   in every image; the UEFI smoke scenario checks that the gateway's ARP reply arrives. Dev builds
   compile `netd` at `opt-level = 2`, like `blake3`: unoptimized, the generic virtio-net driver
-  overflows a service's 16 KiB stack.
+  overflows a service's 16 KiB stack. `blkd`, `netd` and `blkcheck` now print through `cons`
+  (`console` in `svcmgr.conf`), which writes whole lines: printing byte by byte through the
+  kernel, several services starting at once garbled each other's lines.
 - P4.1: `blkd`, the virtio-blk block device service (#79). ADR-0006 (proposed) adds, without
   changing anything already assigned, a `PciDevice` object type (12) and `invoke` methods 18–25:
   `PCI_DEVICE_GET` on IRQ control (bridges refused, one object per function, BARs sized once),
