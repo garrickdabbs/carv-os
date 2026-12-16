@@ -126,9 +126,15 @@ fn from_bcd(v: u8) -> Option<u8> {
 pub fn decode(raw: &Raw) -> Option<DateTime> {
     let binary = raw.status_b & BINARY != 0;
     let num = |v: u8| if binary { Some(v) } else { from_bcd(v) };
-    let pm = raw.hours & PM != 0;
-    let mut hour = num(raw.hours & !PM)?;
-    if raw.status_b & HOURS_24 == 0 {
+    let twelve_hour = raw.status_b & HOURS_24 == 0;
+    // The PM bit only means something in 12-hour mode; in 24-hour mode it makes the hour invalid.
+    let pm = twelve_hour && raw.hours & PM != 0;
+    let mut hour = num(if twelve_hour {
+        raw.hours & !PM
+    } else {
+        raw.hours
+    })?;
+    if twelve_hour {
         if !(1..=12).contains(&hour) {
             return None;
         }
@@ -142,7 +148,7 @@ pub fn decode(raw: &Raw) -> Option<DateTime> {
         _ => 20,
     };
     let t = DateTime {
-        year: century * 100 + u32::from(num(raw.year)?),
+        year: century * 100 + u32::from(num(raw.year).filter(|y| *y <= 99)?),
         month: num(raw.month)?,
         day: num(raw.day)?,
         hour,
@@ -317,6 +323,21 @@ mod tests {
             ..raw
         };
         assert_eq!(decode(&bad_bcd), None);
+        // 24-hour mode: a set PM bit is an invalid hour, not midnight.
+        let pm_in_24 = Raw {
+            hours: PM,
+            status_b: BINARY | HOURS_24,
+            ..raw
+        };
+        assert_eq!(decode(&pm_in_24), None);
+        // Binary years above 99 are not a year within the century.
+        let year_100 = Raw {
+            year: 100,
+            status_b: BINARY | HOURS_24,
+            hours: 0,
+            ..raw
+        };
+        assert_eq!(decode(&year_100), None);
     }
 
     #[test]
