@@ -19,10 +19,12 @@ members = [
     "services/cons",
     "services/blkd",
     "services/netd",
+    "services/randd",
     "userland/init",
     "userland/hello",
     "userland/chatter",
     "userland/blkcheck",
+    "userland/randcheck",
 ]
 # The kernel only builds for x86_64-unknown-none, so plain `cargo build`/`cargo test`
 # at the root skip it. Use `cargo xtask build` to build everything.
@@ -36,12 +38,12 @@ default-members = [
     "crates/carv-initrd",
     "crates/carv-pci",
     "crates/carv-rt",
-    "crates/carv-pci",
     "crates/carv-virtio",
     "services/svcmgr",
     "services/cons",
     "services/blkd",
     "services/netd",
+    "services/randd",
 ]
 
 [workspace.package]
@@ -62,6 +64,10 @@ opt-level = 3
 # Unoptimized, `VirtIONet::new` alone takes a ~12 KiB frame (the ~4 KiB device struct is moved
 # by value several times) and netd overflows its 16 KiB stack before it reaches its loop.
 [profile.dev.package.netd]
+opt-level = 2
+
+# randd (P4.3) too: its virtio-rng driver is generic in the same way, so it gets the same headroom.
+[profile.dev.package.randd]
 opt-level = 2
 
 [profile.release]

@@ -578,6 +578,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "randcheck"
+version = "0.1.1"
+dependencies = [
+ "carv-rt",
+ "randd",
+]
+
+[[package]]
+name = "randd"
+version = "0.1.1"
+dependencies = [
+ "carv-abi",
+ "carv-rt",
+ "carv-virtio",
+]
+
+[[package]]
 name = "regex-syntax"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
