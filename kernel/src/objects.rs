@@ -316,6 +316,21 @@ impl ObjectRegistry {
         Ok(id)
     }
 
+    /// Like [`Self::insert`], but charges `payer` *before* `make` builds the object, so an
+    /// unfunded request allocates nothing (for objects whose state is itself a kernel-heap
+    /// allocation, such as a CSpace's slot table).
+    pub fn insert_with(
+        &mut self,
+        payer: ObjectId,
+        bytes: u64,
+        make: impl FnOnce() -> Object,
+    ) -> Result<ObjectId, ObjectError> {
+        self.charge(payer, bytes)?;
+        let object = make();
+        self.credit(payer, bytes);
+        self.insert(payer, object, bytes)
+    }
+
     /// Charges `payer` for an object of type `ty` and builds its initial state (threads, CSpaces
     /// and IRQ objects are built by their owners and stored with [`Self::insert`]).
     pub fn create(&mut self, ty: ObjectType, payer: ObjectId) -> Result<ObjectId, ObjectError> {

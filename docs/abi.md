@@ -128,7 +128,7 @@ the table and every capability in it.
 | 11 | `THREAD_BIND_CSPACE` | Thread | the unstarted thread runs in the CSpace in slot `a0` once `THREAD_START`ed (`WRITE` on both) |
 | 12 | `THREAD_BIND_EXIT` | Thread | signals the notification in slot `a0` once when the thread ends, for any reason; at once if it already has (`WRITE` on both) |
 | 13 | `THREAD_READ` | Thread | `rdx` = state (0 inactive, 1 alive, 2 dead), `rsi` = exit (0 none, 1 destroyed, 2 faulted) (`READ`) |
-| 14 | `BUDGET_RECLAIM` | Budget | destroys everything the budget pays for (child budgets first), then the budget; refuses the root budget (`WRITE`) |
+| 14 | `BUDGET_RECLAIM` | Budget | stops every thread the budget or any budget under it pays for, then destroys everything they pay for (deepest budgets first) and the budget; refuses the root budget (`WRITE`). If the caller's own thread was among them, the call does not return |
 
 **Initrd.** If Limine supplies a module whose path ends in `/initrd`, the kernel maps a read-only,
 non-executable copy into `init` at `0x2000_0000` (at most 512 MiB; charged to the root budget) and

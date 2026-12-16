@@ -1011,3 +1011,44 @@ fn io_port_objects_are_exclusive_and_bounded() {
     });
     reclaim(b);
 }
+
+#[test_case]
+fn reclaiming_stops_the_whole_subtree_first_and_survives_deep_hierarchies() {
+    let b = budget(5);
+    let before = objects::with(|k| k.objects.ids().count());
+    // A child budget pays for an address space; a thread paid for by the *parent* runs in it,
+    // so reclaiming must stop that thread before the child's address space can go.
+    let child = objects::with(|k| {
+        let now = scheduler::now_ticks() * scheduler::TICK_NS;
+        k.objects.create_budget(b, 0, 1 << 20, now).unwrap()
+    });
+    let p = build(child, prog!(ut_spin_start, ut_spin_end));
+    let runner = objects::with(|k| syscalls::create_thread(k, b)).unwrap();
+    objects::with(|k| {
+        let Some(Object::AddressSpace(a)) = k.objects.get(p.space) else {
+            return Err(Error::InvalidCapability);
+        };
+        let root = a.root();
+        let entry =
+            crate::arch::x86_64::syscall::UserContext::new(CODE, carv_abi::init::STACK_TOP - 8);
+        syscalls::start_thread(k, runner, p.space, root, p.cspace, entry)
+    })
+    .expect("starting the parent-paid thread in the child's address space");
+    // A chain of budgets far deeper than a recursive walk could afford on a kernel stack.
+    objects::with(|k| {
+        let now = scheduler::now_ticks() * scheduler::TICK_NS;
+        let mut parent = child;
+        for depth in 0..300u64 {
+            parent = k
+                .objects
+                .create_budget(parent, 0, (512 << 10) - depth * 1024, now)
+                .expect("nesting a budget");
+        }
+    });
+    reclaim(b);
+    assert_eq!(
+        objects::with(|k| k.objects.ids().count()),
+        before - 1,
+        "the subtree and the test budget itself are gone"
+    );
+}

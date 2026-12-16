@@ -37,7 +37,7 @@ Additive only — no existing number, code, layout or bit changes, so the ABI st
    - `THREAD_BIND_CSPACE` (11): an unstarted thread will run in that CSpace instead of the caller's.
    - `THREAD_BIND_EXIT` (12): signal a notification once when the thread ends (exit, destroy, fault).
    - `THREAD_READ` (13): the thread's state (inactive / alive / dead) and exit reason.
-   - `BUDGET_RECLAIM` (14): destroy everything a budget pays for (children first), then the budget.
+   - `BUDGET_RECLAIM` (14): stop every thread the budget's subtree pays for, then destroy everything the subtree pays for (deepest budgets first), then the budget.
      The root budget is refused before anything is touched.
 3. **Root task:** if a `boot/initrd` module exists, the kernel maps a read-only copy (charged to the
    root budget) at `init::INITRD_BASE = 0x2000_0000` (at most 512 MiB) and passes its length in

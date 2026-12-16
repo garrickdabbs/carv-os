@@ -43,7 +43,9 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   restarts it up to three times when its thread ends) and a stand-in `services/cons` (the console
   itself is P3.4). `init` starts `svcmgr`. `cargo xtask` builds the services, packs
   `target/initrd` into every image as `boot():/boot/initrd`, and gains a `restart` smoke scenario
-  that kills `cons` once and checks that `svcmgr` restarts it.
+  that kills `cons` once and checks that `svcmgr` restarts it. `BUDGET_RECLAIM` walks a budget's subtree without recursion and stops
+  every thread in it before destroying anything; `svcmgr` keeps 1 ms per period for itself (services
+  share the other 5 ms) and does not restart a service whose last run could not be reclaimed.
 - P3.2: `carv-rt::ipc`, the IPC helper layer (#68): the `Wire` trait for typed request/response
   messages, a `Client` over a `Channel`, a `serve` loop (and `server!` macro) over an `Endpoint` using
   `recv`/`reply_recv`, `ERROR_LABEL` replies for undecodable requests, and kernel-syscall transports;

@@ -43,6 +43,9 @@ mod service_manager {
         child: Option<Child>,
         restarts: u32,
         killed: bool,
+        /// Its last run ended but could not be reclaimed yet: keep the child (and the slots and
+        /// budget it holds) and retry on the next wake-up instead of starting another run.
+        unreclaimed: bool,
     }
 
     /// What every run is started with.
@@ -138,6 +141,7 @@ mod service_manager {
                 child: None,
                 restarts: 0,
                 killed: false,
+                unreclaimed: false,
             };
             if devices(&mut s, &mut slots) {
                 services.push(s);
@@ -278,7 +282,7 @@ mod service_manager {
                 // A one-shot service that ended on its own is simply done; say nothing, since
                 // other services may be writing to the console right now.
                 let quiet = !s.config.restart && exit != thread_exit::FAULTED;
-                if !quiet {
+                if !quiet && !s.unreclaimed {
                     println!(
                         "svcmgr: {} {} (run {})",
                         s.config.name,
@@ -287,8 +291,17 @@ mod service_manager {
                     );
                 }
                 if let Err(e) = child.reclaim(&mut SysKernel, slots) {
-                    println!("svcmgr: {}: reclaiming failed: {e:?}", s.config.name);
+                    if !s.unreclaimed {
+                        println!(
+                            "svcmgr: {}: reclaiming failed ({e:?}); not restarting it until it \
+                             can be reclaimed",
+                            s.config.name
+                        );
+                    }
+                    s.unreclaimed = true;
+                    return;
                 }
+                s.unreclaimed = false;
                 s.child = None;
                 if !s.config.restart {
                     return;
