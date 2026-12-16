@@ -1,0 +1,8 @@
+[package]
+name = "carv-rtc"
+description = "CarvOS CMOS real-time clock decoding and calendar arithmetic (pure, no_std, host-testable)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false

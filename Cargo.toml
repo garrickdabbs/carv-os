@@ -14,17 +14,20 @@ members = [
     "crates/carv-initrd",
     "crates/carv-pci",
     "crates/carv-virtio",
+    "crates/carv-rtc",
     "crates/carv-rt",
     "services/svcmgr",
     "services/cons",
     "services/blkd",
     "services/netd",
     "services/randd",
+    "services/timed",
     "userland/init",
     "userland/hello",
     "userland/chatter",
     "userland/blkcheck",
     "userland/randcheck",
+    "userland/date",
 ]
 # The kernel only builds for x86_64-unknown-none, so plain `cargo build`/`cargo test`
 # at the root skip it. Use `cargo xtask build` to build everything.
@@ -39,11 +42,13 @@ default-members = [
     "crates/carv-pci",
     "crates/carv-rt",
     "crates/carv-virtio",
+    "crates/carv-rtc",
     "services/svcmgr",
     "services/cons",
     "services/blkd",
     "services/netd",
     "services/randd",
+    "services/timed",
 ]
 
 [workspace.package]
