@@ -5,25 +5,49 @@
 //! console server — calls `set_console_cap` and from then on its output is sent there as
 //! [`WRITE`] messages instead, so the program needs no ambient output authority.
 //!
-//! The message format is defined here so that the client (this crate) and the server (P3.4)
-//! share one encoding: `label` = [`WRITE`], word 0 = number of bytes `n` (at most
-//! [`MAX_CHUNK`]), words 1.. = the bytes, packed little-endian eight per word. It is not part of
-//! the frozen kernel ABI; it is an ordinary IPC protocol that P3.2/P3.4 may refine.
+//! The message format is defined here so that the client (this crate) and the server (`cons`,
+//! P3.4) share one encoding: word 0 = number of bytes `n` (at most [`MAX_CHUNK`]), words 1.. =
+//! the bytes, packed little-endian eight per word. It is not part of the frozen kernel ABI; it is
+//! an ordinary IPC protocol:
+//!
+//! | Label | Direction | Meaning |
+//! |---|---|---|
+//! | [`WRITE`] | client → cons (`send`) | output bytes; `cons` prints each client's output a whole line at a time |
+//! | [`READ`] | client → cons (`call`) | ask for the next line typed on the console |
+//! | [`LINE`] | reply | the rest of a typed line (without its newline) |
+//! | [`LINE_PART`] | reply | part of a longer line; `READ` again for more |
+//! | [`NOTHING`] | reply | no complete line yet |
+//! | [`INPUT`] | cons → cons | raw bytes from the UART (only from `cons`'s own unbadged capability) |
 
 use carv_abi::{MESSAGE_WORDS, Message, MessageInfo};
 
 /// Message label of a console write.
 pub const WRITE: u64 = 1;
+/// Message label of a request for the next typed line.
+pub const READ: u64 = 2;
+/// Reply label: the last bytes of a typed line.
+pub const LINE: u64 = 3;
+/// Reply label: some bytes of a typed line; more follow.
+pub const LINE_PART: u64 = 4;
+/// Reply label: no line has been completed yet.
+pub const NOTHING: u64 = 5;
+/// Message label of raw input bytes, sent inside the console service.
+pub const INPUT: u64 = 6;
 /// Most bytes one [`WRITE`] message carries (five payload words).
 pub const MAX_CHUNK: usize = 8 * (MESSAGE_WORDS - 1);
 
 /// Packs `bytes` (at most [`MAX_CHUNK`]) into a [`WRITE`] message.
 pub fn encode(bytes: &[u8]) -> Option<Message> {
+    encode_labelled(WRITE, bytes)
+}
+
+/// Packs `bytes` (at most [`MAX_CHUNK`]) into a message with `label`.
+pub fn encode_labelled(label: u64, bytes: &[u8]) -> Option<Message> {
     if bytes.len() > MAX_CHUNK {
         return None;
     }
     let mut message = Message {
-        label: WRITE,
+        label,
         ..Message::default()
     };
     message.words[0] = bytes.len() as u64;
@@ -39,7 +63,16 @@ pub fn encode(bytes: &[u8]) -> Option<Message> {
 /// Unpacks a [`WRITE`] message into `out`, returning the number of bytes, or `None` if the label
 /// is wrong or the declared length does not fit the message's words.
 pub fn decode(message: &Message, out: &mut [u8; MAX_CHUNK]) -> Option<usize> {
-    if message.label != WRITE || message.info.words() == 0 {
+    if message.label != WRITE {
+        return None;
+    }
+    decode_payload(message, out)
+}
+
+/// Unpacks the bytes of a message of any label laid out like [`WRITE`], or `None` if the
+/// declared length does not fit the message's words.
+pub fn decode_payload(message: &Message, out: &mut [u8; MAX_CHUNK]) -> Option<usize> {
+    if message.info.words() == 0 {
         return None;
     }
     let len = usize::try_from(message.words[0]).ok()?;
@@ -53,7 +86,7 @@ pub fn decode(message: &Message, out: &mut [u8; MAX_CHUNK]) -> Option<usize> {
 }
 
 #[cfg(target_os = "none")]
-pub use target::{Console, console_cap, set_console_cap, use_debug_console};
+pub use target::{Console, console_cap, read_line, set_console_cap, use_debug_console};
 
 #[cfg(target_os = "none")]
 #[doc(hidden)]
@@ -64,7 +97,8 @@ mod target {
     use core::fmt;
     use core::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{MAX_CHUNK, encode};
+    use super::{LINE, LINE_PART, MAX_CHUNK, NOTHING, READ, decode_payload, encode};
+    use crate::error::{Result, SysError, check};
     use crate::sys;
 
     /// Marks "no console capability": output goes to `debug_putc`.
@@ -144,6 +178,41 @@ mod target {
             if self.len > 0 {
                 self.flush();
             }
+        }
+    }
+
+    /// Waits for the next line typed on the console (it needs a console capability) and copies
+    /// it, without its newline, into `buf`; bytes past `buf`'s end are dropped. Returns the
+    /// number of bytes copied. Polls the console server, yielding between polls.
+    pub fn read_line(buf: &mut [u8]) -> Result<usize> {
+        let Some(cap) = console_cap() else {
+            return Err(no_console());
+        };
+        let mut len = 0;
+        loop {
+            let mut message = super::encode_labelled(READ, &[]).unwrap_or_default();
+            let label = sys::call(cap, &mut message)?;
+            let mut chunk = [0u8; MAX_CHUNK];
+            match label {
+                LINE | LINE_PART => {
+                    let n = decode_payload(&message, &mut chunk).unwrap_or(0);
+                    let take = n.min(buf.len() - len);
+                    buf[len..len + take].copy_from_slice(&chunk[..take]);
+                    len += take;
+                    if label == LINE {
+                        return Ok(len);
+                    }
+                }
+                NOTHING => sys::yield_now(),
+                _ => return Err(no_console()),
+            }
+        }
+    }
+
+    fn no_console() -> SysError {
+        match check(carv_abi::Error::InvalidCapability.raw()) {
+            Err(e) => e,
+            Ok(()) => unreachable!("nonzero status"),
         }
     }
 

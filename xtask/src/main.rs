@@ -41,16 +41,24 @@ const KERNEL_PACKAGE: &str = "chisel";
 const INIT_PACKAGE: &str = "init";
 const INIT_ISO_PATH: &str = "init";
 const INITRD_ISO_PATH: &str = "initrd";
-/// Ring-3 programs built separately from the kernel (`userland/*`, linked with `carv-rt`).
-/// `init` is the root task; `hello` is the P3.1 hello-world and can stand in for it (see the
+/// Ring-3 programs built separately from the kernel (`userland/*`, linked with `carv-rt`) that
+/// can be the root task: `init`, or `hello`, the P3.1 hello-world, standing in for it (see the
 /// `hello` smoke scenario).
 const USERLAND_PACKAGES: &[&str] = &[INIT_PACKAGE, "hello"];
-/// Services packed into the initrd (`services/*`, P3.3); `svcmgr` is started by `init` and
-/// starts the others as `svcmgr.conf` lists them.
-const SERVICE_PACKAGES: &[&str] = &["svcmgr", "cons"];
-/// The `svcmgr.conf` of every image except the smoke scenarios that need another.
-const DEFAULT_SERVICES: &str =
-    "# name  settings (see services/svcmgr/src/lib.rs)\ncons    memory=4M cpu=1ms\n";
+/// Programs packed into the initrd (P3.3): the services (`services/*`) and `chatter`, the
+/// console test client (`userland/chatter`, P3.4). `svcmgr` is started by `init` and starts the
+/// others as `svcmgr.conf` lists them.
+const SERVICE_PACKAGES: &[&str] = &["svcmgr", "cons", "chatter"];
+/// The `svcmgr.conf` of every image except the smoke scenarios that need another: the console
+/// service on COM1 (ports 0x3f8-0x3ff, interrupt 4).
+const DEFAULT_SERVICES: &str = "# name  settings (see services/svcmgr/src/lib.rs)\n\
+     cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n";
+/// The `console` smoke scenario's `svcmgr.conf`: the console and two `chatter` clients.
+const CONSOLE_SERVICES: &str = "cons memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
+     chat1 binary=chatter arg=1 console restart=no\n\
+     chat2 binary=chatter arg=2 console restart=no\n";
+/// What the `console` scenario types once `chatter 2` waits for a line.
+const CONSOLE_INPUT: &[u8] = b"hello cons\r";
 /// Start of the top 2 GiB of the address space, where `kernel/linker.ld` places the kernel.
 const HIGHER_HALF_BASE: u64 = 0xffff_ffff_8000_0000;
 const ISO_NAME: &str = "carv-os.iso";
@@ -849,6 +857,9 @@ fn shell_words(cmd: &Command) -> String {
 
 // ---------------------------------------------------------------- smoke
 
+/// A check of a smoke scenario's whole serial log; `Err` says what is wrong.
+type LogCheck = fn(&str) -> Result<(), String>;
+
 /// One boot scenario checked by `smoke`.
 struct Scenario {
     name: &'static str,
@@ -860,6 +871,10 @@ struct Scenario {
     services: &'static str,
     /// Every entry must appear on the serial console for the scenario to pass.
     expect: &'static [&'static str],
+    /// Bytes typed on the serial console once the first string has appeared.
+    input: Option<(&'static str, &'static [u8])>,
+    /// A further check of the whole serial log, once every `expect` entry has appeared.
+    check: Option<LogCheck>,
 }
 
 const SMOKE_SCENARIOS: &[Scenario] = &[
@@ -880,11 +895,13 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 3 files",
+            "svcmgr: initrd holds 4 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
-            "cons: up (run 1)",
+            "cons: console up (run 1)",
         ],
+        input: None,
+        check: None,
     },
     Scenario {
         name: "bios",
@@ -903,11 +920,13 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 3 files",
+            "svcmgr: initrd holds 4 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
-            "cons: up (run 1)",
+            "cons: console up (run 1)",
         ],
+        input: None,
+        check: None,
     },
     Scenario {
         name: "hello",
@@ -921,22 +940,43 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "hello: grew the heap, 1 MiB checksum 179306496",
             "hello: done",
         ],
+        input: None,
+        check: None,
     },
     Scenario {
         name: "restart",
         bios: false,
         cmdline: "",
         root_task: INIT_PACKAGE,
-        services: "cons memory=4M cpu=1ms kill-once\n",
+        services: "cons memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4 kill-once\n",
         expect: &[
             "svcmgr: starting cons (run 1, blake3 ",
-            "cons: up (run 1)",
+            "cons: console up (run 1)",
             "svcmgr: killing cons (kill-once test)",
             "svcmgr: cons was destroyed (run 1)",
             "svcmgr: restarting cons (1 of 3)",
             "svcmgr: starting cons (run 2, blake3 ",
-            "cons: up (run 2)",
+            "cons: console up (run 2)",
         ],
+        input: None,
+        check: None,
+    },
+    Scenario {
+        name: "console",
+        bios: false,
+        cmdline: "",
+        root_task: INIT_PACKAGE,
+        services: CONSOLE_SERVICES,
+        expect: &[
+            "svcmgr: starting chat2 (run 1, blake3 ",
+            "cons: console up (run 1)",
+            "chatter 2: waiting for a line",
+            "the lazy dog (1/30)",
+            "the lazy dog (2/30)",
+            "chatter 2: read \"hello cons\"",
+        ],
+        input: Some(("chatter 2: waiting for a line", CONSOLE_INPUT)),
+        check: Some(check_console_lines),
     },
     Scenario {
         name: "panic",
@@ -945,6 +985,8 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         root_task: INIT_PACKAGE,
         services: DEFAULT_SERVICES,
         expect: &["CarvOS chisel v", "chisel: PANIC at "],
+        input: None,
+        check: None,
     },
     Scenario {
         name: "dfault",
@@ -953,6 +995,8 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         root_task: INIT_PACKAGE,
         services: DEFAULT_SERVICES,
         expect: &["CarvOS chisel v", "chisel: DOUBLE FAULT"],
+        input: None,
+        check: None,
     },
     Scenario {
         name: "pfault",
@@ -964,6 +1008,8 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "touching unmapped page",
             "PAGE FAULT accessing 0xffff900000100000",
         ],
+        input: None,
+        check: None,
     },
     Scenario {
         name: "sovflw",
@@ -972,6 +1018,8 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         root_task: INIT_PACKAGE,
         services: DEFAULT_SERVICES,
         expect: &["recursing on a 16 KiB stack", "chisel: DOUBLE FAULT"],
+        input: None,
+        check: None,
     },
     Scenario {
         name: "oom",
@@ -984,8 +1032,35 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "kernel heap exhausted: allocation of 2097152 bytes",
             "chisel: PANIC at ",
         ],
+        input: None,
+        check: None,
     },
 ];
+
+/// The `console` scenario's check: every line each `chatter` wrote arrived whole, although the
+/// two copies wrote them at the same time and in pieces (`userland/chatter`).
+fn check_console_lines(log: &str) -> Result<(), String> {
+    const LINES: u32 = 30;
+    let lines: std::collections::HashSet<&str> =
+        log.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let missing: Vec<String> = (1..=2)
+        .flat_map(|me| {
+            (1..=LINES).map(move |n| {
+                format!(
+                    "chatter {me}: line {n:02} of {LINES}: the quick brown fox jumps over the lazy dog ({me}/{n})"
+                )
+            })
+        })
+        .filter(|line| !lines.contains(line.as_str()))
+        .collect();
+    match missing.first() {
+        None => Ok(()),
+        Some(first) => Err(format!(
+            "{} chatter lines missing or garbled, first: {first:?}",
+            missing.len()
+        )),
+    }
+}
 
 /// Boots every [`SMOKE_SCENARIOS`] entry in QEMU and checks the serial output. Each run stops as
 /// soon as all expected strings have appeared, so a passing suite takes seconds. Serial logs are
@@ -1052,10 +1127,17 @@ fn run_smoke(release: bool, timeout: Duration, iso: Option<&Path>) -> Result<(),
         };
         let mut cmd = qemu_command(&iso, &opts)?;
         let started = Instant::now();
-        let (output, satisfied) = run_qemu_capture(&mut cmd, timeout, sc.expect)?;
+        let (output, satisfied) = run_qemu_capture(&mut cmd, timeout, sc.expect, sc.input)?;
         let log = log_dir.join(format!("{}.log", sc.name));
         fs::write(&log, &output).map_err(|e| format!("writing {}: {e}", log.display()))?;
-        if satisfied {
+        let checked = match (satisfied, sc.check) {
+            (true, Some(check)) => check(&output),
+            _ => Ok(()),
+        };
+        if let Err(why) = &checked {
+            eprintln!("smoke: {:<6} FAIL  {why} (log: {})", sc.name, log.display());
+            failures.push(sc.name);
+        } else if satisfied {
             println!(
                 "smoke: {:<6} PASS  ({:.1}s, log: {})",
                 sc.name,
@@ -1098,21 +1180,30 @@ fn run_smoke(release: bool, timeout: Duration, iso: Option<&Path>) -> Result<(),
 }
 
 /// Runs QEMU with its stdout (the serial console) captured. Returns once every expected string
-/// has appeared, QEMU exits, or `timeout` elapses; QEMU is killed in every case. Yields the
-/// captured text and whether all expectations were met.
+/// has appeared, QEMU exits, or `timeout` elapses; QEMU is killed in every case. With `input`
+/// (`(trigger, bytes)`), types `bytes` on the serial console once `trigger` has appeared. Yields
+/// the captured text and whether all expectations were met.
 fn run_qemu_capture(
     cmd: &mut Command,
     timeout: Duration,
     expect: &[&str],
+    input: Option<(&str, &[u8])>,
 ) -> Result<(String, bool), String> {
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::sync::mpsc;
 
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped());
+    let stdin = if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    cmd.stdin(stdin).stdout(Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to start qemu-system-x86_64 (is it installed?): {e}"))?;
     let mut stdout = child.stdout.take().expect("stdout was requested as piped");
+    let mut keyboard = child.stdin.take();
+    let mut typed = false;
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
@@ -1143,6 +1234,19 @@ fn run_qemu_capture(
         match rx.recv_timeout(remaining.min(Duration::from_millis(200))) {
             Ok(chunk) => {
                 out.extend_from_slice(&chunk);
+                if let Some((trigger, bytes)) = input
+                    && !typed
+                    && String::from_utf8_lossy(&out).contains(trigger)
+                    && let Some(stdin) = keyboard.as_mut()
+                {
+                    // The pipe stays open until QEMU is killed: QEMU may treat end of input
+                    // as a hangup.
+                    stdin
+                        .write_all(bytes)
+                        .and_then(|()| stdin.flush())
+                        .map_err(|e| format!("typing on the serial console: {e}"))?;
+                    typed = true;
+                }
                 if all_seen(&out) {
                     break;
                 }
@@ -1157,6 +1261,7 @@ fn run_qemu_capture(
     }
     let _ = child.kill();
     let _ = child.wait();
+    drop(keyboard);
     while let Ok(chunk) = rx.try_recv() {
         out.extend_from_slice(&chunk);
     }
@@ -1777,7 +1882,7 @@ fn test(args: &[String]) -> Result<(), String> {
     }
     if opts.integration {
         results.push((
-            "boot smoke (UEFI, BIOS, hello, restart, panic, double fault, page fault, stack overflow, OOM)",
+            "boot smoke (UEFI, BIOS, hello, restart, console, panic, double fault, page fault, stack overflow, OOM)",
             run_smoke(opts.release, opts.timeout, None)
                 .map(|()| format!("{} scenarios passed", SMOKE_SCENARIOS.len())),
         ));

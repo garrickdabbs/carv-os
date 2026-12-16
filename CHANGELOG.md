@@ -19,6 +19,19 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P3.4: the `cons` console service (#70). ADR-0005 (proposed) adds, without changing anything
+  already assigned, an `IoPort` object type (11) with `invoke` methods 15–17 (`IO_PORT_GET` on IRQ
+  control, `IO_PORT_IN`, `IO_PORT_OUT`; ports the kernel drives are refused and a port belongs to
+  one object at a time) and makes `CSPACE_COPY`'s `a3` the copy's badge (`carv-caps`
+  `transfer_badged`). `services/cons` drives COM1: it buffers each client's output by badge and
+  writes it a whole line at a time, and runs serial input through a line discipline (echo,
+  backspace, ^U) that clients read with `carv_rt::console::read_line`. `svcmgr.conf` gains
+  `binary=`, `arg=`, `restart=no`, `ports=`, `irq=`, `console` and `console-server`; `svcmgr` gives
+  each console client its own badged endpoint copy and hands out device capabilities from the IRQ
+  control `init` now grants it. `carv-rt::spawn` grants name the child slot and badge. New
+  `userland/chatter` and a `console` smoke scenario (two clients at once plus a typed line; `xtask`
+  scenarios can now type on the serial console and check the whole log)). Console input treats CR LF as one line end, a line part-way read belongs to its reader, and
+  `svcmgr` gives each console client run a fresh badge and frees device capabilities it could not use.
 - P3.3: `spawn` and `svcmgr` (#69). ADR-0004 (proposed) adds, without changing anything already
   assigned, a `CSpace` object type and `invoke` methods 9–14 (`ADDRESS_SPACE_WRITE`, `CSPACE_COPY`,
   `THREAD_BIND_CSPACE`, `THREAD_BIND_EXIT`, `THREAD_READ`, `BUDGET_RECLAIM`), and has the kernel map

@@ -51,12 +51,15 @@ fn main() {
 
 /// Starts `svcmgr` from the initrd (if the kernel mapped one) on a budget carved out of the root
 /// budget, handing it a copy of the initrd at the same address and the initrd's length as its
-/// start argument. It gets no other capability: everything it starts is paid for by its budget.
+/// start argument. Its only other capability is a copy of init's IRQ-control capability (at
+/// `svcmgr::DEVICE_CONTROL_SLOT`), from which it hands device ports and interrupts to the
+/// services its configuration names (P3.4); everything it starts is paid for by its budget.
 #[cfg(target_os = "none")]
 fn start_svcmgr() {
+    use carv_rt::carv_abi::Rights;
     use carv_rt::carv_abi::init;
     use carv_rt::slots::SlotAllocator;
-    use carv_rt::spawn::{self, Region, Spec, SysKernel};
+    use carv_rt::spawn::{self, Grant, Region, Spec, SysKernel};
     use carv_rt::{println, runtime};
 
     let len = runtime::start_arg();
@@ -89,8 +92,15 @@ fn start_svcmgr() {
         bytes: initrd,
         writable: false,
     }];
+    let grants = [Grant {
+        slot: init::IRQ_CONTROL,
+        to: svcmgr::DEVICE_CONTROL_SLOT,
+        rights: Rights::WRITE,
+        badge: 0,
+    }];
     let spec = Spec {
         cspace_slots: svcmgr::CSPACE_SLOTS,
+        grants: &grants,
         regions: &regions,
         arg: len,
         ..Spec::new(file.data, svcmgr::CPU_NS, svcmgr::MEMORY_BYTES)

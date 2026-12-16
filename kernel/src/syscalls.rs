@@ -22,7 +22,9 @@ use crate::arch::x86_64::syscall::{SyscallFrame, UserContext};
 use crate::ipc::{self, IrqLine};
 use crate::kprintln;
 use crate::mm::address_space::{Access, AddressSpace, MapUserError};
-use crate::objects::{self, Kernel, Object, ObjectError, ObjectId, ThreadObject, object_bytes};
+use crate::objects::{
+    self, IoPortRange, Kernel, Object, ObjectError, ObjectId, ThreadObject, object_bytes,
+};
 use crate::scheduler::{self, Exit, Ipc, State, TICK_NS, ThreadId, Wait};
 
 const MESSAGE_BYTES: usize = size_of::<Message>();
@@ -630,7 +632,9 @@ fn invoke(k: &mut Kernel, slot: u64, m: u64, a: [u64; 4]) -> Step {
                 ObjectType::Budget => k.objects.create_budget(b, a[2], a[3], now_ns())?,
                 ObjectType::Thread => create_thread(k, b)?,
                 ObjectType::CSpace => create_cspace(k, b, a[2])?,
-                ObjectType::Irq | ObjectType::IrqControl => return Err(Error::InvalidArgument),
+                ObjectType::Irq | ObjectType::IrqControl | ObjectType::IoPort => {
+                    return Err(Error::InvalidArgument);
+                }
                 _ => k.objects.create(ty, b)?,
             };
             k.caps
@@ -724,14 +728,11 @@ fn invoke(k: &mut Kernel, slot: u64, m: u64, a: [u64; 4]) -> Step {
         }
         method::CSPACE_COPY => {
             let target = typed_cap(k, slot, Rights::WRITE, ObjectType::CSpace)?.object();
-            if a[3] != 0 {
-                return Err(Error::InvalidArgument);
-            }
             let rights = u8::try_from(a[2])
                 .ok()
                 .and_then(Rights::from_bits)
                 .ok_or(Error::InvalidArgument)?;
-            cspace_copy(k, space, a[0], target, a[1], rights)?;
+            cspace_copy(k, space, a[0], target, a[1], rights, a[3])?;
             Ok(Outcome::Done(0, 0))
         }
         method::THREAD_BIND_CSPACE => {
@@ -758,6 +759,32 @@ fn invoke(k: &mut Kernel, slot: u64, m: u64, a: [u64; 4]) -> Step {
         method::THREAD_READ => {
             let t = typed_cap(k, slot, Rights::READ, ObjectType::Thread)?.object();
             Ok(Outcome::Done(thread_state(k, t)?, thread_exit(k, t)?))
+        }
+        method::IO_PORT_GET => {
+            typed_cap(k, slot, Rights::WRITE, ObjectType::IrqControl)?;
+            let dest = empty_slot(k, space, a[2])?;
+            let payer = k
+                .sched
+                .current_tcb()
+                .budget
+                .unwrap_or_else(|| k.objects.root_budget());
+            let id = create_io_port(k, payer, a[0], a[1])?;
+            if let Err(e) = k.caps.insert(space, dest, id, Rights::ALL, 0) {
+                let _ = k.objects.remove(id);
+                return Err(caps_error(e));
+            }
+            Ok(Outcome::Done(dest as u64, 0))
+        }
+        method::IO_PORT_IN => {
+            let p = typed_cap(k, slot, Rights::READ, ObjectType::IoPort)?.object();
+            let address = io_port_address(k, p, a[0], a[1])?;
+            Ok(Outcome::Done(io_port_in(address, a[1]), 0))
+        }
+        method::IO_PORT_OUT => {
+            let p = typed_cap(k, slot, Rights::WRITE, ObjectType::IoPort)?.object();
+            let address = io_port_address(k, p, a[0], a[1])?;
+            io_port_out(address, a[1], a[2]);
+            Ok(Outcome::Done(0, 0))
         }
         method::BUDGET_RECLAIM => {
             let b = typed_cap(k, slot, Rights::WRITE, ObjectType::Budget)?.object();
@@ -861,7 +888,8 @@ pub fn create_cspace(k: &mut Kernel, budget: ObjectId, slots: u64) -> Result<Obj
 }
 
 /// `CSPACE_COPY`: copies the capability in slot `from` of `space` into empty slot `to` of
-/// CSpace object `target` with `rights`, as a child of the source (needs `GRANT` on it).
+/// CSpace object `target` with `rights`, as a child of the source (needs `GRANT` on it), with
+/// `badge` (0 keeps the source's; a nonzero badge needs an unbadged source).
 pub fn cspace_copy(
     k: &mut Kernel,
     space: SpaceId,
@@ -869,6 +897,7 @@ pub fn cspace_copy(
     target: ObjectId,
     to: u64,
     rights: Rights,
+    badge: u64,
 ) -> Result<(), Error> {
     let Some(Object::CSpace(target_space)) = k.objects.get(target) else {
         return Err(Error::InvalidCapability);
@@ -878,8 +907,116 @@ pub fn cspace_copy(
     k.caps.get(space, from).map_err(caps_error)?;
     let to = empty_slot(k, target_space, to)?;
     k.caps
-        .transfer((space, from), (target_space, to), rights)
+        .transfer_badged((space, from), (target_space, to), rights, badge)
         .map_err(caps_error)
+}
+
+/// Ports the kernel drives itself and never hands out: the 8259 PICs, the PIT and port B, PCI
+/// configuration access, and QEMU's `isa-debug-exit`. COM1 is *not* here: the kernel's own
+/// diagnostics share it with the console service (ADR-0005).
+const KERNEL_PORTS: [IoPortRange; 6] = [
+    IoPortRange {
+        base: 0x20,
+        count: 2,
+    },
+    IoPortRange {
+        base: 0x40,
+        count: 4,
+    },
+    IoPortRange {
+        base: 0x61,
+        count: 1,
+    },
+    IoPortRange {
+        base: 0xA0,
+        count: 2,
+    },
+    IoPortRange {
+        base: 0xCF8,
+        count: 8,
+    },
+    // `-device isa-debug-exit,iobase=0xf4,iosize=0x04` (xtask): all four ports exit QEMU.
+    IoPortRange {
+        base: 0xF4,
+        count: 4,
+    },
+];
+
+/// `IO_PORT_GET`: an IoPort object for `count` ports from `base`, paid for by `payer`.
+pub fn create_io_port(
+    k: &mut Kernel,
+    payer: ObjectId,
+    base: u64,
+    count: u64,
+) -> Result<ObjectId, Error> {
+    if count == 0
+        || count > carv_abi::io_port::MAX_PORTS
+        || base.checked_add(count).is_none_or(|end| end > 0x1_0000)
+    {
+        return Err(Error::InvalidArgument);
+    }
+    let range = IoPortRange {
+        base: base as u16,
+        count: count as u16,
+    };
+    if KERNEL_PORTS.iter().any(|r| r.overlaps(range)) {
+        return Err(Error::PermissionDenied);
+    }
+    let claimed = k
+        .objects
+        .ids()
+        .any(|(_, o)| matches!(o, Object::IoPort(r) if r.overlaps(range)));
+    if claimed {
+        return Err(Error::InvalidOperation);
+    }
+    Ok(k.objects.insert(
+        payer,
+        Object::IoPort(range),
+        object_bytes(ObjectType::IoPort),
+    )?)
+}
+
+/// The port at `offset` of IoPort object `port`, for an access of `width` bytes that must lie
+/// wholly inside the range.
+fn io_port_address(k: &Kernel, port: ObjectId, offset: u64, width: u64) -> Result<u16, Error> {
+    let Some(Object::IoPort(range)) = k.objects.get(port) else {
+        return Err(Error::InvalidCapability);
+    };
+    if !matches!(width, 1 | 2 | 4)
+        || offset
+            .checked_add(width)
+            .is_none_or(|end| end > u64::from(range.count))
+    {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(range.base + offset as u16)
+}
+
+fn io_port_in(address: u16, width: u64) -> u64 {
+    use x86_64::instructions::port::Port;
+    // SAFETY: the caller holds a READ capability to an IoPort object covering this access, and
+    // IoPort objects never cover a port the kernel drives (`KERNEL_PORTS`); reading a device
+    // register cannot break the kernel's memory safety.
+    unsafe {
+        match width {
+            1 => u64::from(Port::<u8>::new(address).read()),
+            2 => u64::from(Port::<u16>::new(address).read()),
+            _ => u64::from(Port::<u32>::new(address).read()),
+        }
+    }
+}
+
+fn io_port_out(address: u16, width: u64, value: u64) {
+    use x86_64::instructions::port::Port;
+    // SAFETY: as in `io_port_in`, with a WRITE capability. Devices behind user-owned ports are
+    // user-driven; none of them is one the kernel relies on.
+    unsafe {
+        match width {
+            1 => Port::<u8>::new(address).write(value as u8),
+            2 => Port::<u16>::new(address).write(value as u16),
+            _ => Port::<u32>::new(address).write(value as u32),
+        }
+    }
 }
 
 /// `ADDRESS_SPACE_WRITE`: copies `len` bytes from `thread`'s memory at `src` to `va` in

@@ -175,6 +175,8 @@ pub enum ObjectType {
     IrqControl = 9,
     /// A capability table a new thread can run in (ADR-0004).
     CSpace = 10,
+    /// A range of x86 I/O ports (ADR-0005).
+    IoPort = 11,
 }
 
 impl ObjectType {
@@ -191,6 +193,7 @@ impl ObjectType {
             8 => Some(Self::Irq),
             9 => Some(Self::IrqControl),
             10 => Some(Self::CSpace),
+            11 => Some(Self::IoPort),
             _ => None,
         }
     }
@@ -237,7 +240,8 @@ pub mod method {
     /// CSpace (ADR-0004): copies the capability in the caller's slot `a0` into this CSpace's
     /// empty slot `a1` with rights `a2` (a subset of the source's), as a child of the source so
     /// revoking the source removes the copy. Needs `WRITE` on the CSpace and `GRANT` on the
-    /// source; `a3` must be 0.
+    /// source. `a3` is the copy's badge (ADR-0005): 0 keeps the source's; a nonzero badge needs
+    /// an unbadged source.
     pub const CSPACE_COPY: u64 = 10;
     /// Thread, not yet started (ADR-0004): it will run in the CSpace in slot `a0` instead of the
     /// caller's when [`THREAD_START`] starts it. Needs `WRITE` on both.
@@ -252,6 +256,23 @@ pub mod method {
     /// then destroys every object the subtree pays for (deepest budgets first) and the budget
     /// itself. Needs `WRITE`.
     pub const BUDGET_RECLAIM: u64 = 14;
+    /// IRQ control (ADR-0005): creates an [`super::ObjectType::IoPort`] capability for the `a1`
+    /// ports from port `a0` (at most [`super::io_port::MAX_PORTS`]) in the caller's empty slot
+    /// `a2`, charged to the calling thread's budget. Ports the kernel drives itself are refused,
+    /// and a port belongs to one IoPort object at a time. Needs `WRITE`.
+    pub const IO_PORT_GET: u64 = 15;
+    /// IoPort (ADR-0005): reads the port at offset `a0` of the range with width `a1` (1, 2 or 4
+    /// bytes) and returns the value in `rdx`. Needs `READ`.
+    pub const IO_PORT_IN: u64 = 16;
+    /// IoPort (ADR-0005): writes `a2` to the port at offset `a0` of the range with width `a1`
+    /// (1, 2 or 4 bytes). Needs `WRITE`.
+    pub const IO_PORT_OUT: u64 = 17;
+}
+
+/// Limits of [`ObjectType::IoPort`] objects (ADR-0005).
+pub mod io_port {
+    /// Most ports one IoPort object covers.
+    pub const MAX_PORTS: u64 = 64;
 }
 
 /// Most bytes one [`method::ADDRESS_SPACE_WRITE`] copies (one page).
@@ -413,8 +434,10 @@ mod tests {
         assert_eq!(ObjectType::from_raw(1), Some(ObjectType::Thread));
         assert_eq!(ObjectType::from_raw(9), Some(ObjectType::IrqControl));
         assert_eq!(ObjectType::from_raw(10), Some(ObjectType::CSpace));
+        assert_eq!(ObjectType::from_raw(11), Some(ObjectType::IoPort));
         assert_eq!(ObjectType::from_raw(0), None);
-        assert_eq!(ObjectType::from_raw(11), None);
+        assert_eq!(ObjectType::from_raw(12), None);
+        assert_eq!(method::IO_PORT_OUT, 17);
         assert_eq!(method::IRQ_UNBIND, 8);
         assert_eq!(method::BUDGET_RECLAIM, 14);
         assert_eq!(thread_state::DEAD, 2);

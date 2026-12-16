@@ -333,6 +333,29 @@ impl CapSpaces {
         Ok(())
     }
 
+    /// Transfers a capability between CSpaces as a child of the source node, stamping `badge`
+    /// on the copy (a cross-CSpace [`Self::mint`]). A nonzero badge may only be stamped on a copy
+    /// of an unbadged capability, so a badged capability can never be re-badged to impersonate
+    /// another client; `badge == 0` keeps the source's badge.
+    pub fn transfer_badged(
+        &mut self,
+        from: (SpaceId, usize),
+        to: (SpaceId, usize),
+        rights: Rights,
+        badge: Badge,
+    ) -> Result<(), CSpaceError> {
+        let source_badge = self.get(from.0, from.1)?.badge;
+        if badge != 0 && source_badge != 0 {
+            return Err(CSpaceError::MissingAuthority);
+        }
+        self.transfer(from, to, rights)?;
+        if badge != 0 {
+            let node = self.slot_node(to.0, to.1)?;
+            self.nodes[node].capability.badge = badge;
+        }
+        Ok(())
+    }
+
     /// Removes every live descendant of a capability across every CSpace.
     pub fn revoke(&mut self, space: SpaceId, slot: usize) -> Result<(), CSpaceError> {
         let source_node = self.slot_node(space, slot)?;
@@ -670,6 +693,38 @@ mod tests {
         assert_eq!(spaces.get(a, 1), Err(CSpaceError::EmptySlot));
         assert_eq!(spaces.get(a, 2), Err(CSpaceError::EmptySlot));
         assert_eq!(spaces.node_count(), 1);
+    }
+
+    #[test]
+    fn transfer_badged_stamps_unbadged_sources_only() {
+        let mut spaces = CapSpaces::new();
+        let a = spaces.create_space(4);
+        let b = spaces.create_space(4);
+        spaces.insert(a, 0, 5, FULL_AUTHORITY, 0).unwrap();
+        spaces.insert(a, 1, 6, FULL_AUTHORITY, 9).unwrap();
+        spaces
+            .transfer_badged((a, 0), (b, 0), Rights::WRITE, 42)
+            .unwrap();
+        assert_eq!(spaces.get(b, 0).unwrap().badge(), 42);
+        assert_eq!(
+            spaces.transfer_badged((a, 1), (b, 1), Rights::WRITE, 43),
+            Err(CSpaceError::MissingAuthority),
+            "no re-badging"
+        );
+        spaces
+            .transfer_badged((a, 1), (b, 1), Rights::WRITE, 0)
+            .unwrap();
+        assert_eq!(
+            spaces.get(b, 1).unwrap().badge(),
+            9,
+            "badge 0 keeps the source's"
+        );
+        spaces.revoke(a, 0).unwrap();
+        assert_eq!(
+            spaces.get(b, 0),
+            Err(CSpaceError::EmptySlot),
+            "still a child"
+        );
     }
 
     #[test]

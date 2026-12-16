@@ -10,18 +10,29 @@
 //!
 //! # `svcmgr.conf`
 //!
-//! One service per line; `#` starts a comment. The first word names the service's binary in the
-//! initrd; the rest are `key=value` settings or flags:
+//! One service per line; `#` starts a comment. The first word names the service; the rest are
+//! `key=value` settings or flags:
 //!
 //! | Word | Meaning | Default |
 //! |---|---|---|
+//! | `binary=<file>` | the program in the initrd | the service's name |
 //! | `memory=<n>[K\|M]` | memory budget in bytes, KiB or MiB | [`DEFAULT_MEMORY_BYTES`] |
 //! | `cpu=<n>us\|ms` | CPU time per 10 ms period | [`DEFAULT_CPU_NS`] |
+//! | `arg=<n>` | the start argument | the run number (1, 2, … across restarts) |
+//! | `console-server` | serves the console: gets the console endpoint unbadged (slot [`CONSOLE_SLOT`]) | off |
+//! | `console` | a console client: gets the console endpoint, write-only, badged with a number of its own (slot [`CONSOLE_SLOT`]) | off |
+//! | `ports=<base>:<count>` | an IoPort capability (slot [`PORTS_SLOT`]); base in hex with `0x` or decimal | none |
+//! | `irq=<gsi>` | an Irq capability for that global system interrupt (slot [`IRQ_SLOT`]) | none |
+//! | `restart=no` | leave the service stopped when it ends (for programs that finish) | restart |
 //! | `kill-once` | test hook: kill the service once after it reports ready, to exercise restarts | off |
+//!
+//! Every service also gets, in slot [`READY_SLOT`], a notification it signals once it is ready.
+//! Device capabilities are created once, from the IRQ-control capability `init` grants `svcmgr`,
+//! and granted afresh to every run of the service.
 //!
 //! ```text
 //! # name  settings
-//! cons    memory=4M cpu=1ms
+//! cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4
 //! ```
 
 #![no_std]
@@ -63,18 +74,68 @@ pub const MAX_RESTARTS: u32 = 3;
 /// The capability slot (in the service's CSpace) of the notification a service signals once it
 /// is ready; `svcmgr` also learns of a service's end through it.
 pub const READY_SLOT: u64 = carv_abi::init::FIRST_FREE;
+/// The service's console endpoint capability (`console` or `console-server`).
+pub const CONSOLE_SLOT: u64 = carv_abi::init::FIRST_FREE + 1;
+/// The service's IoPort capability (`ports=`).
+pub const PORTS_SLOT: u64 = carv_abi::init::FIRST_FREE + 2;
+/// The service's Irq capability (`irq=`).
+pub const IRQ_SLOT: u64 = carv_abi::init::FIRST_FREE + 3;
+/// The slot in `svcmgr`'s own CSpace where `init` puts the IRQ-control capability, from which
+/// `svcmgr` creates device capabilities.
+pub const DEVICE_CONTROL_SLOT: u64 = carv_abi::init::FIRST_FREE;
+
+/// How a service uses the console.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleRole {
+    /// No console capability.
+    None,
+    /// Serves the console.
+    Server,
+    /// Writes to (and reads from) the console.
+    Client,
+}
 
 /// One service from [`CONFIG_FILE`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Service<'a> {
-    /// Binary name in the initrd.
+    /// The service's name, used in the log.
     pub name: &'a str,
+    /// Binary name in the initrd.
+    pub binary: &'a str,
     /// Memory budget in bytes.
     pub memory_bytes: u64,
     /// CPU time per period in nanoseconds.
     pub cpu_ns: u64,
     /// Test hook: kill it once after it reports ready.
     pub kill_once: bool,
+    /// Fixed start argument, instead of the run number.
+    pub arg: Option<u64>,
+    /// Console capability.
+    pub console: ConsoleRole,
+    /// I/O ports: first port and count.
+    pub ports: Option<(u16, u16)>,
+    /// Global system interrupt.
+    pub irq: Option<u8>,
+    /// Restart when it ends.
+    pub restart: bool,
+}
+
+impl<'a> Service<'a> {
+    /// A service with every setting at its default.
+    pub const fn new(name: &'a str) -> Self {
+        Self {
+            name,
+            binary: name,
+            memory_bytes: DEFAULT_MEMORY_BYTES,
+            cpu_ns: DEFAULT_CPU_NS,
+            kill_once: false,
+            arg: None,
+            console: ConsoleRole::None,
+            ports: None,
+            irq: None,
+            restart: true,
+        }
+    }
 }
 
 /// A configuration error, with its 1-based line number.
@@ -116,15 +177,36 @@ pub fn parse_config(text: &str) -> Result<Vec<Service<'_>>, ConfigError<'_>> {
                 reason: "service listed twice",
             });
         }
-        let mut service = Service {
-            name,
-            memory_bytes: DEFAULT_MEMORY_BYTES,
-            cpu_ns: DEFAULT_CPU_NS,
-            kill_once: false,
-        };
+        let mut service = Service::new(name);
         for word in words {
             let bad = |reason| ConfigError { line, word, reason };
             match word.split_once('=') {
+                Some(("binary", v)) if !v.is_empty() => service.binary = v,
+                Some(("arg", v)) => service.arg = Some(parse_number(v).ok_or(bad("bad number"))?),
+                Some(("restart", "no")) => service.restart = false,
+                Some(("ports", v)) => {
+                    let (base, count) = v.split_once(':').ok_or(bad("want <base>:<count>"))?;
+                    let base = parse_number(base).and_then(|b| u16::try_from(b).ok());
+                    let count = parse_number(count).and_then(|c| u16::try_from(c).ok());
+                    match (base, count) {
+                        (Some(b), Some(c)) if c > 0 => service.ports = Some((b, c)),
+                        _ => return Err(bad("bad port range")),
+                    }
+                }
+                Some(("irq", v)) => {
+                    let gsi = parse_number(v).and_then(|g| u8::try_from(g).ok());
+                    service.irq = Some(gsi.ok_or(bad("bad interrupt number"))?);
+                }
+                None if word == "console" || word == "console-server" => {
+                    if service.console != ConsoleRole::None {
+                        return Err(bad("console role given twice"));
+                    }
+                    service.console = if word == "console" {
+                        ConsoleRole::Client
+                    } else {
+                        ConsoleRole::Server
+                    };
+                }
                 Some(("memory", v)) => {
                     service.memory_bytes = parse_size(v).ok_or(bad("bad memory size"))?;
                 }
@@ -150,7 +232,25 @@ pub fn parse_config(text: &str) -> Result<Vec<Service<'_>>, ConfigError<'_>> {
         }
         services.push(service);
     }
+    let servers = services
+        .iter()
+        .filter(|s| s.console == ConsoleRole::Server)
+        .count();
+    if servers > 1 {
+        return Err(ConfigError {
+            line: 0,
+            word: "console-server",
+            reason: "only one service can serve the console",
+        });
+    }
     Ok(services)
+}
+
+fn parse_number(v: &str) -> Option<u64> {
+    match v.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => v.parse().ok(),
+    }
 }
 
 fn parse_size(v: &str) -> Option<u64> {
@@ -211,27 +311,61 @@ mod tests {
             services,
             vec![
                 Service {
-                    name: "cons",
                     memory_bytes: 4 << 20,
                     cpu_ns: 1_000_000,
-                    kill_once: false
+                    ..Service::new("cons")
                 },
                 Service {
-                    name: "blkd",
                     memory_bytes: 512 << 10,
                     cpu_ns: 500_000,
-                    kill_once: true
+                    kill_once: true,
+                    ..Service::new("blkd")
                 },
-                Service {
-                    name: "netd",
-                    memory_bytes: DEFAULT_MEMORY_BYTES,
-                    cpu_ns: DEFAULT_CPU_NS,
-                    kill_once: false
-                },
+                Service::new("netd"),
             ]
         );
         assert!(parse_config("").unwrap().is_empty());
         assert_eq!(parse_config("x memory=100").unwrap()[0].memory_bytes, 100);
+    }
+
+    #[test]
+    fn parses_console_device_and_lifecycle_settings() {
+        let text = "cons console-server ports=0x3f8:8 irq=4\nchat1 binary=chatter arg=1 console restart=no\n";
+        let services = parse_config(text).unwrap();
+        assert_eq!(
+            services[0],
+            Service {
+                console: ConsoleRole::Server,
+                ports: Some((0x3f8, 8)),
+                irq: Some(4),
+                ..Service::new("cons")
+            }
+        );
+        assert_eq!(
+            services[1],
+            Service {
+                binary: "chatter",
+                arg: Some(1),
+                console: ConsoleRole::Client,
+                restart: false,
+                ..Service::new("chat1")
+            }
+        );
+        let reason = |t| parse_config(t).unwrap_err().reason;
+        assert_eq!(reason("a ports=0x3f8"), "want <base>:<count>");
+        assert_eq!(reason("a ports=0x10000:1"), "bad port range");
+        assert_eq!(reason("a ports=8:0"), "bad port range");
+        assert_eq!(reason("a irq=256"), "bad interrupt number");
+        assert_eq!(
+            reason("a console console-server"),
+            "console role given twice"
+        );
+        assert_eq!(reason("a restart=sometimes"), "unknown setting");
+        assert_eq!(reason("a binary="), "unknown setting");
+        assert_eq!(
+            reason("a console-server\nb console-server"),
+            "only one service can serve the console"
+        );
     }
 
     #[test]
