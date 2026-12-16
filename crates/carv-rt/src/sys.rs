@@ -7,7 +7,6 @@ use core::arch::asm;
 
 use carv_abi::{Message, ObjectType, Rights, Syscall, method};
 
-pub use crate::error::Received;
 use crate::error::{Result, check};
 
 /// Raw syscall results: the status and the two result registers.
@@ -49,6 +48,8 @@ pub fn syscall(number: Syscall, args: [u64; 6]) -> Raw {
     }
     Raw { status, r0, r1 }
 }
+
+pub use crate::ipc::Received;
 
 fn received(raw: Raw) -> Result<Received> {
     check(raw.status)?;
