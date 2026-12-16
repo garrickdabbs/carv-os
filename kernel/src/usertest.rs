@@ -1185,6 +1185,63 @@ fn bar_and_dma_mappings_are_typed_and_released_safely() {
 }
 
 #[test_case]
+fn unmapping_frees_page_tables_and_bar_records() {
+    use crate::objects::MAX_PCI_RECORDS;
+
+    const BAR_VA: u64 = 0x10_0000_0000;
+    let b = budget(1);
+    let id = some_virtio_device();
+    let free_before = crate::mm::frame::stats().0;
+    objects::with(|k| {
+        let (d, _) = syscalls::create_pci_device(k, b, id, 0).unwrap();
+        let space = k.objects.create(ObjectType::AddressSpace, b).unwrap();
+        let (index, bar) = match k.objects.get(d) {
+            Some(Object::PciDevice(dev)) => {
+                let i = dev
+                    .bars
+                    .iter()
+                    .position(|bar| bar.is_memory() && bar.size >= 4096)
+                    .unwrap();
+                (i, dev.bars[i])
+            }
+            _ => panic!("not a PciDevice"),
+        };
+        let free_with_space = crate::mm::frame::stats().0;
+        // Map and fully unmap the BAR more often than there are records, each time in a fresh
+        // 512 GiB region so that every mapping needs three new page tables.
+        for round in 0..MAX_PCI_RECORDS as u64 + 2 {
+            let va = BAR_VA + round * (1 << 39);
+            syscalls::map_bar(k, d, index as u64, va, space)
+                .unwrap_or_else(|e| panic!("round {round}: {e:?}"));
+            assert_eq!(
+                syscalls::unmap_page(k, space, va + 1),
+                Err(Error::InvalidArgument),
+                "an unaligned address unmaps nothing"
+            );
+            for page in 0..bar.size / 4096 {
+                syscalls::unmap_page(k, space, va + page * 4096).unwrap();
+            }
+            assert_eq!(
+                crate::mm::frame::stats().0,
+                free_with_space,
+                "round {round}: the page tables went with the last page"
+            );
+        }
+        match k.objects.get(d) {
+            Some(Object::PciDevice(dev)) => assert!(
+                dev.mappings.len() <= 1,
+                "records of fully unmapped BARs are pruned"
+            ),
+            _ => panic!("not a PciDevice"),
+        }
+        syscalls::destroy_object(k, space).unwrap();
+        syscalls::destroy_object(k, d).unwrap();
+    });
+    reclaim(b);
+    assert_eq!(crate::mm::frame::stats().0, free_before);
+}
+
+#[test_case]
 fn shared_frames_live_while_any_address_space_maps_them() {
     use crate::mm::shared;
 

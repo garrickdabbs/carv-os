@@ -21,7 +21,7 @@ use crate::arch::x86_64::ioapic;
 use crate::arch::x86_64::syscall::{SyscallFrame, UserContext};
 use crate::ipc::{self, IrqLine};
 use crate::kprintln;
-use crate::mm::address_space::{Access, AddressSpace, MapUserError, UnmapUserError};
+use crate::mm::address_space::{Access, AddressSpace, MapUserError, PageKind, UnmapUserError};
 use crate::objects::{
     self, BarMapping, IoPortRange, Kernel, MAX_PCI_RECORDS, Object, ObjectError, ObjectId,
     PciDeviceObject, ThreadObject, object_bytes,
@@ -959,18 +959,42 @@ pub fn create_pci_device(
     Ok((id, location))
 }
 
-/// Forgets mapping records of address spaces that no longer exist.
+/// Forgets mapping records of address spaces that no longer exist, and BAR records none of
+/// whose pages are still mapped there (`ADDRESS_SPACE_UNMAP` took them all), so that mapping
+/// and unmapping a BAR repeatedly does not fill [`MAX_PCI_RECORDS`].
 fn prune_pci_records(k: &mut Kernel, d: ObjectId) {
-    let live: Vec<ObjectId> = k
-        .objects
-        .ids()
-        .filter(|(_, o)| matches!(o, Object::AddressSpace(_)))
-        .map(|(id, _)| id)
+    let Ok(dev) = pci_device(k, d) else { return };
+    let mappings = dev.mappings.clone();
+    let bars = dev.bars;
+    let dma_spaces = dev.dma_spaces.clone();
+    let space_alive =
+        |k: &Kernel, s: ObjectId| matches!(k.objects.get(s), Some(Object::AddressSpace(_)));
+    let keep: Vec<bool> = mappings
+        .iter()
+        .map(|m| match k.objects.get(m.space) {
+            Some(Object::AddressSpace(a)) => {
+                let b = bars[m.bar];
+                (0..b.size / 4096).any(|i| {
+                    let va = m.va + i * 4096;
+                    a.kind_of(va) == Some(PageKind::Device)
+                        && a.translate(va).map(|t| t.0.as_u64()) == Some(b.address + i * 4096)
+                })
+            }
+            _ => false,
+        })
         .collect();
-    if let Ok(dev) = pci_device(k, d) {
-        dev.mappings.retain(|m| live.contains(&m.space));
-        dev.dma_spaces.retain(|s| live.contains(s));
-    }
+    let dma_keep: Vec<bool> = dma_spaces.iter().map(|s| space_alive(k, *s)).collect();
+    let Ok(dev) = pci_device(k, d) else { return };
+    let mut i = 0;
+    dev.mappings.retain(|_| {
+        i += 1;
+        keep[i - 1]
+    });
+    let mut j = 0;
+    dev.dma_spaces.retain(|_| {
+        j += 1;
+        dma_keep[j - 1]
+    });
 }
 
 fn records_full(dev: &PciDeviceObject) -> bool {

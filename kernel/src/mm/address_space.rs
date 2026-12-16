@@ -205,6 +205,9 @@ impl AddressSpace {
     /// Unmaps the page at `va` and lets go of its frame as its [`PageKind`] says. DMA pages are
     /// refused.
     pub fn unmap(&mut self, va: u64) -> Result<PageKind, UnmapUserError> {
+        if !va.is_multiple_of(PAGE) {
+            return Err(UnmapUserError::NotMapped);
+        }
         let kind = self.kind_of(va).ok_or(UnmapUserError::NotMapped)?;
         if kind == PageKind::Dma {
             return Err(UnmapUserError::Dma);
@@ -292,13 +295,56 @@ impl AddressSpace {
     }
 
     /// Removes the mapping at `va` without touching its frame; returns the frame's address.
+    /// Page tables left empty are freed, so that the tables a page needed go when it goes: each
+    /// mapping's [`crate::objects::PAGE_BYTES`] charge covers its frame and up to three tables,
+    /// and is credited back on unmap.
     fn remove(&mut self, va: u64) -> Option<PhysAddr> {
         let page: Page<Size4KiB> = Page::containing_address(VirtAddr::new(va));
         let mut mapper = self.mapper();
         let (frame, flush) = mapper.unmap(page).ok()?;
+        self.free_empty_tables(va);
+        // INVLPG also drops the paging-structure cache entries the freed tables may have left.
         flush.flush();
         self.pages -= 1;
         Some(frame.start_address())
+    }
+
+    /// Frees the level-1, then level-2, then level-3 table on the path to `va` while each is
+    /// empty, clearing the entry that pointed at it. The level-4 table stays.
+    fn free_empty_tables(&mut self, va: u64) {
+        let indices = [
+            ((va >> 39) & 0x1ff) as usize,
+            ((va >> 30) & 0x1ff) as usize,
+            ((va >> 21) & 0x1ff) as usize,
+        ];
+        // The tables on the path: path[0] is the root, path[i] the table entry indices[i-1] of
+        // path[i-1] points at.
+        let mut path = [self.root.start_address(); 4];
+        for level in 0..3 {
+            // SAFETY: `path[level]` is a page table of this address space reached through
+            // present entries from the root, mapped through the HHDM; `&mut self` excludes
+            // any other access to it.
+            let entry = unsafe { &(&*hhdm::<PageTable>(path[level]))[indices[level]] };
+            if !entry.flags().contains(PageTableFlags::PRESENT)
+                || entry.flags().contains(PageTableFlags::HUGE_PAGE)
+            {
+                return;
+            }
+            path[level + 1] = entry.addr();
+        }
+        for level in (0..3).rev() {
+            let child = path[level + 1];
+            // SAFETY: as above; `child` is the table the entry at `indices[level]` of
+            // `path[level]` points at.
+            let empty = unsafe { (*hhdm::<PageTable>(child)).iter().all(|e| e.is_unused()) };
+            if !empty {
+                return;
+            }
+            // SAFETY: as above; nothing else points at `child`, so after clearing this entry
+            // the table is unreachable and its frame can be freed.
+            unsafe { (&mut *hhdm::<PageTable>(path[level]))[indices[level]].set_unused() };
+            frame::free(Frame::new(child).expect("tables are aligned"));
+        }
     }
 
     /// The level-1 entry mapping `va`, if present.

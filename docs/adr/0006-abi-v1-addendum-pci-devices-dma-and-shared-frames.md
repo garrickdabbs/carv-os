@@ -39,7 +39,9 @@ Additive only — no existing number, code, layout or bit changes, so the ABI st
    line are the firmware's, so **a driver can never move a BAR over RAM** and then map it. Drivers
    that size BARs themselves (the `virtio-drivers` crate does) get the kernel's sizes back from
    `PCI_BAR_INFO` (method 21) and answer their own sizing writes from that description
-   (`carv_pci::BarShadow`, a user-space convention).
+   (`carv_pci::BarShadow`, a user-space convention). `PCI_BAR_INFO`'s address word carries the
+   flags in its low bits as the BAR register does: bits 0–3 for a memory BAR (I/O, 64-bit,
+   prefetchable), but only bits 0–1 for an I/O BAR, whose bits 2–3 are port bits.
 3. **`PCI_BAR_MAP`** (method 22) maps a whole memory BAR (page aligned, at least a page) into an
    address space, uncached and never executable. The page-table entry is tagged as device memory,
    so the address space never frees it and the kernel never copies through it (an IPC buffer
