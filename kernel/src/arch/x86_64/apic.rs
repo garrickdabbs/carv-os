@@ -44,6 +44,8 @@ const REG_TIMER_DIVIDE: u64 = 0x3E0;
 const SVR_ENABLE: u32 = 1 << 8;
 const LVT_MASKED: u32 = 1 << 16;
 const LVT_PERIODIC: u32 = 1 << 17;
+/// The LVT timer-mode field (bits 17–18: one-shot, periodic, TSC-deadline, reserved).
+const LVT_MODE: u32 = 0b11 << 17;
 /// Divide-configuration value for "divide by 16".
 const DIVIDE_BY_16: u32 = 0b0011;
 const CALIBRATION_MS: u64 = 10;
@@ -121,8 +123,8 @@ pub fn init(hpet: Option<&Hpet>) -> Info {
     write(REG_LVT_TIMER, LVT_MASKED);
     write(REG_TIMER_DIVIDE, DIVIDE_BY_16);
 
-    let pit_ticks_per_ms = calibrate(pit::busy_wait_ms);
-    let hpet_ticks_per_ms = hpet.map(|clock| calibrate(|ms| clock.busy_wait_ms(ms)));
+    let pit_ticks_per_ms = calibrate_pit();
+    let hpet_ticks_per_ms = hpet.map(calibrate_hpet);
     let ticks_per_ms = hpet_ticks_per_ms.unwrap_or(pit_ticks_per_ms);
     #[cfg(test)]
     {
@@ -146,17 +148,67 @@ pub fn init(hpet: Option<&Hpet>) -> Info {
     }
 }
 
-fn calibrate(wait: impl FnOnce(u64)) -> u32 {
+/// PIT calibrations taken; the smallest wins (see [`calibrate_pit`]).
+const PIT_ROUNDS: usize = 3;
+/// HPET calibrations tried before giving up on a clean one (see [`calibrate_hpet`]).
+const HPET_ROUNDS: usize = 8;
+/// Most femtoseconds the HPET may advance across the APIC counter read for a clean sample.
+const HPET_READ_SLACK_FS: u64 = 50 * 1_000_000_000;
+
+/// APIC timer ticks counted while `wait` waits [`CALIBRATION_MS`].
+fn count_during(wait: impl FnOnce(u64)) -> u32 {
     write(REG_TIMER_INITIAL, u32::MAX);
     wait(CALIBRATION_MS);
     let elapsed = u32::MAX - read(REG_TIMER_CURRENT);
     write(REG_TIMER_INITIAL, 0);
-    let ticks_per_ms = elapsed / CALIBRATION_MS as u32;
+    elapsed
+}
+
+/// Calibrates against the PIT. A wait can only overshoot (a vCPU descheduled after the PIT
+/// fired still counts APIC ticks), which inflates the result and slows the timer, so the
+/// smallest of [`PIT_ROUNDS`] measurements is the closest.
+fn calibrate_pit() -> u32 {
+    let ticks_per_ms = (0..PIT_ROUNDS)
+        .map(|_| count_during(pit::busy_wait_ms) / CALIBRATION_MS as u32)
+        .min()
+        .unwrap_or(0);
     assert!(
         ticks_per_ms > 0,
         "APIC timer did not count during calibration"
     );
     ticks_per_ms
+}
+
+/// Calibrates against the HPET, dividing by the time that actually passed rather than the time
+/// asked for, so an overshooting wait does not skew the rate. The HPET is read on both sides
+/// of the APIC read; a sample where they are more than [`HPET_READ_SLACK_FS`] apart (the CPU
+/// was away between them) is taken again.
+fn calibrate_hpet(clock: &Hpet) -> u32 {
+    for _ in 0..HPET_ROUNDS {
+        write(REG_TIMER_INITIAL, u32::MAX);
+        let start = clock.now();
+        clock.busy_wait_ms(CALIBRATION_MS);
+        let before = clock.now();
+        let counted = u64::from(u32::MAX - read(REG_TIMER_CURRENT));
+        let after = clock.now();
+        write(REG_TIMER_INITIAL, 0);
+        if clock.elapsed_fs(before, after) > HPET_READ_SLACK_FS {
+            continue;
+        }
+        let elapsed_fs = clock.elapsed_fs(start, before);
+        if elapsed_fs == 0 {
+            continue;
+        }
+        let ticks_per_ms =
+            u128::from(counted) * u128::from(Hpet::FS_PER_MS) / u128::from(elapsed_fs);
+        let ticks_per_ms = u32::try_from(ticks_per_ms).unwrap_or(u32::MAX);
+        assert!(
+            ticks_per_ms > 0,
+            "APIC timer did not count during calibration"
+        );
+        return ticks_per_ms;
+    }
+    panic!("no clean HPET calibration sample in {HPET_ROUNDS} tries");
 }
 
 /// Returns the HPET and PIT calibration measurements captured during [`init`].
@@ -185,8 +237,7 @@ pub fn ticks() -> u64 {
 /// interrupts, which an emulator may drop or merge when its host is busy.
 pub fn timer_programmed() -> bool {
     let period = PERIOD.load(Ordering::Relaxed);
-    read(REG_LVT_TIMER) & (LVT_PERIODIC | LVT_MASKED | 0xff)
-        == LVT_PERIODIC | u32::from(TIMER_VECTOR)
+    read(REG_LVT_TIMER) & (LVT_MODE | LVT_MASKED | 0xff) == LVT_PERIODIC | u32::from(TIMER_VECTOR)
         && read(REG_TIMER_DIVIDE) & 0b1011 == DIVIDE_BY_16
         && period != 0
         && u64::from(read(REG_TIMER_INITIAL)) == period

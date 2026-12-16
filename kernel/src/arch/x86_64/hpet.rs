@@ -78,6 +78,19 @@ impl Hpet {
         }
     }
 
+    /// The main counter now (for [`Self::elapsed_fs`]).
+    pub fn now(&self) -> u64 {
+        self.counter()
+    }
+
+    /// Femtoseconds from counter value `start` to `end` (taken with [`Self::now`]).
+    pub fn elapsed_fs(&self, start: u64, end: u64) -> u64 {
+        (end.wrapping_sub(start) & self.counter_mask).saturating_mul(self.period_fs)
+    }
+
+    /// Femtoseconds per millisecond, for converting [`Self::elapsed_fs`].
+    pub const FS_PER_MS: u64 = FEMTOSECONDS_PER_MS;
+
     fn counter(&self) -> u64 {
         read(REG_MAIN_COUNTER) & self.counter_mask
     }
