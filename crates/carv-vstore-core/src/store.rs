@@ -169,7 +169,9 @@ impl<D: BlockDevice> Store<D> {
         slots.sort_by_key(|s| core::cmp::Reverse(s.sequence));
         let mut last = Error::NotAVolume;
         let mut store = None;
+        let mut rejected = None;
         for (i, sb) in slots.into_iter().enumerate() {
+            let slot = sb.slot();
             let mut s = Store {
                 dev,
                 head_commit: Commit {
@@ -199,12 +201,21 @@ impl<D: BlockDevice> Store<D> {
                 }
                 Err(Error::Corrupt(why)) => {
                     last = Error::Corrupt(why);
+                    rejected = Some(slot);
                     dev = s.dev;
                 }
                 Err(e) => return Err(e),
             }
         }
-        store.ok_or(last)
+        let mut store = store.ok_or(last)?;
+        if let Some(slot) = rejected {
+            // The rejected superblock still has a valid checksum, but its objects now count as
+            // free. Once one of them is reused, a later open could pick that superblock again
+            // and find other data in its blocks, so erase it before anything is written.
+            store.dev.write(slot, &[0; BLOCK_SIZE])?;
+            store.dev.flush()?;
+        }
+        Ok(store)
     }
 
     /// Reads and verifies the head commit, its root tree and the refs object.

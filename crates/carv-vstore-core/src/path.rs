@@ -189,11 +189,16 @@ pub(crate) fn write_dir<D: BlockDevice>(
     store.write_object(&Tree { entries }, pending)
 }
 
+/// Results of [`tree_too_deep`] by tree and remaining depth, so a subtree shared by many paths
+/// is read once.
+type DepthMemo = BTreeMap<(Pointer, usize), bool>;
+
 /// Whether anything inside the directory `dir` lies more than `levels` levels below it.
 fn open_dir_too_deep<D: BlockDevice>(
     store: &mut Store<D>,
     dir: &Dir,
     levels: usize,
+    memo: &mut DepthMemo,
 ) -> Result<bool> {
     if dir.entries.is_empty() {
         return Ok(false);
@@ -203,9 +208,9 @@ fn open_dir_too_deep<D: BlockDevice>(
     }
     for child in dir.entries.values() {
         let deep = match child {
-            Child::Open(d) => open_dir_too_deep(store, d, levels - 1)?,
+            Child::Open(d) => open_dir_too_deep(store, d, levels - 1, memo)?,
             Child::Clean(e) if e.kind == EntryKind::Dir => {
-                tree_too_deep(store, &e.pointer, levels - 1)?
+                tree_too_deep(store, &e.pointer, levels - 1, memo)?
             }
             Child::Clean(_) => false,
         };
@@ -221,20 +226,27 @@ fn tree_too_deep<D: BlockDevice>(
     store: &mut Store<D>,
     tree: &Pointer,
     levels: usize,
+    memo: &mut DepthMemo,
 ) -> Result<bool> {
+    if let Some(&known) = memo.get(&(*tree, levels)) {
+        return Ok(known);
+    }
     let t: Tree = store.read_object(tree)?;
-    if t.entries.is_empty() {
-        return Ok(false);
-    }
-    if levels == 0 {
-        return Ok(true);
-    }
-    for e in &t.entries {
-        if e.kind == EntryKind::Dir && tree_too_deep(store, &e.pointer, levels - 1)? {
-            return Ok(true);
+    let mut deep = false;
+    if !t.entries.is_empty() {
+        if levels == 0 {
+            deep = true;
+        } else {
+            for e in &t.entries {
+                if e.kind == EntryKind::Dir && tree_too_deep(store, &e.pointer, levels - 1, memo)? {
+                    deep = true;
+                    break;
+                }
+            }
         }
     }
-    Ok(false)
+    memo.insert((*tree, levels), deep);
+    Ok(deep)
 }
 
 /// Adds every pointer the opened directories hold to `out`.
@@ -351,10 +363,12 @@ impl<D: BlockDevice> Transaction<'_, D> {
             let levels = MAX_PATH_DEPTH - dst.len();
             let src_dir = descend(self.store, &mut self.root, src_parent)?;
             let deep = match src_dir.entries.get(src_name) {
-                Some(Child::Open(d)) => open_dir_too_deep(self.store, d, levels)?,
+                Some(Child::Open(d)) => {
+                    open_dir_too_deep(self.store, d, levels, &mut DepthMemo::new())?
+                }
                 Some(Child::Clean(e)) => {
                     let tree = e.pointer;
-                    tree_too_deep(self.store, &tree, levels)?
+                    tree_too_deep(self.store, &tree, levels, &mut DepthMemo::new())?
                 }
                 None => return Err(Error::NotFound),
             };

@@ -227,7 +227,9 @@ To **open** a volume:
    commit's root tree and `refs`, then walk its reachable set (§9), which rebuilds the free-space
    map and the dedup index and checks that each chunk list's chunks add up to the file size its
    tree entry gives. If any of that finds corruption, fall back to the other valid slot and
-   report the volume as degraded. No valid slot: not a vstore volume.
+   report the volume as degraded; once that slot passes, erase the rejected superblock and
+   flush, because its objects now count as free and reusing them must not make it look valid
+   again. No valid slot: not a vstore volume.
 4. A commit after a fallback reuses the next sequence number, so it replaces the damaged slot.
 
 Why this is enough: objects for commit `N+1` only go into blocks unreachable from commit `N`, and

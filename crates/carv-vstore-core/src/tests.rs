@@ -479,6 +479,14 @@ fn bad_head_falls_back_and_reports_degraded() {
     let mut store = Store::open(dev).unwrap();
     assert!(store.degraded());
     assert_eq!(store.read_file("v").unwrap(), b"one");
+    // The rejected superblock (sequence 3, slot B) is erased, so its freed objects can be
+    // reused without a later open picking it again.
+    let dev = store.into_device();
+    let b = SUPERBLOCK_B as usize * 4096;
+    assert!(dev.as_bytes()[b..b + 4096].iter().all(|&x| x == 0));
+    let store = Store::open(dev).unwrap();
+    assert!(!store.degraded());
+    assert_eq!(store.head_commit().message, "one");
 }
 
 #[test]
@@ -570,6 +578,7 @@ struct FlakyFlush {
     /// Fail the write after this many more succeed.
     fail_write_after: Option<u32>,
     flushes: u32,
+    reads: u64,
 }
 
 impl FlakyFlush {
@@ -579,6 +588,7 @@ impl FlakyFlush {
             fail_flush: false,
             fail_write_after: None,
             flushes: 0,
+            reads: 0,
         }
     }
 }
@@ -588,6 +598,7 @@ impl BlockDevice for FlakyFlush {
         self.ram.block_count()
     }
     fn read(&mut self, index: u64, buf: &mut Block) -> core::result::Result<(), DeviceError> {
+        self.reads += 1;
         self.ram.read(index, buf)
     }
     fn write(&mut self, index: u64, buf: &Block) -> core::result::Result<(), DeviceError> {
@@ -890,4 +901,51 @@ fn flush_reports_failure_and_drains() {
     store.dev.fail_flush = false;
     store.flush().unwrap();
     assert_eq!(store.used_blocks(), used);
+}
+
+#[test]
+fn depth_check_reads_shared_subtrees_once() {
+    let mut store = Store::mkfs(FlakyFlush::new(1024), MkfsOptions::default()).unwrap();
+    // 19 levels, each holding two names for the same subtree: 2^19 paths, 20 trees.
+    let mut pending = Vec::new();
+    let mut sub = store.write_object(&Tree::default(), &mut pending).unwrap();
+    for _ in 0..19 {
+        let entry = |name: &str| Entry {
+            name: String::from(name),
+            kind: EntryKind::Dir,
+            mtime: T0,
+            size: 0,
+            pointer: sub,
+        };
+        sub = store
+            .write_object(
+                &Tree {
+                    entries: vec![entry("a"), entry("b")],
+                },
+                &mut pending,
+            )
+            .unwrap();
+    }
+    let dir = |name: &str, pointer| Entry {
+        name: String::from(name),
+        kind: EntryKind::Dir,
+        mtime: T0,
+        size: 0,
+        pointer,
+    };
+    let empty = store.write_object(&Tree::default(), &mut pending).unwrap();
+    let root = Tree {
+        entries: vec![dir("e", empty), dir("s", sub)],
+    };
+    let root = store.write_object(&root, &mut pending).unwrap();
+    let head = store.head();
+    store
+        .finish_commit(root, Some(head), &mut pending, &meta("shared"), T0)
+        .unwrap();
+    let mut tx = store.begin(T0 + 1).unwrap();
+    tx.store.dev.reads = 0;
+    tx.rename("s", "e/s").unwrap();
+    assert!(tx.store.dev.reads < 200, "{} reads", tx.store.dev.reads);
+    tx.commit(&meta("moved")).unwrap();
+    assert_eq!(store.stat("e/s/a/b/a").unwrap().kind, EntryKind::Dir);
 }
