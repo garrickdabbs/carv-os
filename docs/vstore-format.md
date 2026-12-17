@@ -257,7 +257,9 @@ from a cursor that moves forward, so writes stay mostly sequential (the log-stru
 PLAN §3.3) without an on-disk segment table. An object needs one contiguous run of up to 16
 blocks. When no run fits, the writer first releases what the open transaction wrote but no
 longer references (overwritten files, chunks of a failed write) and tries again; only then does
-the write fail with "no space".
+the write fail with "no space". Ordinary writes **SHOULD** leave a small reserve of free blocks
+(16 in `carv-vstore-core`) that only the `Refs` updates which free space (GC, deleting a
+snapshot) may use, so a volume that filled up can still be collected.
 
 **GC** never deletes anything directly. It computes the commits to keep, at a time `now` that the
 caller passes:
@@ -269,7 +271,10 @@ caller passes:
 
 It then writes a new `Refs` whose grafts link each kept commit to the next older kept one on its
 effective chain (or end history there), drops grafts for commits no longer kept, and commits that
-through §8 as a superblock-only update (no new commit object). The dropped commits, and every
+through §8 as a superblock-only update (no new commit object). If that `Refs` would not fit in
+one object (§12), GC drops commits that only the daily tier keeps, oldest first, until it fits;
+the head, the snapshots and the keep-all window always fit, since a volume holds at most 256
+snapshots. The dropped commits, and every
 object only they reached, fall out of the reachable set and are free from then on. Because free
 space is defined *by* reachability, GC cannot free a reachable object.
 
@@ -306,6 +311,7 @@ A new volume is written as:
 | path depth | 64 components |
 | commit message | 1024 bytes |
 | snapshot name | 64 bytes |
+| snapshots | 256 (so `Refs`, with the grafts that keep them, fits in one object) |
 
 Open costs one walk of the reachable trees, fine at the 64 MiB disk this phase targets; a
 persistent space map, larger trees and nested chunk lists are left to a later format version,

@@ -14,8 +14,8 @@ use alloc::vec::Vec;
 use crate::device::BlockDevice;
 use crate::error::{Error, Result};
 use crate::format::{
-    Commit, Entry, EntryKind, Graft, Id, Kind, MAX_SNAPSHOT_NAME, Pointer, Refs, Snapshot,
-    valid_name,
+    Commit, Entry, EntryKind, Graft, Id, Kind, MAX_PAYLOAD, MAX_SNAPSHOT_NAME, MAX_SNAPSHOTS,
+    Object, Pointer, Refs, Snapshot, valid_name,
 };
 use crate::path;
 use crate::store::{CommitMeta, DirEntry, Metadata, Store, meta};
@@ -53,6 +53,10 @@ impl<D: BlockDevice> Store<D> {
     /// The retained commit with this ID: the head, a snapshot, or any commit history still
     /// reaches. Commits GC dropped, and IDs of anything else, are [`Error::NotFound`].
     pub fn commit(&mut self, id: &Id) -> Result<(Pointer, Commit)> {
+        // A failed rebuild leaves the index half filled: it would call retained commits absent.
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
         // Every reachable object is in the dedup index (format §10), and an ID names one kind.
         let ptr = match self.index.get(id) {
             Some(e) if e.ptr.kind == Kind::Commit => e.ptr,
@@ -77,6 +81,9 @@ impl<D: BlockDevice> Store<D> {
         &mut self,
         mut f: impl FnMut(&mut Self, &Pointer, &Commit) -> Result<bool>,
     ) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
         let mut ptr = self.sb.head;
         let mut c = self.head_commit.clone();
         let mut seen = BTreeSet::new();
@@ -114,8 +121,13 @@ impl<D: BlockDevice> Store<D> {
 
     /// The commits that changed `path` (created, rewrote, retouched or removed it), newest
     /// first, at most `limit` of them. For the root (`""` or `"/"`) that is every commit that
-    /// changed anything. History ends where GC cut it, so the oldest retained commit counts as
-    /// a change when the path exists there.
+    /// changed anything, and its metadata carries the commit's time. History ends where GC cut
+    /// it, so the oldest retained commit counts as a change when the path exists there.
+    ///
+    /// Changes are told apart by state, as format v1 records no list of the paths a commit
+    /// touched: a commit counts when the path's object, size or mtime differs from the parent's.
+    /// Rewriting a file with the same bytes within the same second it was last written is not
+    /// a change.
     pub fn log(&mut self, path: &str, limit: usize) -> Result<Vec<LogEntry>> {
         let comps = path::parse(path)?;
         let mut out = Vec::new();
@@ -129,10 +141,11 @@ impl<D: BlockDevice> Store<D> {
             if let Some((p, info, st)) = newer.take()
                 && st != state
             {
+                let meta = st.map(|st| state_meta(st, &info, comps.is_empty()));
                 out.push(LogEntry {
                     commit: p,
                     info,
-                    meta: st.map(|(kind, _, size, mtime)| Metadata { kind, size, mtime }),
+                    meta,
                 });
                 if out.len() == limit {
                     return Ok(false);
@@ -142,18 +155,20 @@ impl<D: BlockDevice> Store<D> {
             Ok(true)
         })?;
         if out.len() < limit
-            && let Some((p, info, Some((kind, _, size, mtime)))) = newer
+            && let Some((p, info, Some(st))) = newer
         {
+            let meta = Some(state_meta(st, &info, comps.is_empty()));
             out.push(LogEntry {
                 commit: p,
                 info,
-                meta: Some(Metadata { kind, size, mtime }),
+                meta,
             });
         }
         Ok(out)
     }
 
-    /// What `comps` names below the tree `root`.
+    /// What `comps` names below the tree `root`; the root's mtime is left 0 so that only its
+    /// tree decides whether it changed.
     fn path_state(&mut self, root: &Pointer, comps: &[&str]) -> Result<PathState> {
         if comps.is_empty() {
             return Ok(Some((EntryKind::Dir, root.id, 0, 0)));
@@ -210,14 +225,18 @@ impl<D: BlockDevice> Store<D> {
     /// Undoes the last change to `path` as a new commit at `time`: the path goes back to what
     /// it was before the newest commit that changed it (removed again if that commit created
     /// it). Undo is itself a change, so undoing twice puts the change back. History is never
-    /// rewritten. [`Error::NotFound`] when the path has no change to undo.
+    /// rewritten. [`Error::NotFound`] when the path has no change to undo, also when the newest
+    /// change is the oldest commit GC kept: what came before it is gone.
     pub fn undo(&mut self, path: &str, time: i64, meta: &CommitMeta) -> Result<Pointer> {
         let last = self.log(path, 1)?.pop().ok_or(Error::NotFound)?;
         let before = self.effective_parent(&last.commit, &last.info);
+        if before.is_none() && last.info.parent.is_some() {
+            return Err(Error::NotFound);
+        }
         let mut tx = self.begin(time)?;
         match before {
             Some(p) => tx.restore(path, &p.id)?,
-            // The change was the oldest commit history keeps: before it the path was absent.
+            // The first commit of the volume made the path: before it there was nothing.
             None => tx.remove_tree(path)?,
         }
         tx.commit(meta)
@@ -239,6 +258,9 @@ impl<D: BlockDevice> Store<D> {
             Some(id) => self.commit(id)?.0,
             None => self.sb.head,
         };
+        if self.refs.snapshots.len() >= MAX_SNAPSHOTS {
+            return Err(Error::TooManySnapshots);
+        }
         let mut refs = self.refs.clone();
         let at = match refs
             .snapshots
@@ -255,7 +277,7 @@ impl<D: BlockDevice> Store<D> {
                 time,
             },
         );
-        self.commit_refs(refs, time, false)
+        self.commit_refs(refs, time, Rebuild::No)
     }
 
     /// Deletes snapshot `name`. What only it kept (commits GC dropped already) is free again.
@@ -266,7 +288,7 @@ impl<D: BlockDevice> Store<D> {
             .binary_search_by(|s| s.name.as_bytes().cmp(name.as_bytes()))
             .map_err(|_| Error::NotFound)?;
         refs.snapshots.remove(at);
-        self.commit_refs(refs, time, true)
+        self.commit_refs(refs, time, Rebuild::Yes)
     }
 
     /// Sets the retention policy GC applies (format §6.4): keep every commit younger than
@@ -280,7 +302,7 @@ impl<D: BlockDevice> Store<D> {
         let mut refs = self.refs.clone();
         refs.keep_all_secs = keep_all_secs;
         refs.keep_daily_secs = keep_daily_secs;
-        self.commit_refs(refs, time, false)
+        self.commit_refs(refs, time, Rebuild::No)
     }
 
     /// Applies the retention policy at time `now` (format §9). It keeps the head, every
@@ -294,39 +316,29 @@ impl<D: BlockDevice> Store<D> {
             return Err(Error::Poisoned);
         }
         let graph = self.commit_graph()?;
-        let keep = retained(&graph, &self.refs, self.sb.head, now);
-        let mut grafts = Vec::new();
-        for (i, node) in graph.iter().enumerate() {
-            if !keep[i] {
-                continue;
+        let (mut keep, daily) = retained(&graph, &self.refs, self.sb.head, now);
+        let mut refs = self.refs.clone();
+        // The daily tier is thinned from its oldest end until `Refs` fits in one object; the
+        // head, the snapshots and the keep-all window always fit (MAX_SNAPSHOTS, format §12).
+        let mut thin = daily.into_iter();
+        loop {
+            refs.grafts = grafts(&graph, &keep);
+            if refs.encode().len() <= MAX_PAYLOAD {
+                break;
             }
-            // The nearest kept commit down this commit's effective chain.
-            let mut parent = node.parent;
-            while let Some(j) = parent {
-                if keep[j] {
-                    break;
-                }
-                parent = graph[j].parent;
-            }
-            let want = parent.map(|j| graph[j].ptr);
-            if want != node.commit.parent {
-                grafts.push(Graft {
-                    commit: node.ptr.id,
-                    parent: want,
-                });
+            match thin.next() {
+                Some(i) => keep[i] = false,
+                None => return Err(Error::DirectoryFull),
             }
         }
-        grafts.sort_by_key(|g| g.commit.0);
         let kept = keep.iter().filter(|k| **k).count();
         let mut stats = GcStats {
             kept,
             dropped: graph.len() - kept,
             freed_blocks: 0,
         };
-        let mut refs = self.refs.clone();
-        refs.grafts = grafts;
         let used = self.used_blocks();
-        self.commit_refs(refs, now, true)?;
+        self.commit_refs(refs, now, Rebuild::Yes)?;
         stats.freed_blocks = used.saturating_sub(self.used_blocks());
         Ok(stats)
     }
@@ -373,24 +385,29 @@ impl<D: BlockDevice> Store<D> {
                 }
             }
         }
-        // Discovery order follows parents, so a loop would show as a parent seen earlier on
-        // the same chain; grafts are the only way to make one.
-        for (i, n) in nodes.iter().enumerate() {
-            let mut seen = BTreeSet::from([i]);
-            let mut p = n.parent;
+        // Grafts are the only way to make a loop. Each node is followed once: a walk that meets
+        // a node of its own run has looped, one that meets an earlier run's node has not.
+        let mut run_of = alloc::vec![usize::MAX; nodes.len()];
+        for start in 0..nodes.len() {
+            let mut p = Some(start);
             while let Some(j) = p {
-                if !seen.insert(j) {
+                if run_of[j] == start {
                     return Err(Error::Corrupt("history loops"));
                 }
+                if run_of[j] != usize::MAX {
+                    break;
+                }
+                run_of[j] = start;
                 p = nodes[j].parent;
             }
         }
         Ok(nodes)
     }
 
-    /// Commits a new `Refs` as a superblock-only update (format §6.4, §9). With `rebuild`, the
-    /// free map is recomputed from the new reachable set, since commits may have dropped out.
-    fn commit_refs(&mut self, refs: Refs, time: i64, rebuild: bool) -> Result<()> {
+    /// Commits a new `Refs` as a superblock-only update (format §6.4, §9). With
+    /// [`Rebuild::Yes`] the free map is recomputed from the new reachable set, since commits may
+    /// have dropped out, and the write may use the GC reserve.
+    fn commit_refs(&mut self, refs: Refs, time: i64, rebuild: Rebuild) -> Result<()> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
@@ -399,7 +416,11 @@ impl<D: BlockDevice> Store<D> {
         }
         let old = self.sb.refs;
         let mut pending = Vec::new();
-        let result = self.write_object(&refs, &mut pending).and_then(|ptr| {
+        // An update that frees space may use the reserve that ordinary writes leave.
+        self.use_reserve = rebuild == Rebuild::Yes;
+        let written = self.write_object(&refs, &mut pending);
+        self.use_reserve = false;
+        let result = written.and_then(|ptr| {
             let head = self.sb.head;
             self.publish(head, ptr, time)
         });
@@ -410,11 +431,14 @@ impl<D: BlockDevice> Store<D> {
             return Err(e);
         }
         self.refs = refs;
-        if rebuild {
+        if rebuild == Rebuild::Yes {
             self.rebuild_space()
         } else {
             if old != self.sb.refs {
+                // The old refs object was flushed long ago and `publish` has just emptied the
+                // quarantine, so its block is free at once.
                 self.forget(&[old]);
+                self.drain_quarantine();
             }
             Ok(())
         }
@@ -452,8 +476,57 @@ struct Node {
     parent: Option<usize>,
 }
 
-/// Which commits of `graph` the policy in `refs` keeps at `now` (format §9).
-fn retained(graph: &[Node], refs: &Refs, head: Pointer, now: i64) -> Vec<bool> {
+/// Whether a refs update can drop commits, so free space must be recomputed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rebuild {
+    Yes,
+    No,
+}
+
+/// The metadata `log` reports for a path state; the root's mtime is the commit's time, as
+/// [`Store::stat_at`] gives it.
+fn state_meta(
+    (kind, _, size, mtime): (EntryKind, Id, u64, i64),
+    info: &Commit,
+    root: bool,
+) -> Metadata {
+    Metadata {
+        kind,
+        size,
+        mtime: if root { info.time } else { mtime },
+    }
+}
+
+/// The grafts that link each kept commit of `graph` to the nearest kept commit down its
+/// effective chain, sorted by commit ID; none where that is its own parent.
+fn grafts(graph: &[Node], keep: &[bool]) -> Vec<Graft> {
+    let mut out = Vec::new();
+    for (i, node) in graph.iter().enumerate() {
+        if !keep[i] {
+            continue;
+        }
+        let mut parent = node.parent;
+        while let Some(j) = parent {
+            if keep[j] {
+                break;
+            }
+            parent = graph[j].parent;
+        }
+        let want = parent.map(|j| graph[j].ptr);
+        if want != node.commit.parent {
+            out.push(Graft {
+                commit: node.ptr.id,
+                parent: want,
+            });
+        }
+    }
+    out.sort_by_key(|g| g.commit.0);
+    out
+}
+
+/// Which commits of `graph` the policy in `refs` keeps at `now` (format §9), and the ones only
+/// the daily tier keeps, oldest first.
+fn retained(graph: &[Node], refs: &Refs, head: Pointer, now: i64) -> (Vec<bool>, Vec<usize>) {
     let all_from = now.saturating_sub(i64::try_from(refs.keep_all_secs).unwrap_or(i64::MAX));
     let daily_from = if refs.keep_daily_secs == 0 {
         i64::MIN
@@ -478,8 +551,13 @@ fn retained(graph: &[Node], refs: &Refs, head: Pointer, now: i64) -> Vec<bool> {
             *best = i;
         }
     }
+    // Days in ascending order: oldest first.
+    let mut daily = Vec::new();
     for i in newest.into_values() {
-        keep[i] = true;
+        if !keep[i] {
+            keep[i] = true;
+            daily.push(i);
+        }
     }
-    keep
+    (keep, daily)
 }

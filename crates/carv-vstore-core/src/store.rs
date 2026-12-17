@@ -56,6 +56,12 @@ pub struct DirEntry {
     pub meta: Metadata,
 }
 
+/// Free blocks ordinary writes leave alone, so that GC (and deleting a snapshot) can always
+/// write the new `Refs` object that frees space, even on a volume that writes filled up. A
+/// one-block `Refs` (up to about 50 grafts and snapshots) always fits; a larger one needs a
+/// contiguous run, which the reserve makes likely but cannot promise.
+pub(crate) const GC_RESERVE: u64 = 16;
+
 /// A dedup index entry.
 #[derive(Clone, Copy)]
 pub(crate) struct Indexed {
@@ -77,6 +83,10 @@ pub struct Store<D: BlockDevice> {
     pub(crate) head_commit: Commit,
     /// One bit per block: set when a reachable (or pending) object or a superblock uses it.
     used: Vec<u64>,
+    /// Bits set in `used`.
+    used_count: u64,
+    /// Whether allocations may take the [`GC_RESERVE`] (only the refs updates that free space).
+    pub(crate) use_reserve: bool,
     pub(crate) cursor: u64,
     /// ID → (pointer, whether its bytes were verified or written by this store). The open walk
     /// never reads blobs, so a blob is verified on its first dedup hit.
@@ -126,6 +136,8 @@ impl<D: BlockDevice> Store<D> {
                 message: String::new(),
             },
             used: Vec::new(),
+            used_count: 0,
+            use_reserve: false,
             cursor: 1,
             index: BTreeMap::new(),
             quarantine: Vec::new(),
@@ -187,6 +199,8 @@ impl<D: BlockDevice> Store<D> {
                 sb,
                 refs: Refs::default(),
                 used: Vec::new(),
+                used_count: 0,
+                use_reserve: false,
                 cursor: 1,
                 index: BTreeMap::new(),
                 quarantine: Vec::new(),
@@ -332,7 +346,7 @@ impl<D: BlockDevice> Store<D> {
 
     /// Blocks in use, superblocks included.
     pub fn used_blocks(&self) -> u64 {
-        self.used.iter().map(|w| u64::from(w.count_ones())).sum()
+        self.used_count
     }
 
     /// Blocks free for new objects.
@@ -647,7 +661,7 @@ impl<D: BlockDevice> Store<D> {
     }
 
     /// Frees quarantined blocks; call only after a successful flush.
-    fn drain_quarantine(&mut self) {
+    pub(crate) fn drain_quarantine(&mut self) {
         for p in core::mem::take(&mut self.quarantine) {
             self.mark(&p, false);
         }
@@ -783,6 +797,7 @@ impl<D: BlockDevice> Store<D> {
         self.used = alloc::vec![0; words];
         self.index.clear();
         self.quarantine.clear();
+        self.used_count = 0;
         for b in [SUPERBLOCK_A, SUPERBLOCK_B] {
             self.set_used(b, true);
         }
@@ -794,10 +809,14 @@ impl<D: BlockDevice> Store<D> {
 
     fn set_used(&mut self, block: u64, used: bool) {
         let w = &mut self.used[(block / 64) as usize];
-        if used {
-            *w |= 1 << (block % 64);
-        } else {
-            *w &= !(1 << (block % 64));
+        let bit = 1 << (block % 64);
+        if (*w & bit != 0) != used {
+            *w ^= bit;
+            if used {
+                self.used_count += 1;
+            } else {
+                self.used_count -= 1;
+            }
         }
     }
 
@@ -807,6 +826,21 @@ impl<D: BlockDevice> Store<D> {
         }
     }
 
+    /// Overwrites every free block with junk and returns how many it wrote, so that a test can
+    /// show nothing reachable was counted as free.
+    #[cfg(test)]
+    pub(crate) fn scribble_free(&mut self) -> u64 {
+        let mut n = 0;
+        for b in 1..self.sb.total_blocks {
+            if !self.is_used(b) {
+                self.dev.write(b, &[0xee; BLOCK_SIZE]).unwrap();
+                n += 1;
+            }
+        }
+        self.dev.flush().unwrap();
+        n
+    }
+
     /// Where the next allocation search starts (tests use it to see the allocator wrap).
     #[cfg(test)]
     pub(crate) fn cursor(&self) -> u64 {
@@ -814,8 +848,14 @@ impl<D: BlockDevice> Store<D> {
     }
 
     /// Next-fit: the first run of `n` free blocks at or after the cursor, wrapping once.
+    /// Ordinary writes leave [`GC_RESERVE`] blocks free, so that GC can always write the `Refs`
+    /// that frees space (format §9).
     fn allocate(&mut self, n: u64) -> Option<u64> {
         let total = self.sb.total_blocks;
+        let reserve = if self.use_reserve { 0 } else { GC_RESERVE };
+        if self.free_blocks() < n + reserve {
+            return None;
+        }
         let start = self.cursor.clamp(1, total);
         let found = self
             .find_run(start, total, n)

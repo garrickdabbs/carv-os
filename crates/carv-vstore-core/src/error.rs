@@ -47,6 +47,8 @@ pub enum Error {
     TooLong,
     /// No run of free blocks is large enough for an object.
     NoSpace,
+    /// The volume already has [`MAX_SNAPSHOTS`](crate::format::MAX_SNAPSHOTS) snapshots.
+    TooManySnapshots,
     /// An earlier superblock write failed, so the on-disk state is unknown: reopen the volume.
     Poisoned,
 }
@@ -77,6 +79,7 @@ impl fmt::Display for Error {
             Error::InvalidRename => f.write_str("invalid rename"),
             Error::TooLong => f.write_str("text too long"),
             Error::NoSpace => f.write_str("no space"),
+            Error::TooManySnapshots => f.write_str("too many snapshots"),
             Error::Poisoned => f.write_str("store poisoned by a failed commit; reopen it"),
         }
     }

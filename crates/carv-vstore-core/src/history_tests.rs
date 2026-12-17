@@ -12,7 +12,7 @@ use std::format;
 use proptest::prelude::*;
 
 use crate::crash::CrashDevice;
-use crate::format::{Commit, MAX_SNAPSHOT_NAME};
+use crate::format::{self, Commit, MAX_SNAPSHOT_NAME};
 use crate::*;
 
 const T0: i64 = 1_797_379_200; // 2026-12-16 00:00:00 UTC
@@ -161,6 +161,11 @@ fn log_lists_only_the_commits_that_changed_a_path() {
     // The root: every commit but the empty one, plus mkfs (the oldest, where "/" exists).
     let root = s.log("/", usize::MAX).unwrap();
     assert_eq!(root.len(), 6);
+    // The root's metadata carries each commit's time, as `stat_at` does.
+    for e in &root {
+        assert_eq!(e.meta.unwrap().mtime, e.info.time);
+        assert_eq!(e.meta, Some(s.stat_at("/", &e.commit.id).unwrap()));
+    }
     assert_eq!(root.last().unwrap().info.message, "mkfs");
     // A path that never existed has no history; a bad path is an error.
     assert!(s.log("nope", usize::MAX).unwrap().is_empty());
@@ -488,9 +493,19 @@ fn gc_with_daily_forever_and_the_head_always_kept() {
     assert_eq!(tree_at(&mut s, &history[11].0).unwrap(), history[11].2);
     // History now starts at the head: its log is just that commit.
     assert_eq!(s.log("log", usize::MAX).unwrap().len(), 1);
-    // Undoing it goes back to before history starts, where the file did not exist.
-    s.undo("log", T0 + 100 * DAY, &by("undo")).unwrap();
-    assert_eq!(s.stat("log"), Err(Error::NotFound));
+    // What came before it is gone, so there is nothing to undo; the file stays.
+    assert_eq!(
+        s.undo("log", T0 + 100 * DAY, &by("undo")),
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        s.undo("/", T0 + 100 * DAY, &by("undo")),
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        s.read_file("log").unwrap(),
+        history[11].2["log"].clone().unwrap()
+    );
 }
 
 #[test]
@@ -616,25 +631,27 @@ proptest! {
                 }
             }
         }
-        // Overwrite every free block with new data, so anything wrongly freed gets clobbered.
-        let mut i = 0u8;
-        loop {
+        // The live free map must be what a fresh walk finds.
+        let free = s.free_blocks();
+        let mut s = reopen(s);
+        prop_assert_eq!(s.free_blocks(), free);
+        // New data goes into freed space, then junk over every block still counted free, so
+        // anything wrongly freed gets clobbered.
+        for i in 0..4u8 {
             let mut tx = s.begin(now).unwrap();
             match tx.write_file(&format!("fill{i}"), &data(60_000, i)) {
-                Ok(()) => {}
-                Err(Error::NoSpace) => break,
+                Ok(()) | Err(Error::NoSpace) => {}
                 Err(e) => panic!("fill: {e}"),
             }
             match tx.commit(&by("fill")) {
-                Ok(_) => {}
-                Err(Error::NoSpace) => break,
+                Ok(_) | Err(Error::NoSpace) => {}
                 Err(e) => panic!("fill: {e}"),
             }
-            i = i.wrapping_add(1);
-            prop_assert!(i < 200, "the volume never filled");
         }
+        let filled_free = s.free_blocks();
+        prop_assert_eq!(s.scribble_free(), filled_free);
         let mut s = reopen(s);
-        let free = s.free_blocks();
+        prop_assert_eq!(s.free_blocks(), filled_free);
         let history = chain(&mut s);
         for snap in &s.refs().snapshots.clone() {
             prop_assert!(history.iter().any(|(p, _)| *p == snap.commit));
@@ -646,8 +663,6 @@ proptest! {
             let want = trees.get(&p.id).expect("history holds only commits the test made");
             prop_assert_eq!(&tree_at(&mut s, &p.id).unwrap(), want);
         }
-        let s = reopen(s);
-        prop_assert_eq!(s.free_blocks(), free);
     }
 }
 
@@ -670,4 +685,101 @@ fn refs_object_stays_one_object() {
 
 fn head_id<D: BlockDevice>(s: &Store<D>) -> Id {
     s.head().id
+}
+
+#[test]
+fn gc_frees_space_on_a_full_volume() {
+    let mut s = fresh(600);
+    s.set_retention(0, 1, T0).unwrap();
+    // Empty commits, one block each, until ordinary writes find no room.
+    let mut t = T0;
+    loop {
+        t += 60;
+        match s.begin(t).unwrap().commit(&by("tick")) {
+            Ok(_) => {}
+            Err(Error::NoSpace) => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    let ticks = chain(&mut s).len();
+    assert!(ticks > 300, "{ticks} commits");
+    assert!(s.free_blocks() <= 16, "only the GC reserve is left");
+    assert_eq!(s.snapshot("x", None, t), Err(Error::NoSpace));
+    let stats = s.gc(t).unwrap();
+    assert_eq!(stats.kept, 1);
+    assert!(stats.freed_blocks as usize >= ticks - 2);
+    write(&mut s, t + 1, "f", &data(100_000, 1));
+    let free = s.free_blocks();
+    let s = reopen(s);
+    assert_eq!(s.free_blocks(), free);
+}
+
+#[test]
+fn gc_thins_the_daily_tier_when_refs_would_overflow() {
+    let mut s = fresh(8192);
+    s.set_retention(0, 0, T0).unwrap();
+    // Two commits a day for 1000 days: keeping the newest of each day forever would need a
+    // graft for every kept commit, 80 bytes each, more than one object holds.
+    let days = 1000;
+    for d in 0..days {
+        for h in [1, 13] {
+            s.begin(T0 + d * DAY + h * 3600)
+                .unwrap()
+                .commit(&by("t"))
+                .unwrap();
+        }
+    }
+    // A morning commit of day 6, which only the snapshot keeps.
+    let early = chain(&mut s)[2 * days as usize - 13].0.id;
+    s.snapshot("first-week", Some(&early), T0).unwrap();
+    let stats = s.gc(T0 + days * DAY).unwrap();
+    let kept = chain(&mut s);
+    assert_eq!(stats.kept, kept.len());
+    assert!(
+        kept.len() > 700 && kept.len() < days as usize,
+        "{} kept",
+        kept.len()
+    );
+    assert!(format::Object::encode(s.refs()).len() <= format::MAX_PAYLOAD);
+    // The head, the snapshot and the newest days survive; the oldest days went first.
+    assert_eq!(kept[0].0, s.head());
+    let snap = s.refs().snapshots[0].commit;
+    assert!(kept.iter().any(|(p, _)| *p == snap));
+    let daily: Vec<i64> = kept
+        .iter()
+        .map(|(_, c)| c.time)
+        .filter(|t| (t - T0) % DAY == 13 * 3600)
+        .collect();
+    assert_eq!(daily.len(), kept.len() - 1);
+    assert!(
+        daily.windows(2).all(|w| w[0] - w[1] == DAY),
+        "the newest days, without gaps"
+    );
+    let s = reopen(s);
+    assert_eq!(s.refs().grafts.len(), stats.kept);
+}
+
+#[test]
+fn snapshots_are_capped() {
+    let mut s = fresh(4096);
+    for i in 0..format::MAX_SNAPSHOTS {
+        s.snapshot(&format!("s{i}"), None, T0).unwrap();
+    }
+    assert_eq!(
+        s.snapshot("one-more", None, T0),
+        Err(Error::TooManySnapshots)
+    );
+    s.delete_snapshot("s0", T0).unwrap();
+    s.snapshot("one-more", None, T0).unwrap();
+}
+
+#[test]
+fn a_poisoned_store_answers_no_history_questions() {
+    let mut s = fresh(1024);
+    let c = write(&mut s, T0 + 1, "f", b"1");
+    s.poisoned = true;
+    assert_eq!(s.commit(&c), Err(Error::Poisoned));
+    assert_eq!(s.read_at("f", &c), Err(Error::Poisoned));
+    assert_eq!(s.log("f", 1), Err(Error::Poisoned));
+    assert_eq!(s.gc(T0), Err(Error::Poisoned));
 }

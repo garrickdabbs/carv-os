@@ -28,6 +28,9 @@ pub const MAX_PATH_DEPTH: usize = 64;
 pub const MAX_MESSAGE: usize = 1024;
 /// Longest snapshot name.
 pub const MAX_SNAPSHOT_NAME: usize = 64;
+/// Most snapshots a volume keeps, so that the `Refs` object, with the grafts GC needs to keep
+/// every snapshot and the head, always fits in one object (format §12).
+pub const MAX_SNAPSHOTS: usize = 256;
 /// Block of superblock slot A.
 pub const SUPERBLOCK_A: u64 = 0;
 /// Block of superblock slot B (byte offset 1 MiB).
