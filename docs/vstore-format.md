@@ -1,6 +1,6 @@
 # vstore on-disk format, version 1
 
-- **Status:** Proposed (P5.1, #84); decided by [ADR-0007](adr/0007-vstore-on-disk-format-v1.md)
+- **Status:** Accepted (P5.1, #84, PR #182); decided by [ADR-0007](adr/0007-vstore-on-disk-format-v1.md)
 - **Implemented by:** `crates/carv-vstore-core` (P5.2–P5.4), the `vstore` service (P5.5) and
   `cargo xtask` mkfs (P5.6)
 - **Design source:** [PLAN §3.3 B](PLAN.md#b-versioned-object-store-vstore)
@@ -43,9 +43,12 @@ P4.1) block `b` is sectors `8b … 8b+7`, which is exactly one `blkd` buffer per
 
 A volume has at least 512 blocks (2 MiB). The default `data.img` (64 MiB) has 16 384.
 
-The device needs two operations besides read and write: **flush**, after which every write issued
-before it is durable, and nothing more. Writes that are not yet flushed may be lost, reordered or
-torn at sector granularity; §8 is built on exactly that assumption.
+Besides read and write the device needs one more operation, **flush**, after which every write
+issued before it is durable. A read returns the latest data written to the block, flushed or not.
+A crash may lose, reorder or tear (at sector granularity) the writes that were not yet flushed;
+§8 is built on exactly that assumption. Whoever takes over a device flushes it before reusing a
+block, so that a write the previous owner left in flight cannot land on new data (mkfs and open
+both start with a flush).
 
 ## 4. Object pointers
 
@@ -164,7 +167,7 @@ show.
 | Size | Field | Meaning |
 |---|---|---|
 | 8 | `keep_all_secs` | keep every commit younger than this (default 604 800 = 7 days) |
-| 8 | `keep_daily_secs` | older than `keep_all_secs`, keep one commit per UTC day for this long; 0 = forever (default) |
+| 8 | `keep_daily_secs` | older than `keep_all_secs`, keep one commit per UTC day until it is this old (default 7 776 000 = 90 days); 0 = forever |
 | 2 | `snapshot_count` | |
 | … | snapshots | sorted by name, unique: `name_len: u8` (1–64), `name`, `commit: pointer`, `time: i64` |
 | 4 | `graft_count` | |
@@ -184,7 +187,7 @@ One 4096-byte block, written in full:
 | 8 | 4 | `version` | 1 |
 | 12 | 4 | `block_size` | 4096 |
 | 16 | 8 | `total_blocks` | volume size in blocks, ≤ the device's |
-| 24 | 8 | `sequence` | incremented by every superblock write; ≥ 1 |
+| 24 | 8 | `sequence` | incremented by every superblock write; ≥ 1. A volume whose sequence would pass 2⁶⁴ − 1 refuses further commits |
 | 32 | 16 | `volume_id` | chosen by mkfs, never changed |
 | 48 | 48 | `head` | pointer to the newest `Commit` (never null) |
 | 96 | 48 | `refs` | pointer to the `Refs` object (never null) |
@@ -204,40 +207,57 @@ To commit a change (one transaction, however many files it touches):
    into free blocks (§9). Nothing reachable from the current superblock is ever overwritten.
 2. **Flush.**
 3. Write the superblock with `sequence + 1`, the new `head` (and `refs`), to its slot.
-4. **Flush.** The commit is now durable; until this flush completes, the previous state is.
+4. **Flush.** The commit is now durable and is acknowledged to the caller. While this flush is
+   in progress the superblock may or may not have reached the disk, so a crash here can open
+   either the previous or the new state; both are complete.
+
+Blocks that a writer gives up (an aborted transaction, an object overwritten within one) may
+still have writes in flight. They stay in use until the next successful flush, so a late write
+can never land on a block that has been reused since.
 
 To **open** a volume:
 
-1. Read both slots. A slot is *valid* when its magic, version, `block_size` and checksum match and
-   `total_blocks` fits the device.
-2. Take the valid slot with the higher `sequence` (if both claim the same sequence, the volume is
-   corrupt: refuse it). Read and verify its `head` commit, that commit's root tree and `refs`. If
-   any fails verification, fall back to the other valid slot and report the volume as degraded.
-   No valid slot: not a vstore volume.
-3. Walk the reachable set (§9) to rebuild the free-space map and the dedup index.
+1. Flush the device: whoever used it before may have left writes in flight, and blocks are only
+   safe to reuse once those are durable.
+2. Read both slots. A slot is *valid* when its magic, version, `block_size` and checksum match,
+   `total_blocks` fits the device, and its `sequence` belongs in that slot (§7: even in A, odd in
+   B). A superblock in the wrong slot is ignored: if it were the only copy, the next write would
+   replace it. Because of that rule, the two valid slots never share a sequence.
+3. Take the valid slot with the higher `sequence`. Read and verify its `head` commit, that
+   commit's root tree and `refs`, then walk its reachable set (§9), which rebuilds the free-space
+   map and the dedup index and checks that each chunk list's chunks add up to the file size its
+   tree entry gives. If any of that finds corruption, fall back to the other valid slot and
+   report the volume as degraded; once that slot passes, erase the rejected superblock and
+   flush, because its objects now count as free and reusing them must not make it look valid
+   again. No valid slot: not a vstore volume.
+4. A commit after a fallback reuses the next sequence number, so it replaces the damaged slot.
 
 Why this is enough: objects for commit `N+1` only go into blocks unreachable from commit `N`, and
 are flushed before the superblock that names them. A crash before step 4 completes leaves either
 a valid superblock `N+1` (all its objects already durable) or a torn or stale one whose checksum
-fails, so open returns exactly `N`. A crash never needs repair: blocks written by the lost
+fails, so open returns exactly `N`; only a crash during step 4 itself may also return `N+1`. A
+crash never needs repair: blocks written by the lost
 transaction are simply unreachable, hence free. Overwriting objects reachable only from `N-1` is
 safe because the superblock that names `N-1` is the one step 3 replaces. This is the property
-P5.3's proptest checks: after any simulated crash, `open()` gives exactly the last state whose
-step 4 finished.
+P5.3's proptest checks: after any simulated crash, `open()` gives exactly the last acknowledged
+state, or the commit that was being acknowledged when the crash came.
 
 ## 9. Reachability, free space and GC
 
 The **reachable set** of a superblock is: its `refs` object; the head commit and every snapshot's
 commit; repeatedly, the effective parent of every commit in the set; and every object a reachable
-commit, tree or chunk list points to. Walks deduplicate by ID, so shared subtrees are read once
-and blobs are never read at all (their pointers already give their blocks).
+commit, tree or chunk list points to. Walks deduplicate by pointer (ID and block), so shared
+subtrees are read once and blobs are never read at all (their pointers already give their
+blocks). Two different pointers whose blocks overlap make the volume corrupt.
 
 **Free space** is every data-area block not covered by a reachable object. It lives only in
 memory: open computes it, the writer updates it as it allocates, and a successful commit makes
 blocks that just became unreachable free again. An allocator **SHOULD** hand out blocks next-fit
 from a cursor that moves forward, so writes stay mostly sequential (the log-structured shape of
 PLAN §3.3) without an on-disk segment table. An object needs one contiguous run of up to 16
-blocks; when no run fits, the write fails with "no space".
+blocks. When no run fits, the writer first releases what the open transaction wrote but no
+longer references (overwritten files, chunks of a failed write) and tries again; only then does
+the write fail with "no space".
 
 **GC** never deletes anything directly. It computes the commits to keep, at a time `now` that the
 caller passes:
@@ -260,7 +280,10 @@ open walk, plus every object written since. Before writing an object it looks th
 reuses the existing pointer on a hit, which costs no blocks and adds nothing to `new_bytes`.
 Identical file data, identical directories and an undo back to an older tree are all stored once.
 An entry leaves the index when its blocks become free (an aborted transaction, a GC), so a hit
-never points at reused space.
+never points at reused space. Since the open walk never reads blobs, a blob is read and verified
+the first time a write would reuse it; a damaged copy is not shared, a fresh one is written.
+A list or tree is shared only when its stored bytes match too: its ID leaves block numbers out,
+so an equal ID may still point at an older (damaged) copy of a child that was just rewritten.
 
 ## 11. mkfs
 

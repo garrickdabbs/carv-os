@@ -1,6 +1,6 @@
 # ADR-0007: vstore on-disk format, version 1
 
-- **Status:** Proposed (2026-12-17); accepted when the maintainer approves the P5.1 PR
+- **Status:** Accepted (2026-12-17, P5.1 PR #182 merged by the maintainer)
 - **Deciders:** maintainer
 - **Related:** P5.1 (#84), P5.2–P5.6 (#85–#89), epic #83; [`docs/vstore-format.md`](../vstore-format.md),
   PLAN §3.3 B, ADR-0006 (shared frames for bulk data)

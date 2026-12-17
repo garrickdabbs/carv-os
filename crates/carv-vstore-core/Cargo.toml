@@ -1,0 +1,19 @@
+[package]
+name = "carv-vstore-core"
+description = "CarvOS versioned object store: on-disk format v1, copy-on-write commits and path operations over a block device (pure, no_std, host-testable)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# Portable Rust only, as in carv-initrd: the vstore service runs on x86_64-unknown-none, where the
+# SIMD back ends cannot be used.
+blake3 = { version = "1", default-features = false, features = [
+    "pure",
+    "no_sse2",
+    "no_sse41",
+    "no_avx2",
+    "no_avx512",
+] }

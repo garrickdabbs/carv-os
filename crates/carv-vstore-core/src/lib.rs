@@ -1,0 +1,41 @@
+//! The versioned object store's core (P5.2), pure and host-tested: the on-disk format v1 of
+//! `docs/vstore-format.md` (ADR-0007) over a [`BlockDevice`], with copy-on-write commits through
+//! A/B superblocks, BLAKE3 object IDs with deduplication, mkfs, open and path operations.
+//!
+//! ```
+//! use carv_vstore_core::{CommitMeta, MkfsOptions, RamDevice, Store};
+//!
+//! let mut store = Store::mkfs(RamDevice::new(1024), MkfsOptions::default()).unwrap();
+//! let mut tx = store.begin(1_797_379_200).unwrap();
+//! tx.mkdir("/home").unwrap();
+//! tx.write_file("/home/notes.txt", b"hello\n").unwrap();
+//! tx.commit(&CommitMeta::default()).unwrap();
+//!
+//! let mut store = Store::open(store.into_device()).unwrap();
+//! assert_eq!(store.read_file("/home/notes.txt").unwrap(), b"hello\n");
+//! ```
+//!
+//! The crate does not know about capabilities, budgets or IPC: the `vstore` service (P5.5)
+//! decides who may do what and passes provenance in [`CommitMeta`].
+
+#![no_std]
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+extern crate alloc;
+
+mod device;
+mod error;
+pub mod format;
+mod path;
+mod store;
+
+pub use device::{Block, BlockDevice, RamDevice};
+pub use error::{DeviceError, Error, Result};
+pub use format::{BLOCK_SIZE, EntryKind, Id, Kind, MAX_FILE_SIZE, MAX_PATH_DEPTH, Pointer};
+pub use path::parse as parse_path;
+pub use store::{CommitMeta, DirEntry, Metadata, MkfsOptions, Store, Transaction};
+
+#[cfg(test)]
+mod tests;
