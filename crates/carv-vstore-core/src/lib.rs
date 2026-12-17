@@ -25,6 +25,7 @@
 
 extern crate alloc;
 
+pub mod crash;
 mod device;
 mod error;
 pub mod format;
@@ -37,5 +38,7 @@ pub use format::{BLOCK_SIZE, EntryKind, Id, Kind, MAX_FILE_SIZE, MAX_PATH_DEPTH,
 pub use path::parse as parse_path;
 pub use store::{CommitMeta, DirEntry, Metadata, MkfsOptions, Store, Transaction};
 
+#[cfg(test)]
+mod crash_tests;
 #[cfg(test)]
 mod tests;

@@ -29,6 +29,16 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P5.3: crash consistency for `carv-vstore-core` (#86). `crash::CrashDevice` loses power after a
+  chosen number of writes and flushes; the image a reboot finds keeps every flushed write plus
+  any subset of the unflushed ones, in any order and torn by sector, and each flush applies its
+  writes durably in a random order (reads always see the latest write). A proptest (random
+  workloads with aborts, crash points spread over each workload's own length, several images)
+  and crashes at every point of two fixed workloads, one of them reusing freed blocks after the
+  allocator wraps, check that open gives the last acknowledged version (head commit, paths,
+  contents and mtimes) or the commit whose superblock was in flight, never needs the degraded
+  fallback, keeps every acknowledged version in its parent chain with all their files readable,
+  and still takes commits.
 - P5.2: `carv-vstore-core`, the versioned object store's pure core (#85). It implements
   `docs/vstore-format.md` v1 over a `BlockDevice` trait (`RamDevice` for tests and host tools):
   strict canonical codecs for pointers, blobs, chunk lists, trees, commits, refs and superblocks;

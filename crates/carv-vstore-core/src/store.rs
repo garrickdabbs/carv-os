@@ -794,6 +794,12 @@ impl<D: BlockDevice> Store<D> {
         }
     }
 
+    /// Where the next allocation search starts (tests use it to see the allocator wrap).
+    #[cfg(test)]
+    pub(crate) fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
     /// Next-fit: the first run of `n` free blocks at or after the cursor, wrapping once.
     fn allocate(&mut self, n: u64) -> Option<u64> {
         let total = self.sb.total_blocks;
