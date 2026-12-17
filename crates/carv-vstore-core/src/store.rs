@@ -849,6 +849,18 @@ impl<D: BlockDevice> Store<D> {
         n
     }
 
+    /// Marks every free block used except every `gap`-th one, so that a test sees a full volume
+    /// whose free space is single-block holes. Nothing is written.
+    #[cfg(test)]
+    pub(crate) fn fragment(&mut self, gap: u64) {
+        for b in 1..self.sb.total_blocks {
+            if !self.is_used(b) && b % gap != 0 {
+                self.set_used(b, true);
+            }
+        }
+        self.reserve_at = None;
+    }
+
     /// Where the next allocation search starts (tests use it to see the allocator wrap).
     #[cfg(test)]
     pub(crate) fn cursor(&self) -> u64 {

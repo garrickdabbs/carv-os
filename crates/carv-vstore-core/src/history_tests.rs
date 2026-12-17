@@ -928,3 +928,44 @@ fn writes_and_policy_changes_go_on_when_gc_frees_only_small_holes() {
     assert_eq!(s.free_blocks(), free);
     assert_eq!(s.read_file("f39").unwrap(), b"small");
 }
+
+#[test]
+fn gc_without_room_reports_no_space_and_changes_nothing() {
+    let mut s = fresh(2048);
+    s.set_retention(0, 1, T0).unwrap();
+    // 64 snapshots with the longest names on every other commit: the snapshots alone need a
+    // `Refs` of several blocks, and each of their commits a graft once the others go.
+    for i in 0..2 * format::MAX_SNAPSHOTS as i64 {
+        let id = write(&mut s, T0 + i * 60, "f", &data(100, i as u8));
+        if i % 2 == 0 {
+            s.snapshot(&format!("{i:064}"), Some(&id), T0 + i * 60)
+                .unwrap();
+        }
+    }
+    // Free space only in one-block holes.
+    s.fragment(2);
+    let (head, refs, free) = (s.head(), s.refs().clone(), s.free_blocks());
+    assert_eq!(s.gc(T0 + 10 * DAY), Err(Error::NoSpace));
+    assert_eq!((s.head(), s.refs(), s.free_blocks()), (head, &refs, free));
+    let s = reopen(s);
+    assert_eq!((s.head(), s.refs()), (head, &refs));
+}
+
+#[test]
+fn a_second_gc_at_the_same_time_keeps_what_the_first_kept() {
+    let mut s = fresh(770);
+    s.set_retention(0, 0, T0).unwrap();
+    let mut i = 0;
+    loop {
+        let t = T0 + (i / 2) * DAY + (i % 2) * 3600;
+        match s.begin(t).unwrap().commit(&by("tick")) {
+            Ok(_) => i += 1,
+            Err(Error::NoSpace) => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    let now = T0 + (i / 2 + 1) * DAY;
+    let first = s.gc(now).unwrap();
+    let second = s.gc(now).unwrap();
+    assert_eq!((second.kept, second.dropped), (first.kept, 0));
+}

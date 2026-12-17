@@ -338,33 +338,50 @@ impl<D: BlockDevice> Store<D> {
         // one after that the run this `Refs` frees). If the policy keeps too much, the oldest
         // kept commits go first, the daily tier before the keep-all window, and no more than
         // needed; the head and the snapshots alone always fit in an object (format §12).
-        let no_snapshots = Refs {
+        let base = Refs {
             snapshots: Vec::new(),
             grafts: Vec::new(),
             ..refs.clone()
-        };
-        let base = no_snapshots.encode().len();
+        }
+        .encode()
+        .len();
+        let entries = Refs {
+            grafts: Vec::new(),
+            ..refs.clone()
+        }
+        .encode()
+        .len()
+            - base;
+        // The object budget: one object, with room for the larger of the snapshots there are
+        // and all MAX_SNAPSHOTS at their largest.
+        let object_max = MAX_PAYLOAD
+            .saturating_sub(base + entries.max(MAX_SNAPSHOTS * SNAPSHOT_ROOM))
+            / GRAFT_BYTES;
+        let keep = thin_to_fit(&graph, keep, &thin, object_max);
+        refs.grafts = grafts(&graph, &keep);
+        if refs.grafts == self.refs.grafts {
+            // Nothing to drop and nothing to write, so the space budget does not apply.
+            return Ok(GcStats {
+                kept: graph.len(),
+                dropped: 0,
+                freed_blocks: 0,
+            });
+        }
+        // The space budget, on a nearly full volume whose free space is in short runs.
         let room = self
             .longest_run(2 * MAX_OBJECT_BLOCKS)
             .map_or(0, |(_, len)| len);
-        let (cap, snapshot_room) = if room >= 2 * MAX_OBJECT_BLOCKS {
-            (MAX_PAYLOAD, MAX_SNAPSHOTS * SNAPSHOT_ROOM)
-        } else {
-            let entries = Refs {
-                grafts: Vec::new(),
-                ..refs.clone()
-            }
-            .encode()
-            .len()
-                - base;
-            ((room / 2).max(1) as usize * BLOCK_SIZE, entries)
-        };
-        let max_grafts = cap.saturating_sub(snapshot_room + base) / GRAFT_BYTES;
-        let keep = thin_to_fit(&graph, keep, &thin, max_grafts);
-        refs.grafts = grafts(&graph, &keep);
+        let mut max_grafts = object_max;
+        let mut keep = keep;
+        if room < 2 * MAX_OBJECT_BLOCKS {
+            let space = (room / 2).max(1) as usize * BLOCK_SIZE;
+            max_grafts = max_grafts.min(space.saturating_sub(base + entries) / GRAFT_BYTES);
+            keep = thin_to_fit(&graph, keep, &thin, max_grafts);
+            refs.grafts = grafts(&graph, &keep);
+        }
         if refs.grafts.len() > max_grafts || refs.encode().len() > MAX_PAYLOAD {
-            // Only a volume that is both nearly full and fragmented gets here: GC cannot write
-            // the `Refs` that would free space.
+            // The head and the snapshots alone need more: on a nearly full, fragmented volume
+            // GC cannot write the `Refs` that would free space.
             return Err(Error::NoSpace);
         }
         let kept = keep.iter().filter(|k| **k).count();
