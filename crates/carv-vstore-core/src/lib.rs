@@ -1,6 +1,8 @@
 //! The versioned object store's core (P5.2), pure and host-tested: the on-disk format v1 of
 //! `docs/vstore-format.md` (ADR-0007) over a [`BlockDevice`], with copy-on-write commits through
-//! A/B superblocks, BLAKE3 object IDs with deduplication, mkfs, open and path operations.
+//! A/B superblocks, BLAKE3 object IDs with deduplication, mkfs, open and path operations, and
+//! the history API (P5.4): `log`, reads at any retained commit, undo and restore as forward
+//! commits, snapshots and GC with the retention policy.
 //!
 //! ```
 //! use carv_vstore_core::{CommitMeta, MkfsOptions, RamDevice, Store};
@@ -29,16 +31,20 @@ pub mod crash;
 mod device;
 mod error;
 pub mod format;
+mod history;
 mod path;
 mod store;
 
 pub use device::{Block, BlockDevice, RamDevice};
 pub use error::{DeviceError, Error, Result};
 pub use format::{BLOCK_SIZE, EntryKind, Id, Kind, MAX_FILE_SIZE, MAX_PATH_DEPTH, Pointer};
+pub use history::{GcStats, LogEntry};
 pub use path::parse as parse_path;
 pub use store::{CommitMeta, DirEntry, Metadata, MkfsOptions, Store, Transaction};
 
 #[cfg(test)]
 mod crash_tests;
+#[cfg(test)]
+mod history_tests;
 #[cfg(test)]
 mod tests;

@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use crate::device::BlockDevice;
 use crate::error::{Error, Result};
 use crate::format::{
-    ChunkList, Entry, EntryKind, Kind, MAX_PATH_DEPTH, MAX_PAYLOAD, Pointer, Tree,
+    ChunkList, Entry, EntryKind, Id, Kind, MAX_PATH_DEPTH, MAX_PAYLOAD, Pointer, Tree,
     file_pointer_shape, valid_name,
 };
 use crate::store::{DirEntry, Metadata, Store, Transaction};
@@ -405,6 +405,52 @@ impl<D: BlockDevice> Transaction<'_, D> {
             open => open,
         };
         descend(self.store, &mut self.root, dst_parent)?.insert(dst_name, child, time);
+        Ok(())
+    }
+
+    /// Puts `path` back to what it was in the retained commit `commit` (P5.4): the file or
+    /// whole directory tree as it was then, or no entry if it did not exist then. The root
+    /// (`""` or `"/"`) restores the entire volume. The path's parent must exist now. Nothing is
+    /// copied: the entry points at the old objects, which history keeps anyway.
+    pub fn restore(&mut self, path: &str, commit: &Id) -> Result<()> {
+        let comps = parse(path)?;
+        let time = self.time;
+        let (_, c) = self.store.commit(commit)?;
+        if comps.is_empty() {
+            self.root = Dir::load(self.store, &c.root, time)?;
+            return Ok(());
+        }
+        let old = match self.store.lookup_in_tree(&c.root, &comps) {
+            Ok(e) => Some(e),
+            Err(Error::NotFound | Error::NotADirectory) => None,
+            Err(e) => return Err(e),
+        };
+        let (parent, name) = split_last(&comps)?;
+        let dir = descend(self.store, &mut self.root, parent)?;
+        match old {
+            None => {
+                dir.take(name, time);
+            }
+            Some(e) => {
+                dir.fits(dir.entries.contains_key(name).then_some(name), name)?;
+                dir.insert(name, Child::Clean(e), time);
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes `path` with everything below it; the root becomes empty. History keeps the old
+    /// contents, so this is what undoing the creation of a directory does.
+    pub(crate) fn remove_tree(&mut self, path: &str) -> Result<()> {
+        let comps = parse(path)?;
+        let time = self.time;
+        let Some((name, parent)) = comps.split_last() else {
+            self.root = Dir::empty(time);
+            return Ok(());
+        };
+        descend(self.store, &mut self.root, parent)?
+            .take(name, time)
+            .ok_or(Error::NotFound)?;
         Ok(())
     }
 

@@ -29,6 +29,17 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P5.4: history API for `carv-vstore-core` (#87). `Store::commit` resolves a retained commit by
+  ID; `log(path, limit)` lists the commits that changed a path with their provenance;
+  `read_at`, `stat_at` and `list_at` read any retained commit; `commit_before(time)` finds the
+  state at a time; `undo(path)` and `Transaction::restore(path, commit)` put a file, a directory
+  tree or the whole volume back as a new forward commit, sharing the old objects. Snapshots
+  (`snapshot`, `delete_snapshot`) and the retention policy (`set_retention`) are superblock-only
+  `Refs` updates, and `gc(now)` keeps the head, the snapshots, every commit younger than
+  `keep_all_secs` and the newest commit of each UTC day within `keep_daily_secs`, grafts the
+  kept commits over the dropped ones and recomputes free space from the new reachable set. 14
+  host tests, among them a proptest that overwrites all freed space after random commits, undos,
+  snapshots and GCs and then reads back every retained commit, and a crash at every point of a GC.
 - P5.3: crash consistency for `carv-vstore-core` (#86). `crash::CrashDevice` loses power after a
   chosen number of writes and flushes; the image a reboot finds keeps every flushed write plus
   any subset of the unflushed ones, in any order and torn by sector, and each flush applies its

@@ -232,7 +232,8 @@ crates/          pure, host-testable libraries: carv-frames (bitmap frame alloca
                    shared by the kernel and drivers, P4.1), carv-virtio (virtio-drivers HAL for
                    user-space drivers, P4.1), carv-rtc (CMOS clock decoding and calendar
                    arithmetic, P4.4), carv-vstore-core (versioned object store format v1:
-                   copy-on-write commits, dedup, mkfs/open, path operations, P5.2)
+                   copy-on-write commits, dedup, mkfs/open, path operations, P5.2; history:
+                   log, read at a commit, undo/restore, snapshots, retention GC, P5.4)
 services/svcmgr/ service manager: starts services from the initrd, records hashes, restarts (P3.3)
 services/cons/   console service: COM1 output per client, serial input line discipline (P3.4)
 services/blkd/   block device service: virtio-blk, sector read/write over shared frames (P4.1)

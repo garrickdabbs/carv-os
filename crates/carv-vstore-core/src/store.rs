@@ -58,34 +58,34 @@ pub struct DirEntry {
 
 /// A dedup index entry.
 #[derive(Clone, Copy)]
-struct Indexed {
-    ptr: Pointer,
+pub(crate) struct Indexed {
+    pub(crate) ptr: Pointer,
     /// Whether this copy's bytes were verified (or written) by this store. The open walk never
     /// reads blobs, so a blob is verified on its first dedup hit.
-    verified: bool,
+    pub(crate) verified: bool,
     /// BLAKE3 of the payload as stored, block numbers included. IDs leave block numbers out, so
     /// a list or tree with the same ID may still point at other copies of its children (a blob
     /// rewritten because the old copy was damaged); only an identical encoding is shared.
-    stored: [u8; 32],
+    pub(crate) stored: [u8; 32],
 }
 
 /// An open volume.
 pub struct Store<D: BlockDevice> {
     pub(crate) dev: D,
-    sb: Superblock,
-    refs: Refs,
-    head_commit: Commit,
+    pub(crate) sb: Superblock,
+    pub(crate) refs: Refs,
+    pub(crate) head_commit: Commit,
     /// One bit per block: set when a reachable (or pending) object or a superblock uses it.
     used: Vec<u64>,
-    cursor: u64,
+    pub(crate) cursor: u64,
     /// ID → (pointer, whether its bytes were verified or written by this store). The open walk
     /// never reads blobs, so a blob is verified on its first dedup hit.
-    index: BTreeMap<Id, Indexed>,
+    pub(crate) index: BTreeMap<Id, Indexed>,
     /// Released blocks whose writes may still be in flight: kept in use until the next
     /// successful flush, so that a late write can never land on a block reused since.
     quarantine: Vec<Pointer>,
     degraded: bool,
-    poisoned: bool,
+    pub(crate) poisoned: bool,
 }
 
 impl<D: BlockDevice> Store<D> {
@@ -230,7 +230,7 @@ impl<D: BlockDevice> Store<D> {
     }
 
     /// Rebuilds the free map and the dedup index from the reachable set (format §9).
-    fn walk(&mut self) -> Result<()> {
+    pub(crate) fn walk(&mut self) -> Result<()> {
         self.reset_space();
         // Each pointer with the file size a tree entry gives it, for chunk lists.
         let mut stack: Vec<(Pointer, Option<u64>)> =
@@ -635,7 +635,7 @@ impl<D: BlockDevice> Store<D> {
     }
 
     /// Drops objects from the dedup index and quarantines their blocks.
-    fn forget(&mut self, ptrs: &[Pointer]) {
+    pub(crate) fn forget(&mut self, ptrs: &[Pointer]) {
         for p in ptrs {
             if self.index.get(&p.id).map(|e| e.ptr) == Some(*p) {
                 self.index.remove(&p.id);
@@ -702,17 +702,31 @@ impl<D: BlockDevice> Store<D> {
         let own_blocks = (commit.encode().len() as u64).div_ceil(BLOCK_SIZE as u64);
         let written: u64 = pending.iter().map(Pointer::blocks).sum();
         commit.new_bytes = (written + own_blocks) * BLOCK_SIZE as u64;
-        let sequence = self
-            .sb
+        self.next_sequence()?;
+        let head = self.write_object(&commit, pending)?;
+        let refs = self.sb.refs;
+        self.publish(head, refs, time)?;
+        self.head_commit = commit;
+        Ok(head)
+    }
+
+    fn next_sequence(&self) -> Result<u64> {
+        self.sb
             .sequence
             .checked_add(1)
-            .ok_or(Error::Corrupt("superblock sequence exhausted"))?;
-        let head = self.write_object(&commit, pending)?;
+            .ok_or(Error::Corrupt("superblock sequence exhausted"))
+    }
+
+    /// Steps 2–4 of format §8: flushes the objects written so far, then writes and flushes the
+    /// next superblock naming `head` and `refs`.
+    pub(crate) fn publish(&mut self, head: Pointer, refs: Pointer, time: i64) -> Result<()> {
+        let sequence = self.next_sequence()?;
         self.dev.flush()?;
         self.drain_quarantine();
         let sb = Superblock {
             sequence,
             head,
+            refs,
             time,
             ..self.sb.clone()
         };
@@ -725,8 +739,7 @@ impl<D: BlockDevice> Store<D> {
         self.dev.flush()?;
         self.poisoned = false;
         self.sb = sb;
-        self.head_commit = commit;
-        Ok(head)
+        Ok(())
     }
 
     /// The pending objects reachable from `root`; only pending trees and lists are read, since
@@ -829,7 +842,7 @@ impl<D: BlockDevice> Store<D> {
     }
 }
 
-fn meta(e: &Entry) -> Metadata {
+pub(crate) fn meta(e: &Entry) -> Metadata {
     Metadata {
         kind: e.kind,
         size: e.size,
