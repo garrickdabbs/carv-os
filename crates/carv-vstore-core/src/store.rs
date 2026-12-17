@@ -58,8 +58,11 @@ pub struct DirEntry {
 
 /// Free blocks ordinary writes leave alone, so that GC (and deleting a snapshot) can always
 /// write the new `Refs` object that frees space, even on a volume that writes filled up. It is
-/// one contiguous run, as long as the largest object, so any `Refs` fits in it however
-/// fragmented the rest of the volume is.
+/// kept as one contiguous run, as long as the largest object, so any `Refs` fits in it however
+/// fragmented the rest of the volume is. If GC frees space only in shorter holes, the longest
+/// free run is kept instead; a `Refs` update that does not grow it then always fits, because
+/// the `Refs` it replaced leaves a run of its own size. Ordinary writes also leave this many
+/// blocks free in all.
 pub(crate) const GC_RESERVE: u64 = 16;
 
 /// A dedup index entry.
@@ -87,8 +90,8 @@ pub struct Store<D: BlockDevice> {
     used_count: u64,
     /// Whether allocations may take the [`GC_RESERVE`] (only the refs updates that free space).
     pub(crate) use_reserve: bool,
-    /// Where the reserve's contiguous run starts, once one has been picked.
-    reserve_at: Option<u64>,
+    /// The reserve's contiguous run (start, length), once one has been picked.
+    reserve_at: Option<(u64, u64)>,
     pub(crate) cursor: u64,
     /// ID → (pointer, whether its bytes were verified or written by this store). The open walk
     /// never reads blobs, so a blob is verified on its first dedup hit.
@@ -861,33 +864,59 @@ impl<D: BlockDevice> Store<D> {
         if self.free_blocks() < n + reserve {
             return None;
         }
-        // The reserve is one contiguous run, so fragmentation cannot eat it: ordinary writes
-        // keep out of it, and a refs update that used it gives it up to be found again.
-        let avoid = if self.use_reserve {
-            self.reserve_at = None;
-            None
-        } else {
-            let window = match self.reserve_at {
-                Some(r) if (r..r + GC_RESERVE).all(|b| !self.is_used(b)) => r,
-                _ => self.find_run(1, total, GC_RESERVE, None)?,
-            };
-            self.reserve_at = Some(window);
-            Some(window)
+        // The reserve is a contiguous run, so fragmentation cannot eat it: ordinary writes keep
+        // out of it. It is a run of GC_RESERVE blocks, or the longest free run when GC freed
+        // only shorter holes. A refs update keeps out of it too when it can; if it had to use
+        // it, the next write picks a new one, and the old `Refs` it replaced is a free run of
+        // its own size by then, so an update that does not grow `Refs` always fits again.
+        let window = match self.reserve_at {
+            Some((r, len)) if (r..r + len).all(|b| !self.is_used(b)) => Some((r, len)),
+            _ => self.longest_run(GC_RESERVE),
         };
+        self.reserve_at = window;
         let start = self.cursor.clamp(1, total);
-        let found = self
-            .find_run(start, total, n, avoid)
-            .or_else(|| self.find_run(1, start.saturating_add(n - 1).min(total), n, avoid))?;
+        let search = |s: &Self, avoid: Option<(u64, u64)>| {
+            s.find_run(start, total, n, avoid)
+                .or_else(|| s.find_run(1, start.saturating_add(n - 1).min(total), n, avoid))
+        };
+        let found = match search(self, window) {
+            Some(b) => b,
+            None if self.use_reserve => {
+                self.reserve_at = None;
+                search(self, None)?
+            }
+            None => return None,
+        };
         self.cursor = found + n;
         Some(found)
     }
 
+    /// The first free run of `cap` blocks, or else the longest one: (start, length).
+    pub(crate) fn longest_run(&self, cap: u64) -> Option<(u64, u64)> {
+        let mut best: Option<(u64, u64)> = None;
+        let mut run = 0;
+        for b in 1..self.sb.total_blocks {
+            if self.is_used(b) {
+                run = 0;
+                continue;
+            }
+            run += 1;
+            if best.is_none_or(|(_, len)| run > len) {
+                best = Some((b + 1 - run, run));
+                if run == cap {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
     /// The first run of `n` free blocks in `from..to`, outside the reserve window `avoid`.
-    fn find_run(&self, from: u64, to: u64, n: u64, avoid: Option<u64>) -> Option<u64> {
+    fn find_run(&self, from: u64, to: u64, n: u64, avoid: Option<(u64, u64)>) -> Option<u64> {
         let mut run = 0;
         let mut b = from;
         while b < to {
-            if self.is_used(b) || avoid.is_some_and(|r| (r..r + GC_RESERVE).contains(&b)) {
+            if self.is_used(b) || avoid.is_some_and(|(r, len)| (r..r + len).contains(&b)) {
                 run = 0;
             } else {
                 run += 1;

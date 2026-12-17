@@ -1,6 +1,7 @@
 # vstore on-disk format, version 1
 
-- **Status:** Accepted (P5.1, #84, PR #182); decided by [ADR-0007](adr/0007-vstore-on-disk-format-v1.md)
+- **Status:** Accepted (P5.1, #84, PR #182); decided by [ADR-0007](adr/0007-vstore-on-disk-format-v1.md);
+  writer rules for GC, snapshots and space in [ADR-0008](adr/0008-vstore-v1-gc-and-allocation-rules.md)
 - **Implemented by:** `crates/carv-vstore-core` (P5.2–P5.4), the `vstore` service (P5.5) and
   `cargo xtask` mkfs (P5.6)
 - **Design source:** [PLAN §3.3 B](PLAN.md#b-versioned-object-store-vstore)
@@ -261,7 +262,8 @@ the write fail with "no space". Ordinary writes **SHOULD** leave a small reserve
 (one contiguous run of 16 in `carv-vstore-core`, as long as the largest object, so
 fragmentation cannot eat it) that only `Refs` updates which free space or do not grow (GC,
 deleting a snapshot, a new retention policy) may use, so a volume that filled up can still be
-given a shorter policy and collected.
+given a shorter policy and collected; when GC freed only shorter holes, the longest free run
+serves instead (ADR-0008).
 
 **GC** never deletes anything directly. It computes the commits to keep, at a time `now` that the
 caller passes:
@@ -275,11 +277,12 @@ It then writes a new `Refs` whose grafts link each kept commit to the next older
 effective chain (or end history there), drops grafts for commits no longer kept, and commits that
 through §8 as a superblock-only update (no new commit object). That `Refs` must fit in one object
 (§12) with room for all 64 snapshot entries at their largest (121 bytes each; a snapshot names
-a retained commit, whose graft is already there), so
-taking, renaming or recreating a snapshot never fails for size. If the policy keeps more than
-that allows, GC gives up kept commits oldest first, the daily tier before the keep-all window,
-and no more of them than needed; the head and the
-snapshots alone always fit, since a volume holds at most 64 snapshots. The dropped commits, and every
+a retained commit, whose graft is already there), so taking, renaming or recreating a snapshot
+never fails for size; on a nearly full, fragmented volume it must also fit in half of the
+longest free run. If the policy keeps more than that allows, GC gives up kept commits oldest
+first, the daily tier before the keep-all window, and no more of them than needed; the head and
+the snapshots alone always fit, since a volume holds at most 64 snapshots (ADR-0008). The
+dropped commits, and every
 object only they reached, fall out of the reachable set and are free from then on. Because free
 space is defined *by* reachability, GC cannot free a reachable object.
 

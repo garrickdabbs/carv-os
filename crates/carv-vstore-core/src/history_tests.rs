@@ -895,3 +895,36 @@ fn gc_runs_on_a_full_and_fragmented_volume() {
     let s = reopen(s);
     assert_eq!(s.free_blocks(), free);
 }
+
+#[test]
+fn writes_and_policy_changes_go_on_when_gc_frees_only_small_holes() {
+    let mut s = fresh(1221);
+    s.set_retention(0, 0, T0).unwrap();
+    // Two empty commits a day until the volume is full; GC keeping one a day then frees every
+    // other block, so no run of 16 free blocks is left anywhere.
+    let mut i = 0;
+    loop {
+        let t = T0 + (i / 2) * DAY + (i % 2) * 3600;
+        match s.begin(t).unwrap().commit(&by("tick")) {
+            Ok(_) => i += 1,
+            Err(Error::NoSpace) => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    let now = T0 + (i / 2 + 1) * DAY;
+    let stats = s.gc(now).unwrap();
+    assert!(stats.freed_blocks > 300, "{stats:?}");
+    // Small writes use the holes; the policy can still change and GC can run again.
+    // (Objects of one block only: the holes are single blocks, and v1 never moves live data
+    // to merge them, ADR-0007.)
+    for k in 0..40 {
+        write(&mut s, now + k, &format!("f{k}"), b"small");
+    }
+    s.set_retention(0, 1, now + 200).unwrap();
+    let again = s.gc(now + 200).unwrap();
+    assert!(again.dropped > 0);
+    let free = s.free_blocks();
+    let mut s = reopen(s);
+    assert_eq!(s.free_blocks(), free);
+    assert_eq!(s.read_file("f39").unwrap(), b"small");
+}

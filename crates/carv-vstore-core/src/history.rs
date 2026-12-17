@@ -14,8 +14,8 @@ use alloc::vec::Vec;
 use crate::device::BlockDevice;
 use crate::error::{Error, Result};
 use crate::format::{
-    Commit, Entry, EntryKind, Graft, Id, Kind, MAX_PAYLOAD, MAX_SNAPSHOT_NAME, MAX_SNAPSHOTS,
-    Object, POINTER_BYTES, Pointer, Refs, Snapshot, valid_name,
+    BLOCK_SIZE, Commit, Entry, EntryKind, Graft, Id, Kind, MAX_PAYLOAD, MAX_SNAPSHOT_NAME,
+    MAX_SNAPSHOTS, Object, POINTER_BYTES, Pointer, Refs, Snapshot, valid_name,
 };
 use crate::path;
 use crate::store::{CommitMeta, DirEntry, Metadata, Store, meta};
@@ -27,6 +27,9 @@ const DAY: i64 = 86_400;
 /// pointer, the time. A snapshot needs no graft room of its own: it names a retained commit,
 /// whose graft, if it has one, `Refs` already holds.
 const SNAPSHOT_ROOM: usize = 1 + MAX_SNAPSHOT_NAME + POINTER_BYTES + 8;
+
+/// Blocks of the largest object.
+const MAX_OBJECT_BLOCKS: u64 = (MAX_PAYLOAD / BLOCK_SIZE) as u64;
 
 /// Bytes of one graft in `Refs`: the commit ID and the parent pointer.
 const GRAFT_BYTES: usize = 32 + POINTER_BYTES;
@@ -329,21 +332,40 @@ impl<D: BlockDevice> Store<D> {
         let (keep, thin) = retained(&graph, &self.refs, self.sb.head, now);
         let mut refs = self.refs.clone();
         // `Refs` must fit in one object with room for all MAX_SNAPSHOTS snapshot entries at
-        // their largest, so taking, renaming or recreating one never fails for size. If the policy keeps too much for that, the oldest kept commits go first, the
-        // daily tier before the keep-all window, and no more than needed; the head and the
-        // snapshots alone always fit (format §12).
-        let base = Refs {
+        // their largest, so taking, renaming or recreating one never fails for size. On a
+        // nearly full volume whose free space is in short runs, it must also fit in half of the
+        // longest run, so that the next update of the same size finds the other half (and the
+        // one after that the run this `Refs` frees). If the policy keeps too much, the oldest
+        // kept commits go first, the daily tier before the keep-all window, and no more than
+        // needed; the head and the snapshots alone always fit in an object (format §12).
+        let no_snapshots = Refs {
             snapshots: Vec::new(),
             grafts: Vec::new(),
             ..refs.clone()
-        }
-        .encode()
-        .len();
-        let max_grafts = (MAX_PAYLOAD - MAX_SNAPSHOTS * SNAPSHOT_ROOM - base) / GRAFT_BYTES;
+        };
+        let base = no_snapshots.encode().len();
+        let room = self
+            .longest_run(2 * MAX_OBJECT_BLOCKS)
+            .map_or(0, |(_, len)| len);
+        let (cap, snapshot_room) = if room >= 2 * MAX_OBJECT_BLOCKS {
+            (MAX_PAYLOAD, MAX_SNAPSHOTS * SNAPSHOT_ROOM)
+        } else {
+            let entries = Refs {
+                grafts: Vec::new(),
+                ..refs.clone()
+            }
+            .encode()
+            .len()
+                - base;
+            ((room / 2).max(1) as usize * BLOCK_SIZE, entries)
+        };
+        let max_grafts = cap.saturating_sub(snapshot_room + base) / GRAFT_BYTES;
         let keep = thin_to_fit(&graph, keep, &thin, max_grafts);
         refs.grafts = grafts(&graph, &keep);
         if refs.grafts.len() > max_grafts || refs.encode().len() > MAX_PAYLOAD {
-            return Err(Error::DirectoryFull);
+            // Only a volume that is both nearly full and fragmented gets here: GC cannot write
+            // the `Refs` that would free space.
+            return Err(Error::NoSpace);
         }
         let kept = keep.iter().filter(|k| **k).count();
         let mut stats = GcStats {
