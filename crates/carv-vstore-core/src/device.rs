@@ -11,7 +11,9 @@ pub type Block = [u8; BLOCK_SIZE];
 
 /// A device of 4096-byte blocks (format §3).
 ///
-/// Writes that are not yet flushed may be lost, reordered or torn; [`flush`](Self::flush) makes
+/// A read returns the latest data written to the block, flushed or not (read-after-write
+/// visibility): a device that queues writes serves reads from its queued view. Writes that are
+/// not yet flushed may be lost, reordered or torn *by a crash*; [`flush`](Self::flush) makes
 /// every earlier write durable. The store's crash safety rests on exactly that contract.
 pub trait BlockDevice {
     /// Number of blocks on the device.

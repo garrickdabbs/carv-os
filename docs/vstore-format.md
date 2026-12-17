@@ -43,9 +43,12 @@ P4.1) block `b` is sectors `8b … 8b+7`, which is exactly one `blkd` buffer per
 
 A volume has at least 512 blocks (2 MiB). The default `data.img` (64 MiB) has 16 384.
 
-The device needs two operations besides read and write: **flush**, after which every write issued
-before it is durable, and nothing more. Writes that are not yet flushed may be lost, reordered or
-torn at sector granularity; §8 is built on exactly that assumption.
+Besides read and write the device needs one more operation, **flush**, after which every write
+issued before it is durable. A read returns the latest data written to the block, flushed or not.
+A crash may lose, reorder or tear (at sector granularity) the writes that were not yet flushed;
+§8 is built on exactly that assumption. Whoever takes over a device flushes it before reusing a
+block, so that a write the previous owner left in flight cannot land on new data (mkfs and open
+both start with a flush).
 
 ## 4. Object pointers
 

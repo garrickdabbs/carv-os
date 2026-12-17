@@ -95,6 +95,9 @@ impl<D: BlockDevice> Store<D> {
         if total < MIN_BLOCKS {
             return Err(Error::DeviceTooSmall);
         }
+        // Writes a previous owner left in flight must not land on the new objects.
+        let mut dev = dev;
+        dev.flush()?;
         let placeholder = Pointer {
             id: Id([0; 32]),
             block: 0,
@@ -326,7 +329,17 @@ impl<D: BlockDevice> Store<D> {
         self.sb.total_blocks - self.used_blocks()
     }
 
-    /// Gives the device back, flushed so that no write of this store is still in flight.
+    /// Flushes the device and frees blocks that were only waiting for one.
+    pub fn flush(&mut self) -> Result<()> {
+        self.dev.flush()?;
+        self.drain_quarantine();
+        Ok(())
+    }
+
+    /// Gives the device back after trying to flush it. If that flush fails, writes of this store
+    /// may still be in flight, and the next owner must flush successfully before reusing any
+    /// block ([`Store::open`] and [`Store::mkfs`] do). Call [`flush`](Self::flush) first to
+    /// find out.
     pub fn into_device(mut self) -> D {
         let _ = self.dev.flush();
         self.dev

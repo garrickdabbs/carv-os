@@ -866,3 +866,28 @@ fn repaired_chunks_reach_new_chunk_lists() {
     let store = reopen(store);
     assert!(!store.degraded());
 }
+
+#[test]
+fn mkfs_needs_a_working_flush() {
+    let mut dev = FlakyFlush::new(1024);
+    dev.fail_flush = true;
+    assert_eq!(
+        Store::mkfs(dev, MkfsOptions::default()).err(),
+        Some(Error::Device(DeviceError::Io))
+    );
+}
+
+#[test]
+fn flush_reports_failure_and_drains() {
+    let mut store = Store::mkfs(FlakyFlush::new(1024), MkfsOptions::default()).unwrap();
+    let used = store.used_blocks();
+    store.dev.fail_flush = true;
+    let mut tx = store.begin(T0).unwrap();
+    tx.write_file("f", b"x").unwrap();
+    tx.abort();
+    assert_eq!(store.flush(), Err(Error::Device(DeviceError::Io)));
+    assert_eq!(store.used_blocks(), used + 1);
+    store.dev.fail_flush = false;
+    store.flush().unwrap();
+    assert_eq!(store.used_blocks(), used);
+}
