@@ -29,6 +29,14 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P5.2: `carv-vstore-core`, the versioned object store's pure core (#85). It implements
+  `docs/vstore-format.md` v1 over a `BlockDevice` trait (`RamDevice` for tests and host tools):
+  strict canonical codecs for pointers, blobs, chunk lists, trees, commits, refs and superblocks;
+  `mkfs`; `open` with A/B superblock selection and fallback; a reachability walk that rebuilds the
+  free map and the dedup index; next-fit allocation; and transactions (write, read, list, stat,
+  mkdir, remove, rename) committed through the superblocks, with blocks released on abort.
+  The spec's default retention is now every commit for 7 days, then one per day until 90 days
+  (was: daily forever), and walks deduplicate by pointer rather than by ID.
 - P5.1: `docs/vstore-format.md`, the versioned object store's on-disk format v1, and ADR-0007
   (proposed) (#84). Copy-on-write objects (64 KiB blobs, chunk lists, trees, commits with
   provenance, refs) on 4 KiB blocks; BLAKE3 IDs over content with locations carried in 48-byte

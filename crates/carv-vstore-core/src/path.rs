@@ -1,0 +1,356 @@
+//! Paths and the in-memory directory tree of a transaction: create, read, list, rename and
+//! delete. Directories a transaction touches are decoded into a [`Dir`]; untouched ones stay
+//! as pointers. At commit the touched directories are written bottom-up, and unchanged ones
+//! deduplicate to the trees they came from.
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::device::BlockDevice;
+use crate::error::{Error, Result};
+use crate::format::{
+    Entry, EntryKind, MAX_PATH_DEPTH, MAX_PAYLOAD, Pointer, Tree, file_pointer_shape, valid_name,
+};
+use crate::store::{DirEntry, Metadata, Store, Transaction};
+
+/// Splits a path into names. A leading `/` is allowed; `""` and `"/"` name the root. Empty
+/// components, `.` and `..` are refused: paths only ever lead downwards (format §6.2).
+pub fn parse(path: &str) -> Result<Vec<&str>> {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    if path.is_empty() {
+        return Ok(Vec::new());
+    }
+    let comps: Vec<&str> = path.split('/').collect();
+    if comps.len() > MAX_PATH_DEPTH {
+        return Err(Error::PathTooDeep);
+    }
+    if !comps.iter().all(|c| valid_name(c)) {
+        return Err(Error::InvalidName);
+    }
+    Ok(comps)
+}
+
+/// An entry of a [`Dir`]: as stored, or opened for change.
+pub(crate) enum Child {
+    Clean(Entry),
+    Open(Box<Dir>),
+}
+
+/// A directory a transaction has opened.
+pub(crate) struct Dir {
+    entries: BTreeMap<String, Child>,
+    mtime: i64,
+    /// Encoded tree size, kept under [`MAX_PAYLOAD`].
+    size: usize,
+}
+
+const TREE_HEADER: usize = 4;
+
+impl Dir {
+    fn empty(mtime: i64) -> Dir {
+        Dir {
+            entries: BTreeMap::new(),
+            mtime,
+            size: TREE_HEADER,
+        }
+    }
+
+    pub(crate) fn load<D: BlockDevice>(
+        store: &mut Store<D>,
+        tree: &Pointer,
+        mtime: i64,
+    ) -> Result<Dir> {
+        let t: Tree = store.read_object(tree)?;
+        let mut d = Dir::empty(mtime);
+        for e in t.entries {
+            d.size += Entry::encoded_len(&e.name);
+            d.entries.insert(e.name.clone(), Child::Clean(e));
+        }
+        Ok(d)
+    }
+
+    /// Checks that replacing `old` (if any) with `new` keeps the tree within one object.
+    fn fits(&self, remove: Option<&str>, add: &str) -> Result<()> {
+        let size = self.size - remove.map_or(0, Entry::encoded_len) + Entry::encoded_len(add);
+        if size > MAX_PAYLOAD {
+            return Err(Error::DirectoryFull);
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, name: &str, child: Child, time: i64) {
+        if self.entries.insert(String::from(name), child).is_none() {
+            self.size += Entry::encoded_len(name);
+        }
+        self.mtime = time;
+    }
+
+    fn take(&mut self, name: &str, time: i64) -> Option<Child> {
+        let c = self.entries.remove(name)?;
+        self.size -= Entry::encoded_len(name);
+        self.mtime = time;
+        Some(c)
+    }
+}
+
+impl Child {
+    fn kind(&self) -> EntryKind {
+        match self {
+            Child::Clean(e) => e.kind,
+            Child::Open(_) => EntryKind::Dir,
+        }
+    }
+
+    fn meta(&self) -> Metadata {
+        match self {
+            Child::Clean(e) => Metadata {
+                kind: e.kind,
+                size: e.size,
+                mtime: e.mtime,
+            },
+            Child::Open(d) => Metadata {
+                kind: EntryKind::Dir,
+                size: 0,
+                mtime: d.mtime,
+            },
+        }
+    }
+}
+
+/// Opens the directory `comps` names below `dir` for change.
+fn descend<'a, D: BlockDevice>(
+    store: &mut Store<D>,
+    dir: &'a mut Dir,
+    comps: &[&str],
+) -> Result<&'a mut Dir> {
+    let Some((first, rest)) = comps.split_first() else {
+        return Ok(dir);
+    };
+    let child = dir.entries.get_mut(*first).ok_or(Error::NotFound)?;
+    if let Child::Clean(e) = child {
+        if e.kind != EntryKind::Dir {
+            return Err(Error::NotADirectory);
+        }
+        let opened = Dir::load(store, &e.pointer, e.mtime)?;
+        *child = Child::Open(Box::new(opened));
+    }
+    match child {
+        Child::Open(d) => descend(store, d, rest),
+        Child::Clean(_) => Err(Error::NotADirectory),
+    }
+}
+
+/// What a path names inside a transaction.
+enum Found<'a> {
+    Open(&'a Dir),
+    Clean(Entry),
+}
+
+fn resolve<'a, D: BlockDevice>(
+    store: &mut Store<D>,
+    dir: &'a Dir,
+    comps: &[&str],
+) -> Result<Found<'a>> {
+    let Some((first, rest)) = comps.split_first() else {
+        return Ok(Found::Open(dir));
+    };
+    match dir.entries.get(*first).ok_or(Error::NotFound)? {
+        Child::Open(d) => resolve(store, d, rest),
+        Child::Clean(e) if rest.is_empty() => Ok(Found::Clean(e.clone())),
+        Child::Clean(e) if e.kind == EntryKind::Dir => {
+            store.lookup_in_tree(&e.pointer, rest).map(Found::Clean)
+        }
+        Child::Clean(_) => Err(Error::NotADirectory),
+    }
+}
+
+/// Writes `dir` and every opened directory below it; returns the root tree's pointer.
+pub(crate) fn write_dir<D: BlockDevice>(
+    store: &mut Store<D>,
+    dir: &Dir,
+    pending: &mut Vec<Pointer>,
+) -> Result<Pointer> {
+    let mut entries = Vec::with_capacity(dir.entries.len());
+    for (name, child) in &dir.entries {
+        entries.push(match child {
+            Child::Clean(e) => e.clone(),
+            Child::Open(d) => Entry {
+                name: name.clone(),
+                kind: EntryKind::Dir,
+                mtime: d.mtime,
+                size: 0,
+                pointer: write_dir(store, d, pending)?,
+            },
+        });
+    }
+    store.write_object(&Tree { entries }, pending)
+}
+
+fn split_last<'p, 'a>(comps: &'p [&'a str]) -> Result<(&'p [&'a str], &'a str)> {
+    match comps.split_last() {
+        Some((name, parent)) => Ok((parent, name)),
+        None => Err(Error::InvalidRename),
+    }
+}
+
+impl<D: BlockDevice> Transaction<'_, D> {
+    /// Creates or replaces the file at `path` with `data`. Its directory must exist.
+    pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        let comps = parse(path)?;
+        let (parent, name) = split_last(&comps).map_err(|_| Error::IsADirectory)?;
+        let time = self.time;
+        let dir = descend(self.store, &mut self.root, parent)?;
+        let existing = dir.entries.get(name);
+        if existing.is_some_and(|c| c.kind() == EntryKind::Dir) {
+            return Err(Error::IsADirectory);
+        }
+        dir.fits(existing.map(|_| name), name)?;
+        let pointer = self.store.write_file_data(data, &mut self.pending)?;
+        debug_assert_eq!(
+            file_pointer_shape(data.len() as u64),
+            (pointer.kind, u64::from(pointer.len))
+        );
+        let entry = Entry {
+            name: String::from(name),
+            kind: EntryKind::File,
+            mtime: time,
+            size: data.len() as u64,
+            pointer,
+        };
+        // `descend` again: the borrow of `dir` ended when the store was written to.
+        let dir = descend(self.store, &mut self.root, parent)?;
+        dir.insert(name, Child::Clean(entry), time);
+        Ok(())
+    }
+
+    /// Creates an empty directory at `path`. Its parent must exist.
+    pub fn mkdir(&mut self, path: &str) -> Result<()> {
+        let comps = parse(path)?;
+        let (parent, name) = split_last(&comps).map_err(|_| Error::AlreadyExists)?;
+        let time = self.time;
+        let dir = descend(self.store, &mut self.root, parent)?;
+        if dir.entries.contains_key(name) {
+            return Err(Error::AlreadyExists);
+        }
+        dir.fits(None, name)?;
+        dir.insert(name, Child::Open(Box::new(Dir::empty(time))), time);
+        Ok(())
+    }
+
+    /// Removes the file or empty directory at `path`.
+    pub fn remove(&mut self, path: &str) -> Result<()> {
+        let comps = parse(path)?;
+        let (parent, name) = split_last(&comps)?;
+        let time = self.time;
+        let dir = descend(self.store, &mut self.root, parent)?;
+        let empty = match dir.entries.get(name).ok_or(Error::NotFound)? {
+            Child::Clean(e) if e.kind == EntryKind::Dir => {
+                // An empty tree is just its 4-byte entry count.
+                e.pointer.len as usize == TREE_HEADER
+            }
+            Child::Clean(_) => true,
+            Child::Open(d) => d.entries.is_empty(),
+        };
+        if !empty {
+            return Err(Error::NotEmpty);
+        }
+        dir.take(name, time);
+        Ok(())
+    }
+
+    /// Moves `from` to `to`. A file may replace a file; nothing may replace a directory, and a
+    /// directory may not move below itself.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        let src = parse(from)?;
+        let dst = parse(to)?;
+        let (src_parent, src_name) = split_last(&src)?;
+        let (dst_parent, dst_name) = split_last(&dst)?;
+        if dst.len() > src.len() && dst.starts_with(&src) {
+            return Err(Error::InvalidRename);
+        }
+        let time = self.time;
+        let kind = descend(self.store, &mut self.root, src_parent)?
+            .entries
+            .get(src_name)
+            .ok_or(Error::NotFound)?
+            .kind();
+        if src == dst {
+            return Ok(());
+        }
+        let same_parent = src_parent == dst_parent;
+        let dir = descend(self.store, &mut self.root, dst_parent)?;
+        let replaced = match dir.entries.get(dst_name) {
+            Some(c) if c.kind() == EntryKind::Dir || kind == EntryKind::Dir => {
+                return Err(Error::AlreadyExists);
+            }
+            Some(_) => Some(dst_name),
+            None => None,
+        };
+        let size = dir.size - replaced.map_or(0, Entry::encoded_len) + Entry::encoded_len(dst_name)
+            - if same_parent {
+                Entry::encoded_len(src_name)
+            } else {
+                0
+            };
+        if size > MAX_PAYLOAD {
+            return Err(Error::DirectoryFull);
+        }
+        let child = descend(self.store, &mut self.root, src_parent)?
+            .take(src_name, time)
+            .ok_or(Error::NotFound)?;
+        let child = match child {
+            Child::Clean(mut e) => {
+                e.name = String::from(dst_name);
+                Child::Clean(e)
+            }
+            open => open,
+        };
+        descend(self.store, &mut self.root, dst_parent)?.insert(dst_name, child, time);
+        Ok(())
+    }
+
+    /// Contents of the file at `path`, as this transaction sees it.
+    pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
+        let comps = parse(path)?;
+        match resolve(self.store, &self.root, &comps)? {
+            Found::Open(_) => Err(Error::IsADirectory),
+            Found::Clean(e) => self.store.read_file_entry(&e),
+        }
+    }
+
+    /// Metadata of `path`, as this transaction sees it.
+    pub fn stat(&mut self, path: &str) -> Result<Metadata> {
+        let comps = parse(path)?;
+        Ok(match resolve(self.store, &self.root, &comps)? {
+            Found::Open(d) => Metadata {
+                kind: EntryKind::Dir,
+                size: 0,
+                mtime: d.mtime,
+            },
+            Found::Clean(e) => Metadata {
+                kind: e.kind,
+                size: e.size,
+                mtime: e.mtime,
+            },
+        })
+    }
+
+    /// Entries of the directory at `path`, sorted by name, as this transaction sees it.
+    pub fn list(&mut self, path: &str) -> Result<Vec<DirEntry>> {
+        let comps = parse(path)?;
+        match resolve(self.store, &self.root, &comps)? {
+            Found::Open(d) => Ok(d
+                .entries
+                .iter()
+                .map(|(name, c)| DirEntry {
+                    name: name.clone(),
+                    meta: c.meta(),
+                })
+                .collect()),
+            Found::Clean(e) if e.kind == EntryKind::Dir => self.store.list_tree(&e.pointer),
+            Found::Clean(_) => Err(Error::NotADirectory),
+        }
+    }
+}

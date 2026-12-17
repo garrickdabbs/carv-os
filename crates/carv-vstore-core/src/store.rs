@@ -1,0 +1,724 @@
+//! The store: open and mkfs, the in-memory free map and dedup index, object reads and writes,
+//! and commits through the A/B superblocks (format §8–§11).
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::device::{Block, BlockDevice};
+use crate::error::{Error, Result};
+use crate::format::{
+    BLOCK_SIZE, CHUNK_SIZE, ChunkList, Commit, Entry, EntryKind, Id, Kind, MAX_FILE_SIZE,
+    MAX_MESSAGE, MAX_PAYLOAD, MIN_BLOCKS, Object, Pointer, Refs, SUPERBLOCK_A, SUPERBLOCK_B,
+    Superblock, Tree, blob_id, decode_verified, verify_blob,
+};
+use crate::path::{self, Dir};
+
+/// Who made a commit and why (format §6.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommitMeta {
+    /// The writer's uid, from its IPC badge (0 = the system).
+    pub principal: u64,
+    /// BLAKE3 of the writing program's binary as `svcmgr` recorded it; zero when unknown.
+    pub program: [u8; 32],
+    /// The Budget charged for the write (0 = none).
+    pub budget: u64,
+    /// Free text, at most [`MAX_MESSAGE`] bytes.
+    pub message: String,
+}
+
+/// Options for [`Store::mkfs`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MkfsOptions {
+    /// The volume's ID, never changed afterwards.
+    pub volume_id: [u8; 16],
+    /// The time of the first commit, Unix seconds.
+    pub time: i64,
+}
+
+/// What a path names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Metadata {
+    /// File or directory.
+    pub kind: EntryKind,
+    /// File size in bytes; 0 for a directory.
+    pub size: u64,
+    /// Last change, Unix seconds.
+    pub mtime: i64,
+}
+
+/// One entry of a directory listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    /// Its name.
+    pub name: String,
+    /// Its metadata.
+    pub meta: Metadata,
+}
+
+/// An open volume.
+pub struct Store<D: BlockDevice> {
+    pub(crate) dev: D,
+    sb: Superblock,
+    refs: Refs,
+    head_commit: Commit,
+    /// One bit per block: set when a reachable (or pending) object or a superblock uses it.
+    used: Vec<u64>,
+    cursor: u64,
+    index: BTreeMap<Id, Pointer>,
+    degraded: bool,
+    poisoned: bool,
+}
+
+impl<D: BlockDevice> Store<D> {
+    /// Formats `dev` as an empty volume (format §11) and opens it.
+    pub fn mkfs(dev: D, opts: MkfsOptions) -> Result<Store<D>> {
+        let total = dev.block_count();
+        if total < MIN_BLOCKS {
+            return Err(Error::DeviceTooSmall);
+        }
+        let placeholder = Pointer {
+            id: Id([0; 32]),
+            block: 0,
+            len: 0,
+            kind: Kind::Commit,
+        };
+        let mut store = Store {
+            dev,
+            sb: Superblock {
+                total_blocks: total,
+                sequence: 0,
+                volume_id: opts.volume_id,
+                head: placeholder,
+                refs: placeholder,
+                time: opts.time,
+            },
+            refs: Refs::default(),
+            head_commit: Commit {
+                root: placeholder,
+                parent: None,
+                time: opts.time,
+                principal: 0,
+                program: [0; 32],
+                budget: 0,
+                new_bytes: 0,
+                message: String::new(),
+            },
+            used: Vec::new(),
+            cursor: 1,
+            index: BTreeMap::new(),
+            degraded: false,
+            poisoned: false,
+        };
+        store.reset_space();
+        let mut pending = Vec::new();
+        let root = store.write_object(&Tree::default(), &mut pending)?;
+        let refs = Refs::default();
+        store.sb.refs = store.write_object(&refs, &mut pending)?;
+        store.refs = refs;
+        let meta = CommitMeta {
+            message: String::from("mkfs"),
+            ..CommitMeta::default()
+        };
+        store.finish_commit(root, None, &mut pending, &meta, opts.time)?;
+        Ok(store)
+    }
+
+    /// Opens a volume (format §8): the newest valid superblock whose head verifies, falling back
+    /// to the other slot (and reporting [`degraded`](Self::degraded)) when it does not.
+    pub fn open(mut dev: D) -> Result<Store<D>> {
+        let mut slots = Vec::new();
+        for block in [SUPERBLOCK_A, SUPERBLOCK_B] {
+            let mut buf: Block = [0; BLOCK_SIZE];
+            dev.read(block, &mut buf)?;
+            if let Some(sb) = Superblock::decode(&buf)
+                && sb.total_blocks <= dev.block_count()
+            {
+                slots.push(sb);
+            }
+        }
+        slots.sort_by_key(|s| core::cmp::Reverse(s.sequence));
+        if slots.len() == 2 && slots[0].sequence == slots[1].sequence {
+            return Err(Error::Corrupt("both superblocks claim the same sequence"));
+        }
+        let mut last = Error::NotAVolume;
+        let mut store = None;
+        for (i, sb) in slots.into_iter().enumerate() {
+            let mut s = Store {
+                dev,
+                head_commit: Commit {
+                    root: sb.head,
+                    parent: None,
+                    time: 0,
+                    principal: 0,
+                    program: [0; 32],
+                    budget: 0,
+                    new_bytes: 0,
+                    message: String::new(),
+                },
+                sb,
+                refs: Refs::default(),
+                used: Vec::new(),
+                cursor: 1,
+                index: BTreeMap::new(),
+                degraded: i > 0,
+                poisoned: false,
+            };
+            s.reset_space();
+            match s.load_head() {
+                Ok(()) => {
+                    store = Some(s);
+                    break;
+                }
+                Err(Error::Corrupt(why)) => {
+                    last = Error::Corrupt(why);
+                    dev = s.dev;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let mut store = store.ok_or(last)?;
+        store.walk()?;
+        Ok(store)
+    }
+
+    /// Reads and verifies the head commit, its root tree and the refs object.
+    fn load_head(&mut self) -> Result<()> {
+        let head = self.sb.head;
+        let refs = self.sb.refs;
+        self.head_commit = self.read_object(&head)?;
+        let root = self.head_commit.root;
+        self.read_object::<Tree>(&root)?;
+        self.refs = self.read_object(&refs)?;
+        Ok(())
+    }
+
+    /// Rebuilds the free map and the dedup index from the reachable set (format §9).
+    fn walk(&mut self) -> Result<()> {
+        self.reset_space();
+        let mut stack = Vec::from([self.sb.refs, self.sb.head]);
+        stack.extend(self.refs.snapshots.iter().map(|s| s.commit));
+        let mut seen = BTreeSet::new();
+        while let Some(ptr) = stack.pop() {
+            if !seen.insert(ptr) {
+                continue;
+            }
+            self.check_range(&ptr)?;
+            if (0..ptr.blocks()).any(|i| self.is_used(ptr.block + i)) {
+                return Err(Error::Corrupt("objects overlap"));
+            }
+            self.mark(&ptr, true);
+            self.index.entry(ptr.id).or_insert(ptr);
+            match ptr.kind {
+                Kind::Commit => {
+                    let c: Commit = self.read_object(&ptr)?;
+                    stack.push(c.root);
+                    stack.extend(self.refs.effective_parent(&ptr.id, &c));
+                }
+                Kind::Tree => {
+                    let t: Tree = self.read_object(&ptr)?;
+                    stack.extend(t.entries.iter().map(|e| e.pointer));
+                }
+                Kind::ChunkList => {
+                    let l: ChunkList = self.read_object(&ptr)?;
+                    stack.extend(l.chunks);
+                }
+                Kind::Blob | Kind::Refs => {}
+            }
+        }
+        self.cursor = 1;
+        Ok(())
+    }
+
+    /// Starts a transaction whose changes all carry `time` (Unix seconds).
+    pub fn begin(&mut self, time: i64) -> Result<Transaction<'_, D>> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let root_ptr = self.head_commit.root;
+        let root = Dir::load(self, &root_ptr, self.head_commit.time)?;
+        Ok(Transaction {
+            store: self,
+            root,
+            time,
+            pending: Vec::new(),
+        })
+    }
+
+    /// The head commit's pointer.
+    pub fn head(&self) -> Pointer {
+        self.sb.head
+    }
+
+    /// The head commit.
+    pub fn head_commit(&self) -> &Commit {
+        &self.head_commit
+    }
+
+    /// The refs object (snapshots, retention policy, grafts).
+    pub fn refs(&self) -> &Refs {
+        &self.refs
+    }
+
+    /// The current superblock.
+    pub fn superblock(&self) -> &Superblock {
+        &self.sb
+    }
+
+    /// Whether open fell back to the older superblock because the newer one's head failed
+    /// verification.
+    pub fn degraded(&self) -> bool {
+        self.degraded
+    }
+
+    /// Blocks in use, superblocks included.
+    pub fn used_blocks(&self) -> u64 {
+        self.used.iter().map(|w| u64::from(w.count_ones())).sum()
+    }
+
+    /// Blocks free for new objects.
+    pub fn free_blocks(&self) -> u64 {
+        self.sb.total_blocks - self.used_blocks()
+    }
+
+    /// Gives the device back.
+    pub fn into_device(self) -> D {
+        self.dev
+    }
+
+    /// Metadata of `path` in the head commit.
+    pub fn stat(&mut self, path: &str) -> Result<Metadata> {
+        let comps = path::parse(path)?;
+        match self.lookup_at_head(&comps)? {
+            None => Ok(Metadata {
+                kind: EntryKind::Dir,
+                size: 0,
+                mtime: self.head_commit.time,
+            }),
+            Some(e) => Ok(meta(&e)),
+        }
+    }
+
+    /// The tree entry for `path` in the head commit (with its object pointer); `None` for the
+    /// root, which has no entry.
+    pub fn entry(&mut self, path: &str) -> Result<Option<Entry>> {
+        let comps = path::parse(path)?;
+        self.lookup_at_head(&comps)
+    }
+
+    /// Contents of the file at `path` in the head commit.
+    pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
+        let comps = path::parse(path)?;
+        match self.lookup_at_head(&comps)? {
+            None => Err(Error::IsADirectory),
+            Some(e) => self.read_file_entry(&e),
+        }
+    }
+
+    /// Entries of the directory at `path` in the head commit, sorted by name.
+    pub fn list(&mut self, path: &str) -> Result<Vec<DirEntry>> {
+        let comps = path::parse(path)?;
+        let tree = match self.lookup_at_head(&comps)? {
+            None => self.head_commit.root,
+            Some(e) if e.kind == EntryKind::Dir => e.pointer,
+            Some(_) => return Err(Error::NotADirectory),
+        };
+        self.list_tree(&tree)
+    }
+
+    /// The entry `comps` names below the head's root; `None` for the root itself.
+    fn lookup_at_head(&mut self, comps: &[&str]) -> Result<Option<Entry>> {
+        if comps.is_empty() {
+            return Ok(None);
+        }
+        let root = self.head_commit.root;
+        self.lookup_in_tree(&root, comps).map(Some)
+    }
+
+    /// Follows `comps` (non-empty) down from the tree at `tree`.
+    pub(crate) fn lookup_in_tree(&mut self, tree: &Pointer, comps: &[&str]) -> Result<Entry> {
+        let mut ptr = *tree;
+        for (i, name) in comps.iter().enumerate() {
+            let t: Tree = self.read_object(&ptr)?;
+            let e = t
+                .entries
+                .into_iter()
+                .find(|e| e.name == *name)
+                .ok_or(Error::NotFound)?;
+            if i + 1 == comps.len() {
+                return Ok(e);
+            }
+            if e.kind != EntryKind::Dir {
+                return Err(Error::NotADirectory);
+            }
+            ptr = e.pointer;
+        }
+        Err(Error::NotFound)
+    }
+
+    pub(crate) fn list_tree(&mut self, tree: &Pointer) -> Result<Vec<DirEntry>> {
+        let t: Tree = self.read_object(tree)?;
+        Ok(t.entries
+            .into_iter()
+            .map(|e| DirEntry {
+                meta: meta(&e),
+                name: e.name,
+            })
+            .collect())
+    }
+
+    /// Reads a file's bytes through its blob or chunk list.
+    pub(crate) fn read_file_entry(&mut self, e: &Entry) -> Result<Vec<u8>> {
+        if e.kind != EntryKind::File {
+            return Err(Error::IsADirectory);
+        }
+        let data = match e.pointer.kind {
+            Kind::Blob => self.read_blob(&e.pointer)?,
+            _ => {
+                let list: ChunkList = self.read_object(&e.pointer)?;
+                let mut data = Vec::with_capacity(e.size as usize);
+                for c in &list.chunks {
+                    data.extend_from_slice(&self.read_blob(c)?);
+                }
+                data
+            }
+        };
+        if data.len() as u64 != e.size {
+            return Err(Error::Corrupt("file size does not match its data"));
+        }
+        Ok(data)
+    }
+
+    /// Writes a file's data as one blob or as blobs plus a chunk list.
+    pub(crate) fn write_file_data(
+        &mut self,
+        data: &[u8],
+        pending: &mut Vec<Pointer>,
+    ) -> Result<Pointer> {
+        if data.len() as u64 > MAX_FILE_SIZE {
+            return Err(Error::FileTooLarge);
+        }
+        if data.len() <= CHUNK_SIZE {
+            return self.write_blob(data, pending);
+        }
+        let mut chunks = Vec::new();
+        for c in data.chunks(CHUNK_SIZE) {
+            chunks.push(self.write_blob(c, pending)?);
+        }
+        self.write_object(&ChunkList { chunks }, pending)
+    }
+
+    // ---- objects ----
+
+    fn check_range(&self, ptr: &Pointer) -> Result<()> {
+        let n = ptr.blocks();
+        if n == 0 {
+            return Ok(());
+        }
+        let end = ptr
+            .block
+            .checked_add(n)
+            .ok_or(Error::Corrupt("pointer range"))?;
+        let hits = |sb: u64| ptr.block <= sb && sb < end;
+        if end > self.sb.total_blocks || hits(SUPERBLOCK_A) || hits(SUPERBLOCK_B) {
+            return Err(Error::Corrupt("pointer outside the data area"));
+        }
+        Ok(())
+    }
+
+    fn read_payload(&mut self, ptr: &Pointer) -> Result<Vec<u8>> {
+        self.check_range(ptr)?;
+        let mut out = Vec::with_capacity(ptr.blocks() as usize * BLOCK_SIZE);
+        let mut buf: Block = [0; BLOCK_SIZE];
+        for i in 0..ptr.blocks() {
+            self.dev.read(ptr.block + i, &mut buf)?;
+            out.extend_from_slice(&buf);
+        }
+        out.truncate(ptr.len as usize);
+        Ok(out)
+    }
+
+    /// Reads, verifies and decodes a structured object.
+    pub(crate) fn read_object<T: Object>(&mut self, ptr: &Pointer) -> Result<T> {
+        let payload = self.read_payload(ptr)?;
+        decode_verified(ptr, &payload)
+    }
+
+    /// Reads and verifies a blob.
+    pub(crate) fn read_blob(&mut self, ptr: &Pointer) -> Result<Vec<u8>> {
+        let data = self.read_payload(ptr)?;
+        verify_blob(ptr, &data)?;
+        Ok(data)
+    }
+
+    pub(crate) fn write_object<T: Object>(
+        &mut self,
+        obj: &T,
+        pending: &mut Vec<Pointer>,
+    ) -> Result<Pointer> {
+        let payload = obj.encode();
+        self.write_payload(T::KIND, obj.id(), &payload, pending)
+    }
+
+    fn write_blob(&mut self, data: &[u8], pending: &mut Vec<Pointer>) -> Result<Pointer> {
+        self.write_payload(Kind::Blob, blob_id(data), data, pending)
+    }
+
+    /// Writes a payload into free blocks unless the dedup index already has it (format §10).
+    fn write_payload(
+        &mut self,
+        kind: Kind,
+        id: Id,
+        payload: &[u8],
+        pending: &mut Vec<Pointer>,
+    ) -> Result<Pointer> {
+        if payload.len() > MAX_PAYLOAD {
+            return Err(Error::DirectoryFull);
+        }
+        if let Some(p) = self.index.get(&id) {
+            return Ok(*p);
+        }
+        let len = payload.len() as u32;
+        let blocks = u64::from(len).div_ceil(BLOCK_SIZE as u64);
+        let block = if blocks == 0 {
+            0
+        } else {
+            self.allocate(blocks).ok_or(Error::NoSpace)?
+        };
+        let ptr = Pointer {
+            id,
+            block,
+            len,
+            kind,
+        };
+        let mut buf: Block = [0; BLOCK_SIZE];
+        for (i, chunk) in payload.chunks(BLOCK_SIZE).enumerate() {
+            buf[..chunk.len()].copy_from_slice(chunk);
+            buf[chunk.len()..].fill(0);
+            self.dev.write(block + i as u64, &buf)?;
+        }
+        self.mark(&ptr, true);
+        self.index.insert(id, ptr);
+        pending.push(ptr);
+        Ok(ptr)
+    }
+
+    /// Forgets objects written by a transaction that will not commit; their blocks are free.
+    pub(crate) fn release(&mut self, ptrs: &[Pointer]) {
+        for p in ptrs {
+            self.mark(p, false);
+            if self.index.get(&p.id) == Some(p) {
+                self.index.remove(&p.id);
+            }
+        }
+    }
+
+    /// Writes the commit and the next superblock (format §8). On success the new head is live
+    /// and every pending object reachable from it is committed; unreachable ones are released.
+    pub(crate) fn finish_commit(
+        &mut self,
+        root: Pointer,
+        parent: Option<Pointer>,
+        pending: &mut Vec<Pointer>,
+        meta: &CommitMeta,
+        time: i64,
+    ) -> Result<Pointer> {
+        if meta.message.len() > MAX_MESSAGE {
+            self.release(pending);
+            return Err(Error::TooLong);
+        }
+        let result = self.try_commit(root, parent, pending, meta, time);
+        if result.is_err() {
+            self.release(pending);
+        }
+        pending.clear();
+        result
+    }
+
+    fn try_commit(
+        &mut self,
+        root: Pointer,
+        parent: Option<Pointer>,
+        pending: &mut Vec<Pointer>,
+        meta: &CommitMeta,
+        time: i64,
+    ) -> Result<Pointer> {
+        // Release what this transaction wrote but no longer uses (a file overwritten twice).
+        let keep = self.pending_reachable(&root, pending)?;
+        let (kept, orphans): (Vec<Pointer>, Vec<Pointer>) =
+            pending.iter().partition(|p| keep.contains(*p));
+        self.release(&orphans);
+        *pending = kept;
+        let mut commit = Commit {
+            root,
+            parent,
+            time,
+            principal: meta.principal,
+            program: meta.program,
+            budget: meta.budget,
+            new_bytes: 0,
+            message: meta.message.clone(),
+        };
+        let own_blocks = (commit.encode().len() as u64).div_ceil(BLOCK_SIZE as u64);
+        let written: u64 = pending.iter().map(Pointer::blocks).sum();
+        commit.new_bytes = (written + own_blocks) * BLOCK_SIZE as u64;
+        let head = self.write_object(&commit, pending)?;
+        self.dev.flush()?;
+        let sb = Superblock {
+            sequence: self.sb.sequence + 1,
+            head,
+            time,
+            ..self.sb.clone()
+        };
+        // From here on a failure leaves the disk in either state: only a reopen can tell.
+        self.poisoned = true;
+        self.dev.write(sb.slot(), &sb.encode())?;
+        if sb.sequence == 1 {
+            self.dev.write(SUPERBLOCK_A, &[0; BLOCK_SIZE])?;
+        }
+        self.dev.flush()?;
+        self.poisoned = false;
+        self.sb = sb;
+        self.head_commit = commit;
+        Ok(head)
+    }
+
+    /// The pending objects reachable from `root`; only pending trees and lists are read, since
+    /// committed objects cannot point to new ones.
+    fn pending_reachable(
+        &mut self,
+        root: &Pointer,
+        pending: &[Pointer],
+    ) -> Result<BTreeSet<Pointer>> {
+        let pending: BTreeSet<Pointer> = pending.iter().copied().collect();
+        let mut keep = BTreeSet::new();
+        let mut stack = Vec::from([*root]);
+        for p in &pending {
+            if p.kind == Kind::Refs {
+                stack.push(*p);
+            }
+        }
+        while let Some(p) = stack.pop() {
+            if !pending.contains(&p) || !keep.insert(p) {
+                continue;
+            }
+            match p.kind {
+                Kind::Tree => {
+                    let t: Tree = self.read_object(&p)?;
+                    stack.extend(t.entries.iter().map(|e| e.pointer));
+                }
+                Kind::ChunkList => {
+                    let l: ChunkList = self.read_object(&p)?;
+                    stack.extend(l.chunks);
+                }
+                _ => {}
+            }
+        }
+        Ok(keep)
+    }
+
+    // ---- free map ----
+
+    fn reset_space(&mut self) {
+        let words = self.sb.total_blocks.div_ceil(64) as usize;
+        self.used = alloc::vec![0; words];
+        self.index.clear();
+        for b in [SUPERBLOCK_A, SUPERBLOCK_B] {
+            self.set_used(b, true);
+        }
+    }
+
+    fn is_used(&self, block: u64) -> bool {
+        self.used[(block / 64) as usize] & (1 << (block % 64)) != 0
+    }
+
+    fn set_used(&mut self, block: u64, used: bool) {
+        let w = &mut self.used[(block / 64) as usize];
+        if used {
+            *w |= 1 << (block % 64);
+        } else {
+            *w &= !(1 << (block % 64));
+        }
+    }
+
+    fn mark(&mut self, ptr: &Pointer, used: bool) {
+        for i in 0..ptr.blocks() {
+            self.set_used(ptr.block + i, used);
+        }
+    }
+
+    /// Next-fit: the first run of `n` free blocks at or after the cursor, wrapping once.
+    fn allocate(&mut self, n: u64) -> Option<u64> {
+        let total = self.sb.total_blocks;
+        let start = self.cursor.clamp(1, total);
+        let found = self
+            .find_run(start, total, n)
+            .or_else(|| self.find_run(1, start.saturating_add(n - 1).min(total), n))?;
+        self.cursor = found + n;
+        Some(found)
+    }
+
+    fn find_run(&self, from: u64, to: u64, n: u64) -> Option<u64> {
+        let mut run = 0;
+        let mut b = from;
+        while b < to {
+            if self.is_used(b) {
+                run = 0;
+            } else {
+                run += 1;
+                if run == n {
+                    return Some(b + 1 - n);
+                }
+            }
+            b += 1;
+        }
+        None
+    }
+}
+
+fn meta(e: &Entry) -> Metadata {
+    Metadata {
+        kind: e.kind,
+        size: e.size,
+        mtime: e.mtime,
+    }
+}
+
+/// A set of changes that becomes one commit, or nothing (format §8).
+///
+/// Dropping a transaction without [`commit`](Self::commit) aborts it: the blocks it wrote are
+/// free again and the head is unchanged.
+pub struct Transaction<'s, D: BlockDevice> {
+    pub(crate) store: &'s mut Store<D>,
+    pub(crate) root: Dir,
+    pub(crate) time: i64,
+    pub(crate) pending: Vec<Pointer>,
+}
+
+impl<D: BlockDevice> Transaction<'_, D> {
+    /// Commits every change as one commit and returns its pointer.
+    pub fn commit(mut self, meta: &CommitMeta) -> Result<Pointer> {
+        let mut pending = core::mem::take(&mut self.pending);
+        let root = match path::write_dir(self.store, &self.root, &mut pending) {
+            Ok(r) => r,
+            Err(e) => {
+                self.store.release(&pending);
+                return Err(e);
+            }
+        };
+        let parent = Some(self.store.sb.head);
+        let time = self.time;
+        self.store
+            .finish_commit(root, parent, &mut pending, meta, time)
+    }
+
+    /// Drops every change.
+    pub fn abort(self) {}
+}
+
+impl<D: BlockDevice> Drop for Transaction<'_, D> {
+    fn drop(&mut self) {
+        let pending = core::mem::take(&mut self.pending);
+        self.store.release(&pending);
+    }
+}

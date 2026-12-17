@@ -1,6 +1,6 @@
 # vstore on-disk format, version 1
 
-- **Status:** Proposed (P5.1, #84); decided by [ADR-0007](adr/0007-vstore-on-disk-format-v1.md)
+- **Status:** Accepted (P5.1, #84, PR #182); decided by [ADR-0007](adr/0007-vstore-on-disk-format-v1.md)
 - **Implemented by:** `crates/carv-vstore-core` (P5.2–P5.4), the `vstore` service (P5.5) and
   `cargo xtask` mkfs (P5.6)
 - **Design source:** [PLAN §3.3 B](PLAN.md#b-versioned-object-store-vstore)
@@ -164,7 +164,7 @@ show.
 | Size | Field | Meaning |
 |---|---|---|
 | 8 | `keep_all_secs` | keep every commit younger than this (default 604 800 = 7 days) |
-| 8 | `keep_daily_secs` | older than `keep_all_secs`, keep one commit per UTC day for this long; 0 = forever (default) |
+| 8 | `keep_daily_secs` | older than `keep_all_secs`, keep one commit per UTC day until it is this old (default 7 776 000 = 90 days); 0 = forever |
 | 2 | `snapshot_count` | |
 | … | snapshots | sorted by name, unique: `name_len: u8` (1–64), `name`, `commit: pointer`, `time: i64` |
 | 4 | `graft_count` | |
@@ -229,8 +229,9 @@ step 4 finished.
 
 The **reachable set** of a superblock is: its `refs` object; the head commit and every snapshot's
 commit; repeatedly, the effective parent of every commit in the set; and every object a reachable
-commit, tree or chunk list points to. Walks deduplicate by ID, so shared subtrees are read once
-and blobs are never read at all (their pointers already give their blocks).
+commit, tree or chunk list points to. Walks deduplicate by pointer (ID and block), so shared
+subtrees are read once and blobs are never read at all (their pointers already give their
+blocks). Two different pointers whose blocks overlap make the volume corrupt.
 
 **Free space** is every data-area block not covered by a reachable object. It lives only in
 memory: open computes it, the writer updates it as it allocates, and a successful commit makes

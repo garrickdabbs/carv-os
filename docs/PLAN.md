@@ -265,7 +265,7 @@ carv-os/
 │   ├── carv-frames/          # bitmap physical-frame allocator core (pure, P1.2)
 │   ├── carv-budget/          # accounting math, token buckets (pure)
 │   ├── carv-value/           # Value model + CBOR codec + schema types (planned, P6.1)
-│   ├── carv-vstore-core/     # object store format, tree/commit logic (planned, P5.2)
+│   ├── carv-vstore-core/     # vstore format v1, copy-on-write commits, mkfs/open, path ops (pure, P5.2)
 │   ├── carv-elf/             # ELF64 validation and segment loading, shared by the kernel and carv-rt (P3.3)
 │   ├── carv-initrd/          # initrd archive format with a BLAKE3 hash per file (P3.3)
 │   ├── carv-pci/             # BAR decoding, BAR-register emulation, writable-register rule; shared by the kernel and drivers (pure, P4.1)
@@ -334,7 +334,8 @@ locations (override with `CARV_OVMF_CODE`/`CARV_OVMF_VARS`) and falls back to `-
    `carv-frames`, `carv-abi`, `carv-caps`, `carv-budget`, `carv-elf`, `carv-initrd`, `carv-rt`
    (including `spawn` against a recording fake kernel), the `svcmgr` configuration and restart
    policy, `carv-pci` (BAR decoding and emulation), `carv-virtio` (bounce pool, configuration
-   access driven by `virtio-drivers` itself), the `blkd` protocol and client table, and the host
+   access driven by `virtio-drivers` itself), the `blkd` protocol and client table, `carv-vstore-core` (format test vectors,
+   path operations, deduplication, superblock fallback, P5.2), and the host
    stubs of the ring-3 programs.
    Pure logic runs natively; `carv-caps` uses `proptest` to check derivation-tree invariants.
    Future pure crates add vstore crash/recovery and CBOR round-trip properties.
@@ -625,8 +626,8 @@ phase's interfaces are frozen.
 ### Phase 5 — Versioned Object Store ∥ (starts once P2.10 is done; `-core` can start right after Phase 0)
 | ID | Task | AC |
 |---|---|---|
-| P5.1 | `docs/vstore-format.md` spec + ADR | Reviewed — **in review** (#84): `docs/vstore-format.md` (format v1 with test vectors) and ADR-0007 (proposed) |
-| P5.2 | `carv-vstore-core` (pure, on a `BlockDevice` trait with a RAM implementation for tests): objects, trees, commits, A/B superblocks, mkfs, open, path lookup | Host tests: create/read/rename/delete; dedup of identical blobs |
+| P5.1 | `docs/vstore-format.md` spec + ADR | Reviewed — **done 2026-12-17** (#84, PR #182): `docs/vstore-format.md` (format v1 with test vectors) and ADR-0007 |
+| P5.2 | `carv-vstore-core` (pure, on a `BlockDevice` trait with a RAM implementation for tests): objects, trees, commits, A/B superblocks, mkfs, open, path lookup | Host tests: create/read/rename/delete; dedup of identical blobs — **in review** (#85): `crates/carv-vstore-core` implements format v1 over a `BlockDevice` trait with `RamDevice`: strict canonical codecs, mkfs, open with A/B superblock fallback, reachability walk rebuilding the free map and dedup index, next-fit allocation, transactions (write/read/list/stat/mkdir/remove/rename) committed through the superblocks; 18 host tests plus a doctest |
 | P5.3 | Crash-consistency: a simulated device drops writes after a random point; recovery | Proptest: after any simulated crash, open() gives exactly the last fully committed state |
 | P5.4 | History API: log(path), read_at(path, commit), undo (forward commit), snapshots, GC with retention | Host tests for each; GC never deletes reachable objects |
 | P5.5 | `vstore` service: directory/file capabilities, attenuation (read-only, subtree), transactions, provenance from badge + svcmgr hash, storage charged to budget | Integration: file written by user A shows `principal=A program=<hash of cp>` in `log` |
@@ -743,7 +744,7 @@ If blocked by a design question, write it up in the PR and stop rather than gues
 | P2 Caps/IPC/Budgets | **done** (2026-10-11) | Epic #55. **Done:** P2.1 `carv-abi` (#56), P2.2 `carv-caps` (#57), P2.3 `carv-budget` (#58), P2.10 ABI freeze (#65); P2.4–P2.9 (#59–#64) completed 2026-10-06 — kernel objects with state behind `invoke`, ring-3 entry and context switch, preemptive budgeted scheduler, blocking IPC with capability transfer, IRQ → Notification, `init` loaded from a Limine module. **Bugs:** #140 fixed 2026-10-01, #142 fixed 2026-10-05, #141 fixed 2026-10-06 (cross-CSpace derivation tree in `carv-caps`). Every kernel allocation charges a `carv-budget` Budget (objects to the creator's budget, the heap to its own). ADR-0003 (ABI v1 addendum: syscall results, `invoke` methods, root CSpace) accepted by the maintainer 2026-10-11; sign-off validated with `cargo xtask test` (host tests, 42 in-kernel tests, 7 smoke scenarios) and epic #55 closed |
 | P3 Runtime & svcmgr | **done** (4/4, 2026-12-16) | Epic #66; scheduled for Iteration 3 beginning 2026-10-24. **Done:** P3.3 `spawn` + `svcmgr` (#69, PR #175) and P3.4 `cons` (#70, PR #176), with ADR-0004 and ADR-0005 proposed; P3.2 IPC helpers (#68); P3.1 `carv-rt` (#67) — `_start` via `entry!`, a wrapper per syscall and `invoke` method, a heap growing page by page through `ADDRESS_SPACE_MAP` (charged to the program's budget), panic → print and exit the thread, `println!` over `debug_putc` or a console capability (provisional `WRITE` message encoding for P3.4); `userland/hello` is built separately and booted as the root task by the `hello` smoke scenario; `init` now uses `carv-rt` |
 | P4 Drivers | **done** 4/4 (2026-12-16) | Epic #78. P4.1 `blkd` (#79): ADR-0006 PCI/DMA/shared-frame methods, `carv-pci`, `carv-virtio`, `svcmgr` `pci=`/`serves=`/`uses=`, `blk` reboot smoke scenario. P4.2 `netd` driver half (#80): virtio-net RX/TX, ARP with QEMU's gateway. P4.3 `randd` (#81): virtio-rng `GET` service, `rand` two-boot smoke scenario. P4.4 `timed` + `date` (#82): `carv-rtc`, CMOS RTC over ports 0x70–0x71, `date` smoke scenario |
-| P5 Versioned Store | in progress (0/6) | Epic #83. P5.1 (#84) in review: on-disk format v1 spec `docs/vstore-format.md` and ADR-0007 (proposed) |
+| P5 Versioned Store | in progress (1/6) | Epic #83. **Done:** P5.1 (#84, PR #182): on-disk format v1 spec `docs/vstore-format.md` and ADR-0007; retention default set to 7 days of every commit, then daily commits until 90 days (maintainer, 2026-12-17). **In review:** P5.2 `carv-vstore-core` (#85) |
 | P6 Shell & Coreutils | not started | Epic #90; no iteration assigned yet — only Iterations 1–5 exist |
 | P7 Users & Auth | not started | Epic #104 (created 2026-09-29); no iteration assigned yet — only Iterations 1–5 exist |
 | P8 Networking | not started | Epic #110 (created 2026-09-29); no iteration assigned yet — only Iterations 1–5 exist |
