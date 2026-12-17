@@ -1,0 +1,517 @@
+use super::*;
+use carv_vstore_core::{MkfsOptions, RamDevice};
+use std::vec;
+
+const ALICE: u64 = 7;
+const BOB: u64 = 9;
+
+fn identity(badge: u64) -> Option<Identity> {
+    match badge {
+        ALICE => Some(Identity {
+            badge,
+            principal: 1000,
+            budget: 3,
+            storage_bytes: 0,
+            program: [0xa1; 32],
+        }),
+        BOB => Some(Identity {
+            badge,
+            principal: 1001,
+            budget: 4,
+            storage_bytes: 64 << 10,
+            program: [0xb0; 32],
+        }),
+        _ => None,
+    }
+}
+
+struct Harness {
+    v: Vstore<RamDevice>,
+    buf: [u8; BUFFER_BYTES],
+    now: i64,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let store = Store::mkfs(
+            RamDevice::new(2048),
+            MkfsOptions {
+                volume_id: [1; 16],
+                time: 1_000,
+            },
+        )
+        .unwrap();
+        Self {
+            v: Vstore::new(store, 1, 1_000),
+            buf: [0; BUFFER_BYTES],
+            now: 2_000,
+        }
+    }
+
+    /// Sends `label` with `words` after putting `parts` in the buffer, one after another.
+    fn call(&mut self, badge: u64, label: u64, parts: &[&[u8]], words: &[u64]) -> Outcome {
+        let mut at = 0;
+        for p in parts {
+            self.buf[at..at + p.len()].copy_from_slice(p);
+            at += p.len();
+        }
+        self.now += 1;
+        let m = message(label, words);
+        self.v.handle(badge, &identity, &m, &mut self.buf, self.now)
+    }
+
+    fn ok(&mut self, badge: u64, label: u64, parts: &[&[u8]], words: &[u64]) -> Message {
+        match self.call(badge, label, parts, words) {
+            Outcome::Reply(m) => {
+                assert_eq!(reply(&m), Ok(()), "label {label}");
+                m
+            }
+            other => panic!("label {label}: {other:?}"),
+        }
+    }
+
+    fn status(&mut self, badge: u64, label: u64, parts: &[&[u8]], words: &[u64]) -> Status {
+        match self.call(badge, label, parts, words) {
+            Outcome::Reply(m) => reply(&m).unwrap_err(),
+            other => panic!("label {label}: {other:?}"),
+        }
+    }
+
+    fn write(&mut self, badge: u64, path: &str, data: &[u8], mode: u64) -> Result<(), Status> {
+        let words = [path.len() as u64, data.len() as u64, mode];
+        match self.call(badge, WRITE, &[path.as_bytes(), data], &words) {
+            Outcome::Reply(m) => reply(&m),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn mkdir(&mut self, badge: u64, path: &str) {
+        self.ok(badge, MKDIR, &[path.as_bytes()], &[path.len() as u64]);
+    }
+
+    fn read(&mut self, badge: u64, path: &str) -> Result<Vec<u8>, Status> {
+        let mut out = Vec::new();
+        loop {
+            let words = [path.len() as u64, out.len() as u64];
+            let m = match self.call(badge, READ, &[path.as_bytes()], &words) {
+                Outcome::Reply(m) => m,
+                other => panic!("{other:?}"),
+            };
+            reply(&m)?;
+            let (count, size) = (m.words[0] as usize, m.words[1] as usize);
+            out.extend_from_slice(&self.buf[..count]);
+            if out.len() >= size {
+                return Ok(out);
+            }
+        }
+    }
+
+    fn log(&mut self, badge: u64, path: &str) -> Vec<LogRecord> {
+        let m = self.ok(badge, LOG, &[path.as_bytes()], &[path.len() as u64, 0]);
+        (0..m.words[0] as usize)
+            .map(|i| {
+                let b = &self.buf[i * LOG_RECORD_BYTES..(i + 1) * LOG_RECORD_BYTES];
+                LogRecord::decode(b.try_into().unwrap())
+            })
+            .collect()
+    }
+
+    /// Derives a capability; returns its badge.
+    fn derive(&mut self, badge: u64, path: &str, rights: u64) -> Result<u64, Status> {
+        match self.call(
+            badge,
+            DERIVE,
+            &[path.as_bytes()],
+            &[path.len() as u64, rights],
+        ) {
+            Outcome::Mint { badge, .. } => Ok(badge),
+            Outcome::Reply(m) => Err(reply(&m).unwrap_err()),
+            Outcome::Attach => panic!("attach"),
+        }
+    }
+}
+
+/// The P5.5 acceptance check: a file written by user A shows A's principal and the writing
+/// program's hash in `log`, and a read-only capability refuses writes.
+#[test]
+fn commits_record_who_and_what_and_read_only_caps_refuse_writes() {
+    let mut h = Harness::new();
+    h.mkdir(ALICE, "home");
+    h.mkdir(ALICE, "/home/a");
+    h.write(ALICE, "home/a/note", b"hello", REPLACE).unwrap();
+    let log = h.log(ALICE, "home/a/note");
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].principal, 1000);
+    assert_eq!(log[0].program, [0xa1; 32]);
+    assert_eq!(log[0].budget, 3);
+    assert_eq!((log[0].kind, log[0].size), (1, 5));
+
+    let ro = h.derive(ALICE, "home/a", 0).unwrap();
+    assert_ne!(ro & MINTED, 0);
+    assert_eq!(h.read(ro, "note").unwrap(), b"hello");
+    assert_eq!(h.write(ro, "note", b"bye", REPLACE), Err(Status::ReadOnly));
+    assert_eq!(h.status(ro, MKDIR, &[b"d"], &[1]), Status::ReadOnly);
+    // A transaction on a read-only capability opens (it can only ever be empty), but nothing
+    // can be staged in it.
+    h.ok(ro, BEGIN, &[], &[]);
+    assert_eq!(h.write(ro, "note", b"bye", REPLACE), Err(Status::ReadOnly));
+    h.ok(ro, ABORT, &[], &[]);
+    assert_eq!(
+        h.derive(ro, "", RIGHT_WRITE),
+        Err(Status::ReadOnly),
+        "rights never grow"
+    );
+    assert_eq!(h.read(ALICE, "home/a/note").unwrap(), b"hello");
+    let info = h.ok(ro, INFO, &[], &[]);
+    assert_eq!(&info.words[..3], &[1000, 3, 0]);
+}
+
+#[test]
+fn a_subtree_cap_reaches_only_below_its_directory() {
+    let mut h = Harness::new();
+    h.mkdir(ALICE, "a");
+    h.mkdir(ALICE, "b");
+    h.write(ALICE, "b/secret", b"s", REPLACE).unwrap();
+    let a = h.derive(ALICE, "a", RIGHT_WRITE).unwrap();
+    h.write(a, "/x", b"1", REPLACE).unwrap();
+    assert_eq!(
+        h.read(ALICE, "a/x").unwrap(),
+        b"1",
+        "/ is the capability's directory"
+    );
+    assert_eq!(h.read(a, "../b/secret"), Err(Status::InvalidPath));
+    assert_eq!(h.read(a, "./x"), Err(Status::InvalidPath));
+    assert_eq!(h.read(a, "b/secret"), Err(Status::NotFound));
+    assert_eq!(
+        h.status(a, REMOVE, &[b""], &[0]),
+        Status::InvalidPath,
+        "not its own root"
+    );
+    assert_eq!(h.status(a, MKDIR, &[b"/"], &[1]), Status::InvalidPath);
+    assert_eq!(
+        h.status(a, RENAME, &[b"", b"y"], &[0, 1]),
+        Status::InvalidPath
+    );
+    assert_eq!(
+        h.status(a, RENAME, &[b"x", b"/"], &[1, 1]),
+        Status::InvalidPath
+    );
+    // A capability to a file, or to nothing, is refused.
+    assert_eq!(h.derive(ALICE, "b/secret", 0), Err(Status::NotADirectory));
+    assert_eq!(h.derive(ALICE, "c", 0), Err(Status::NotFound));
+    // Deriving twice gives the same capability; a narrower one is another.
+    assert_eq!(h.derive(ALICE, "a", RIGHT_WRITE), Ok(a));
+    let ab = h.derive(a, "", 0).unwrap();
+    assert_ne!(ab, a);
+    assert_eq!(
+        h.derive(ALICE, "a", 0),
+        Ok(ab),
+        "same directory, rights and identity"
+    );
+    // Writes through a derived capability keep the identity it came from.
+    assert_eq!(h.log(ALICE, "a/x")[0].principal, 1000);
+}
+
+#[test]
+fn unknown_badges_and_bad_requests_are_refused() {
+    let mut h = Harness::new();
+    assert_eq!(h.status(0, INFO, &[], &[]), Status::UnknownCapability);
+    assert_eq!(h.status(8, INFO, &[], &[]), Status::UnknownCapability);
+    assert_eq!(
+        h.status(MINTED | 1, INFO, &[], &[]),
+        Status::UnknownCapability
+    );
+    assert_eq!(h.status(ALICE, 99, &[], &[]), Status::BadRequest);
+    assert_eq!(
+        h.status(ALICE, STAT, &[], &[]),
+        Status::BadRequest,
+        "missing words"
+    );
+    assert_eq!(
+        h.status(ALICE, STAT, &[], &[5000]),
+        Status::BadRequest,
+        "past the buffer"
+    );
+    assert_eq!(
+        h.status(ALICE, STAT, &[&[0xff]], &[1]),
+        Status::InvalidPath,
+        "not UTF-8"
+    );
+    assert_eq!(
+        h.status(ALICE, WRITE, &[b"f"], &[1, 0, 2]),
+        Status::BadRequest,
+        "mode"
+    );
+    assert_eq!(
+        h.status(ALICE, DERIVE, &[], &[0, 2]),
+        Status::BadRequest,
+        "rights"
+    );
+    assert_eq!(h.call(ALICE, ATTACH, &[], &[]), Outcome::Attach);
+    assert_eq!(
+        h.status(MINTED, ATTACH, &[], &[]),
+        Status::UnknownCapability
+    );
+}
+
+#[test]
+fn a_transaction_commits_everything_at_once_or_nothing() {
+    let mut h = Harness::new();
+    h.ok(ALICE, BEGIN, &[], &[]);
+    assert_eq!(h.status(ALICE, BEGIN, &[], &[]), Status::TransactionOpen);
+    h.mkdir(ALICE, "etc");
+    h.write(ALICE, "etc/a", b"1", REPLACE).unwrap();
+    h.write(ALICE, "etc/b", b"2", REPLACE).unwrap();
+    assert_eq!(
+        h.read(ALICE, "etc/a"),
+        Err(Status::NotFound),
+        "reads see the last commit"
+    );
+    let commits = h.log(ALICE, "").len();
+    let m = h.ok(ALICE, COMMIT, &[b"setup"], &[5]);
+    assert!(m.words[0] > 0, "new bytes");
+    assert_eq!(
+        h.log(ALICE, "").len(),
+        commits + 1,
+        "one commit for three changes"
+    );
+    assert_eq!(h.read(ALICE, "etc/b").unwrap(), b"2");
+    assert_eq!(h.store_message(), "setup");
+
+    // A transaction whose last change fails to apply leaves no trace.
+    h.ok(ALICE, BEGIN, &[], &[]);
+    h.write(ALICE, "etc/c", b"3", REPLACE).unwrap();
+    h.ok(ALICE, REMOVE, &[b"nope"], &[4]);
+    assert_eq!(h.status(ALICE, COMMIT, &[], &[0]), Status::NotFound);
+    assert_eq!(h.read(ALICE, "etc/c"), Err(Status::NotFound));
+    assert_eq!(h.status(ALICE, COMMIT, &[], &[0]), Status::NoTransaction);
+
+    // Abort drops the staged changes.
+    h.ok(ALICE, BEGIN, &[], &[]);
+    h.write(ALICE, "etc/d", b"4", REPLACE).unwrap();
+    h.ok(ALICE, ABORT, &[], &[]);
+    assert_eq!(h.status(ALICE, ABORT, &[], &[]), Status::NoTransaction);
+    assert_eq!(h.read(ALICE, "etc/d"), Err(Status::NotFound));
+}
+
+impl Harness {
+    fn store_message(&mut self) -> String {
+        self.v.store().head_commit().message.clone()
+    }
+}
+
+#[test]
+fn transactions_of_two_capabilities_do_not_see_each_other() {
+    let mut h = Harness::new();
+    h.ok(ALICE, BEGIN, &[], &[]);
+    h.ok(BOB, BEGIN, &[], &[]);
+    h.write(ALICE, "a", b"1", REPLACE).unwrap();
+    h.write(BOB, "b", b"2", REPLACE).unwrap();
+    h.ok(BOB, COMMIT, &[], &[0]);
+    assert_eq!(h.read(BOB, "a"), Err(Status::NotFound));
+    h.ok(ALICE, COMMIT, &[], &[0]);
+    assert_eq!(
+        h.read(BOB, "a").unwrap(),
+        b"1",
+        "applied on the newest head"
+    );
+    assert_eq!(h.read(ALICE, "b").unwrap(), b"2");
+    for b in 0..MAX_TRANSACTIONS as u64 {
+        let id = h.derive(ALICE, "", if b % 2 == 0 { 0 } else { RIGHT_WRITE });
+        let badge = match b {
+            0 | 1 => id.unwrap(),
+            _ => {
+                h.mkdir(ALICE, &std::format!("d{b}"));
+                h.derive(ALICE, &std::format!("d{b}"), 0).unwrap()
+            }
+        };
+        h.ok(badge, BEGIN, &[], &[]);
+    }
+    assert_eq!(h.status(ALICE, BEGIN, &[], &[]), Status::Busy);
+}
+
+#[test]
+fn appends_extend_the_file_as_the_transaction_left_it() {
+    let mut h = Harness::new();
+    h.write(ALICE, "f", b"ab", REPLACE).unwrap();
+    h.write(ALICE, "f", b"cd", APPEND).unwrap();
+    assert_eq!(
+        h.read(ALICE, "f").unwrap(),
+        b"abcd",
+        "outside a transaction"
+    );
+    h.write(ALICE, "new", b"x", APPEND).unwrap();
+    assert_eq!(h.read(ALICE, "new").unwrap(), b"x", "created if missing");
+
+    h.ok(ALICE, BEGIN, &[], &[]);
+    h.write(ALICE, "f", b"ef", APPEND).unwrap();
+    h.write(ALICE, "f", b"gh", APPEND).unwrap();
+    h.ok(ALICE, MKDIR, &[b"d"], &[1]);
+    h.write(ALICE, "g", b"1", APPEND).unwrap();
+    h.ok(ALICE, RENAME, &[b"g", b"h"], &[1, 1]);
+    assert_eq!(h.write(ALICE, "g", b"2", APPEND), Err(Status::Conflict));
+    assert_eq!(h.write(ALICE, "h", b"2", APPEND), Err(Status::Conflict));
+    h.ok(ALICE, COMMIT, &[], &[0]);
+    assert_eq!(h.read(ALICE, "f").unwrap(), b"abcdefgh");
+    assert_eq!(h.read(ALICE, "h").unwrap(), b"1");
+
+    // Large files go in pieces, staged within the transaction limit.
+    h.ok(ALICE, BEGIN, &[], &[]);
+    let chunk = [7u8; 4000];
+    let mut expected = Vec::new();
+    for _ in 0..20 {
+        h.write(ALICE, "big", &chunk, APPEND).unwrap();
+        expected.extend_from_slice(&chunk);
+    }
+    h.ok(ALICE, COMMIT, &[], &[0]);
+    assert_eq!(h.read(ALICE, "big").unwrap(), expected);
+}
+
+#[test]
+fn a_transaction_cannot_stage_more_than_its_limit() {
+    let mut h = Harness::new();
+    h.ok(ALICE, BEGIN, &[], &[]);
+    let chunk = [1u8; 4000];
+    let mut result = Ok(());
+    for _ in 0..(MAX_STAGED_BYTES / chunk.len() + 1) {
+        result = h.write(ALICE, "f", &chunk, APPEND);
+        if result.is_err() {
+            break;
+        }
+    }
+    assert_eq!(result, Err(Status::TooLarge));
+}
+
+#[test]
+fn storage_is_charged_to_the_principal_and_limited() {
+    let mut h = Harness::new();
+    h.write(BOB, "small", &[1; 1000], REPLACE).unwrap();
+    let after_small = h.v.charged(1001);
+    assert!(after_small >= 1000, "{after_small}");
+    assert_eq!(h.v.charged(1000), 0, "nothing charged to alice");
+    let big = vec![2u8; 4000];
+    let mut result = Ok(());
+    for i in 0..40 {
+        // Different contents each time, so nothing deduplicates.
+        let mut data = big.clone();
+        data[0] = i as u8;
+        result = h.write(BOB, &std::format!("f{i}"), &data, REPLACE);
+        if result.is_err() {
+            break;
+        }
+    }
+    assert_eq!(result, Err(Status::OverQuota));
+    // File data never passes the limit; a commit's trees can take the charge a little past it.
+    assert!(
+        h.v.charged(1001) <= (64 << 10) + 4 * 4096,
+        "{}",
+        h.v.charged(1001)
+    );
+    // Alice has no limit.
+    for i in 0..40 {
+        let mut data = big.clone();
+        data[0] = i as u8;
+        h.write(ALICE, &std::format!("a{i}"), &data, REPLACE)
+            .unwrap();
+    }
+    let info = h.ok(BOB, INFO, &[], &[]);
+    assert_eq!(info.words[3], h.v.charged(1001));
+    assert_eq!(info.words[4], 64 << 10);
+}
+
+#[test]
+fn charges_are_recounted_from_history_when_reopened() {
+    let mut h = Harness::new();
+    h.write(BOB, "f", &[3; 3000], REPLACE).unwrap();
+    h.write(ALICE, "g", &[4; 3500], REPLACE).unwrap();
+    let (bob, alice) = (h.v.charged(1001), h.v.charged(1000));
+    let dev = Store::open(h.v.store.into_device()).unwrap();
+    let v = Vstore::new(dev, 2, 3_000);
+    assert_eq!((v.charged(1001), v.charged(1000)), (bob, alice));
+}
+
+#[test]
+fn minted_badges_carry_the_run_and_stay_apart_from_svcmgrs() {
+    let mut h = Harness::new();
+    let a = h.derive(ALICE, "", 0).unwrap();
+    assert_eq!(a, MINTED | (1 << 32) | 1);
+    h.v.forget(a);
+    assert_eq!(h.status(a, INFO, &[], &[]), Status::UnknownCapability);
+    let store = Store::open(h.v.store.into_device()).unwrap();
+    let mut v = Vstore::new(store, 2, 3_000);
+    let mut buf = [0u8; BUFFER_BYTES];
+    let m = message(DERIVE, &[0, 0]);
+    let second = v.handle(ALICE, &identity, &m, &mut buf, 3_001);
+    assert_eq!(
+        second,
+        Outcome::Mint {
+            badge: MINTED | (2 << 32) | 1,
+            fresh: true
+        },
+        "a later run never reuses an earlier run's badges"
+    );
+}
+
+#[test]
+fn listings_and_logs_come_in_buffer_sized_pages() {
+    let mut h = Harness::new();
+    h.mkdir(ALICE, "d");
+    h.ok(ALICE, BEGIN, &[], &[]);
+    let names: Vec<String> = (0..200).map(|i| std::format!("file-{i:03}")).collect();
+    for n in &names {
+        h.write(ALICE, &std::format!("d/{n}"), n.as_bytes(), REPLACE)
+            .unwrap();
+    }
+    h.ok(ALICE, COMMIT, &[], &[0]);
+    let mut seen = Vec::new();
+    loop {
+        let m = h.ok(ALICE, LIST, &[b"d"], &[1, seen.len() as u64]);
+        assert_eq!(m.words[1], 200);
+        let records = ListRecord::decode_all(&h.buf, m.words[0] as usize).unwrap();
+        assert!(!records.is_empty());
+        seen.extend(records);
+        if seen.len() == 200 {
+            break;
+        }
+    }
+    assert!(seen.iter().map(|r| &r.name).eq(names.iter()));
+    assert!(
+        seen.iter()
+            .all(|r| r.kind == EntryKind::File && r.size == 8)
+    );
+
+    for i in 0..50 {
+        h.write(ALICE, "f", &[i], REPLACE).unwrap();
+    }
+    let first = h.ok(ALICE, LOG, &[b"f"], &[1, 0]);
+    let per = (BUFFER_BYTES / LOG_RECORD_BYTES) as u64;
+    assert_eq!((first.words[0], first.words[1]), (per, 1));
+    let rest = h.ok(ALICE, LOG, &[b"f"], &[1, per]);
+    assert_eq!((rest.words[0], rest.words[1]), (50 - per, 0));
+    let stat = h.ok(ALICE, STAT, &[b"d"], &[1]);
+    assert_eq!(stat.words[0], 2);
+}
+
+#[test]
+fn reading_in_pieces_follows_new_commits() {
+    let mut h = Harness::new();
+    let data: Vec<u8> = (0..10_000u32).map(|i| i as u8).collect();
+    h.ok(ALICE, BEGIN, &[], &[]);
+    h.write(ALICE, "f", &data[..4000], REPLACE).unwrap();
+    h.write(ALICE, "f", &data[4000..8000], APPEND).unwrap();
+    h.write(ALICE, "f", &data[8000..], APPEND).unwrap();
+    h.ok(ALICE, COMMIT, &[], &[0]);
+    assert_eq!(h.read(ALICE, "f").unwrap(), data);
+    h.write(ALICE, "f", b"new", REPLACE).unwrap();
+    assert_eq!(
+        h.read(ALICE, "f").unwrap(),
+        b"new",
+        "the cache follows the head"
+    );
+    let past = h.ok(ALICE, READ, &[b"f"], &[1, 100]);
+    assert_eq!(
+        (past.words[0], past.words[1]),
+        (0, 3),
+        "past the end reads nothing"
+    );
+}

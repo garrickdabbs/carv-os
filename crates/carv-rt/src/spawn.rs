@@ -116,6 +116,11 @@ pub struct Spec<'a> {
     pub arg: u64,
     /// A notification (parent's slot) signalled when the child's thread ends.
     pub exit_notification: Option<u64>,
+    /// A slot of the child's CSpace (at least [`init::FIRST_FREE`]) that gets a capability to
+    /// that CSpace itself, with `WRITE` only: a server that mints badged copies of its own
+    /// endpoint for its clients (`CSPACE_COPY` into its own CSpace) needs one. `None` for
+    /// everything else.
+    pub own_cspace: Option<u64>,
 }
 
 impl<'a> Spec<'a> {
@@ -130,6 +135,7 @@ impl<'a> Spec<'a> {
             regions: &[],
             arg: 0,
             exit_notification: None,
+            own_cspace: None,
         }
     }
 }
@@ -142,7 +148,8 @@ pub enum SpawnError {
     Elf(carv_elf::Error),
     /// A region is not page aligned or lies outside user memory.
     BadRegion,
-    /// A grant names a slot outside `FIRST_FREE..` the child's CSpace size.
+    /// A grant (or [`Spec::own_cspace`]) names a slot outside `FIRST_FREE..` the child's CSpace
+    /// size, or `own_cspace` names a slot a grant also fills.
     BadGrant,
     /// The parent has no free slots for the child's objects.
     NoSlots,
@@ -197,10 +204,11 @@ pub fn spawn<K: Kernel>(
         0 => carv_abi::cspace::DEFAULT_SLOTS,
         n => n,
     };
-    if spec
-        .grants
-        .iter()
-        .any(|g| g.to < init::FIRST_FREE || g.to >= cspace_slots)
+    let bad = |to: u64| to < init::FIRST_FREE || to >= cspace_slots;
+    if spec.grants.iter().any(|g| bad(g.to))
+        || spec
+            .own_cspace
+            .is_some_and(|to| bad(to) || spec.grants.iter().any(|g| g.to == to))
     {
         return Err(SpawnError::BadGrant);
     }
@@ -313,6 +321,9 @@ fn build<K: Kernel>(
     }
     for g in spec.grants {
         k.copy_cap(child.cspace, g.slot, g.to, g.rights, g.badge)?;
+    }
+    if let Some(to) = spec.own_cspace {
+        k.copy_cap(child.cspace, child.cspace, to, Rights::WRITE, 0)?;
     }
     k.bind_cspace(child.thread, child.cspace)?;
     if let Some(n) = spec.exit_notification {
@@ -585,6 +596,54 @@ mod tests {
         child.reclaim(&mut k, &mut slots).unwrap();
         assert_eq!(k.calls.last(), Some(&Call::Reclaim(10)));
         assert_eq!(slots.available(), 8, "slots given back");
+    }
+
+    #[test]
+    fn a_minting_server_gets_its_own_cspace_write_only() {
+        let image = elf();
+        let grants = [Grant {
+            slot: 9,
+            to: 6,
+            rights: Rights::READ | Rights::WRITE | Rights::GRANT,
+            badge: 0,
+        }];
+        let spec = Spec {
+            grants: &grants,
+            own_cspace: Some(7),
+            ..Spec::new(&image, 0, 4096)
+        };
+        let mut k = Fake::default();
+        let mut slots = SlotAllocator::new(10, 4);
+        let child = spawn(&mut k, 0, &mut slots, &spec).unwrap();
+        let copies: Vec<&Call> = k
+            .calls
+            .iter()
+            .filter(|c| matches!(c, Call::Copy(..)))
+            .collect();
+        assert_eq!(
+            copies.last(),
+            Some(&&Call::Copy(
+                child.cspace,
+                child.cspace,
+                7,
+                Rights::WRITE.bits(),
+                0
+            )),
+            "after the grants, before the thread starts"
+        );
+        // It may not land outside the CSpace, below FIRST_FREE, or on a granted slot.
+        for to in [init::IRQ_CONTROL, 6, 64] {
+            let bad = Spec {
+                grants: &grants,
+                own_cspace: Some(to),
+                ..Spec::new(&image, 0, 4096)
+            };
+            assert_eq!(
+                spawn(&mut k, 0, &mut slots, &bad),
+                Err(SpawnError::BadGrant),
+                "slot {to}"
+            );
+        }
     }
 
     #[test]

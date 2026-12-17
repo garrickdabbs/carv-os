@@ -1,0 +1,13 @@
+[package]
+name = "vstorecheck"
+description = "CarvOS vstore test client: writes through a directory capability, checks provenance in the log, a read-only capability and its storage limit (P5.5)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[target.'cfg(target_os = "none")'.dependencies]
+carv-rt = { path = "../../crates/carv-rt" }
+vstore = { path = "../../services/vstore" }

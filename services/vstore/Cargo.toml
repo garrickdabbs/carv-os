@@ -1,0 +1,19 @@
+[package]
+name = "vstore"
+description = "CarvOS versioned object store service: directory capabilities with attenuation, transactions, provenance and storage quotas over blkd (P5.5)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]
+carv-abi = { path = "../../crates/carv-abi" }
+carv-vstore-core = { path = "../../crates/carv-vstore-core" }
+svcmgr = { path = "../svcmgr" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+blkd = { path = "../blkd" }
+carv-rt = { path = "../../crates/carv-rt" }
+timed = { path = "../timed" }

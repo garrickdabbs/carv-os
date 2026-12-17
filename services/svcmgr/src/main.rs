@@ -20,18 +20,26 @@ mod service_manager {
     use alloc::vec::Vec;
 
     use carv_initrd::{Hash, Hex, Initrd};
+    use carv_rt::carv_abi::map;
     use carv_rt::carv_abi::{ObjectType, Rights, init, thread_exit, thread_state};
     use carv_rt::slots::SlotAllocator;
     use carv_rt::spawn::{self, Child, Grant, Spec, SysKernel};
+    use carv_rt::sys::Space;
     use carv_rt::{println, runtime, sys};
     use svcmgr::{
-        CONSOLE_SLOT, ConsoleRole, DEVICE_CONTROL_SLOT, Decision, IRQ_SLOT, PCI_SLOT, PORTS_SLOT,
-        READY_SLOT, SERVES_SLOT, Service, USES_SLOT,
+        CONSOLE_SLOT, ConsoleRole, DEVICE_CONTROL_SLOT, Decision, IDENTITY_SLOT, IRQ_SLOT,
+        MINT_CSPACE_SLOTS, OWN_CSPACE_SLOT, PCI_SLOT, PORTS_SLOT, READY_SLOT, SERVES_SLOT, Service,
+        USES_SLOT, identity,
     };
+
+    /// Where `svcmgr` maps the identity table (above the heap's range).
+    const IDENTITY_VA: u64 = 0x30_0000_0000;
 
     /// A service and what `svcmgr` knows about its current run.
     struct Running<'a> {
         config: Service<'a>,
+        /// Its index in the configuration: its identity table entry and budget id.
+        index: usize,
         image: &'a [u8],
         hash: Hash,
         /// Badge on the current run's console and endpoint capabilities: a new one for every
@@ -62,6 +70,8 @@ mod service_manager {
         endpoints: Vec<(&'static str, u64)>,
         /// The badge the next console client run gets (0 is the server's).
         next_badge: core::cell::Cell<u64>,
+        /// The identity table Frame, mapped writable at [`IDENTITY_VA`], if a service mints.
+        identities: Option<u64>,
     }
 
     /// The service manager's main loop.
@@ -120,15 +130,28 @@ mod service_manager {
                 None => return,
             }
         }
+        let identities = if configs.iter().any(|c| c.mint) {
+            let Some(frame) = create(&mut slots, ObjectType::Frame) else {
+                return;
+            };
+            if let Err(e) = sys::frame_map(frame, IDENTITY_VA, map::WRITE, Space::Own) {
+                println!("svcmgr: cannot map the identity table: {e:?}");
+                return;
+            }
+            Some(frame)
+        } else {
+            None
+        };
         let shared = Shared {
             events,
             console,
             endpoints,
             next_badge: core::cell::Cell::new(1),
+            identities,
         };
 
         let mut services: Vec<Running<'_>> = Vec::new();
-        for config in configs {
+        for (index, config) in configs.into_iter().enumerate() {
             let Some(file) = initrd.find(config.binary) else {
                 println!(
                     "svcmgr: {}: {} is not in the initrd; skipped",
@@ -153,6 +176,7 @@ mod service_manager {
             );
             let mut s = Running {
                 config,
+                index,
                 image: file.data,
                 hash: file.hash,
                 badge: 0,
@@ -343,10 +367,25 @@ mod service_manager {
                 .map(|(_, ep)| *ep)
         };
         if let Some(ep) = s.config.serves.and_then(endpoint) {
+            // A minting server copies its endpoint (badged) into its own CSpace and hands the
+            // copies to clients, which takes GRANT on the source.
+            let rights = if s.config.mint {
+                Rights::READ | Rights::WRITE | Rights::GRANT
+            } else {
+                Rights::READ | Rights::WRITE
+            };
             grants.push(Grant {
                 slot: ep,
                 to: SERVES_SLOT,
-                rights: Rights::READ | Rights::WRITE,
+                rights,
+                badge: 0,
+            });
+        }
+        if let (true, Some(table)) = (s.config.mint, shared.identities) {
+            grants.push(Grant {
+                slot: table,
+                to: IDENTITY_SLOT,
+                rights: Rights::READ,
                 badge: 0,
             });
         }
@@ -434,6 +473,33 @@ mod service_manager {
         }
     }
 
+    /// Writes the identity table entry of the run about to start (badge word last, so a
+    /// minting server reading the table never pairs a badge with another run's fields); a run
+    /// without a badge clears the entry.
+    fn record_identity(s: &Running<'_>, shared: &Shared) {
+        if shared.identities.is_none() || s.index >= identity::ENTRIES {
+            return;
+        }
+        let entry = svcmgr::identity_of(&s.config, s.index, s.badge, s.hash).encode();
+        let base = (IDENTITY_VA as usize + s.index * identity::ENTRY_BYTES) as *mut u64;
+        let word = |i: usize| {
+            let mut w = [0; 8];
+            w.copy_from_slice(&entry[i * 8..i * 8 + 8]);
+            u64::from_le_bytes(w)
+        };
+        // SAFETY: `shared.identities` is the Frame mapped writable at IDENTITY_VA for the whole
+        // life of `svcmgr` (`main`), and entry `s.index` < ENTRIES lies inside its 4096 bytes.
+        // Readers (minting servers) only read it; volatile writes keep the order below.
+        unsafe {
+            base.write_volatile(0);
+            for i in 1..identity::ENTRY_BYTES / 8 {
+                base.add(i).write_volatile(word(i));
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            base.write_volatile(word(0));
+        }
+    }
+
     /// Logs the start of a service's next run.
     fn announce(s: &Running<'_>) {
         println!(
@@ -451,11 +517,14 @@ mod service_manager {
             s.badge = shared.next_badge.get();
             shared.next_badge.set(s.badge + 1);
         }
+        record_identity(s, shared);
         let grants = grants_for(s, shared);
         let spec = Spec {
             grants: &grants,
             arg: s.config.arg.unwrap_or(u64::from(s.restarts) + 1),
             exit_notification: Some(shared.events),
+            own_cspace: s.config.mint.then_some(OWN_CSPACE_SLOT),
+            cspace_slots: if s.config.mint { MINT_CSPACE_SLOTS } else { 0 },
             ..Spec::new(s.image, s.config.cpu_ns, s.config.memory_bytes)
         };
         match spawn::spawn(&mut SysKernel, init::ROOT_BUDGET, slots, &spec) {

@@ -26,6 +26,9 @@
 //! | `pci=<vendor>:<device>[@<n>]` | a PciDevice capability for the `n`-th (from 0) function with that id, ids in hex (slot [`PCI_SLOT`], ADR-0006) | none |
 //! | `serves=<name>` | serves the endpoint called `name`: gets it unbadged (slot [`SERVES_SLOT`]) | none |
 //! | `uses=<name>[,<name>…]` | a client of those endpoints: gets each, write-only and badged with a number of its own, at slots [`USES_SLOT`] onwards in the order listed (at most [`MAX_USES`]) | none |
+//! | `principal=<uid>` | the user the service acts for, recorded in its [`identity`] (`vstore` writes it into every commit the service makes) | 0, the system |
+//! | `storage=<n>[K\|M]` | storage its principal may use in `vstore`, in bytes, KiB or MiB; 0 is no limit | 0 |
+//! | `mint` | for a `serves=` service that hands out capabilities of its own (`vstore`): its endpoint comes with `GRANT`, it gets a write-only capability to its own CSpace (slot [`OWN_CSPACE_SLOT`], [`MINT_CSPACE_SLOTS`] slots) to mint badged copies, and a read-only capability to the [`identity`] table (slot [`IDENTITY_SLOT`]) | off |
 //! | `restart=no` | leave the service stopped when it ends (for programs that finish) | restart |
 //! | `kill-once` | test hook: kill the service once after it reports ready, to exercise restarts | off |
 //!
@@ -33,6 +36,9 @@
 //! Every endpoint a service `uses=` must be one some service `serves=`. Each run of a client gets
 //! a new badge, shared by all its endpoint and console capabilities, so a server never mixes up
 //! a dead run's state with its successor's.
+//! `svcmgr` records each badged run's principal, storage limit and binary hash in the
+//! [`identity`] table before starting it, so a `mint` server can tell who a badge belongs to
+//! without trusting the client.
 //! Device capabilities are created once, from the IRQ-control capability `init` grants `svcmgr`,
 //! and granted afresh to every run of the service.
 //!
@@ -95,6 +101,15 @@ pub const SERVES_SLOT: u64 = carv_abi::init::FIRST_FREE + 5;
 pub const USES_SLOT: u64 = carv_abi::init::FIRST_FREE + 6;
 /// Most endpoints one service may use.
 pub const MAX_USES: usize = 4;
+/// The [`identity`] table frame of a `mint` service (read-only).
+pub const IDENTITY_SLOT: u64 = carv_abi::init::FIRST_FREE + 10;
+/// A `mint` service's write-only capability to its own CSpace.
+pub const OWN_CSPACE_SLOT: u64 = carv_abi::init::FIRST_FREE + 11;
+/// The first slot a `mint` service may use for itself.
+pub const MINT_FIRST_OWN_SLOT: u64 = carv_abi::init::FIRST_FREE + 12;
+/// Slots in a `mint` service's CSpace: every capability it mints keeps a slot (ABI v1 cannot
+/// delete a single capability), so it gets the largest CSpace there is.
+pub const MINT_CSPACE_SLOTS: u64 = carv_abi::cspace::MAX_SLOTS;
 /// The slot in `svcmgr`'s own CSpace where `init` puts the IRQ-control capability, from which
 /// `svcmgr` creates device capabilities.
 pub const DEVICE_CONTROL_SLOT: u64 = carv_abi::init::FIRST_FREE;
@@ -139,6 +154,12 @@ pub struct Service<'a> {
     pub uses: Vec<&'a str>,
     /// Restart when it ends.
     pub restart: bool,
+    /// The user it acts for (0 = the system).
+    pub principal: u64,
+    /// Storage its principal may use in `vstore`, in bytes (0 = no limit).
+    pub storage_bytes: u64,
+    /// It mints badged copies of the endpoint it serves.
+    pub mint: bool,
 }
 
 /// Which PCI function a `pci=` setting names.
@@ -169,6 +190,9 @@ impl<'a> Service<'a> {
             serves: None,
             uses: Vec::new(),
             restart: true,
+            principal: 0,
+            storage_bytes: 0,
+            mint: false,
         }
     }
 }
@@ -281,8 +305,22 @@ pub fn parse_config(text: &str) -> Result<Vec<Service<'_>>, ConfigError<'_>> {
                     }
                 }
                 None if word == "kill-once" => service.kill_once = true,
+                None if word == "mint" => service.mint = true,
+                Some(("principal", v)) => {
+                    service.principal = parse_number(v).ok_or(bad("bad uid"))?;
+                }
+                Some(("storage", v)) => {
+                    service.storage_bytes = parse_size(v).ok_or(bad("bad storage size"))?;
+                }
                 _ => return Err(bad("unknown setting")),
             }
+        }
+        if service.mint && service.serves.is_none() {
+            return Err(ConfigError {
+                line,
+                word: "mint",
+                reason: "only a service that serves an endpoint can mint",
+            });
         }
         reserved += service.cpu_ns;
         if reserved > SERVICES_CPU_NS {
@@ -376,6 +414,111 @@ fn parse_cpu(v: &str) -> Option<u64> {
         (v.strip_suffix("ms")?, 1_000_000)
     };
     digits.parse::<u64>().ok()?.checked_mul(unit)
+}
+
+/// The identity table: who each badge `svcmgr` hands out belongs to.
+///
+/// One 4 KiB Frame, written only by `svcmgr` and mapped read-only by every `mint` service.
+/// Entry `i` ([`ENTRY_BYTES`] bytes at `i * ENTRY_BYTES`) describes the current run of the `i`-th
+/// service of [`CONFIG_FILE`]: before starting a run with a badge, `svcmgr` writes the entry
+/// with the badge word zeroed, then the badge word last, so a reader that finds a badge also finds
+/// the rest of its entry. Badge 0 marks an empty entry (a service whose run has no badge).
+///
+/// | Bytes | Field |
+/// |---|---|
+/// | 0..8 | badge |
+/// | 8..16 | principal (uid) |
+/// | 16..24 | budget id: the service's index in [`CONFIG_FILE`] plus 1, the same across restarts |
+/// | 24..32 | storage limit in bytes (0 = none) |
+/// | 32..64 | BLAKE3 of the binary |
+///
+/// All integers are little-endian.
+pub mod identity {
+    /// Bytes of the table.
+    pub const TABLE_BYTES: usize = 4096;
+    /// Bytes of one entry.
+    pub const ENTRY_BYTES: usize = 64;
+    /// Entries in the table: services past this many get none.
+    pub const ENTRIES: usize = TABLE_BYTES / ENTRY_BYTES;
+
+    /// One badge's identity.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Identity {
+        /// The badge on the run's endpoint and console capabilities (nonzero).
+        pub badge: u64,
+        /// The user it acts for.
+        pub principal: u64,
+        /// The budget its storage is charged to.
+        pub budget: u64,
+        /// Storage its principal may use, in bytes (0 = no limit).
+        pub storage_bytes: u64,
+        /// BLAKE3 of the program's binary, as `svcmgr` verified it.
+        pub program: [u8; 32],
+    }
+
+    impl Identity {
+        /// The entry's bytes.
+        pub fn encode(&self) -> [u8; ENTRY_BYTES] {
+            let mut out = [0; ENTRY_BYTES];
+            for (i, w) in [self.badge, self.principal, self.budget, self.storage_bytes]
+                .into_iter()
+                .enumerate()
+            {
+                out[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+            }
+            out[32..].copy_from_slice(&self.program);
+            out
+        }
+
+        /// Decodes an entry; `None` for an empty one.
+        pub fn decode(bytes: &[u8; ENTRY_BYTES]) -> Option<Self> {
+            let word = |i: usize| {
+                let mut w = [0; 8];
+                w.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
+                u64::from_le_bytes(w)
+            };
+            let mut program = [0; 32];
+            program.copy_from_slice(&bytes[32..]);
+            let id = Self {
+                badge: word(0),
+                principal: word(1),
+                budget: word(2),
+                storage_bytes: word(3),
+                program,
+            };
+            (id.badge != 0).then_some(id)
+        }
+    }
+
+    /// The identity of `badge` in a copy of the table; `None` for badge 0 or an unknown badge.
+    pub fn lookup(table: &[u8; TABLE_BYTES], badge: u64) -> Option<Identity> {
+        if badge == 0 {
+            return None;
+        }
+        table
+            .as_chunks::<ENTRY_BYTES>()
+            .0
+            .iter()
+            .filter_map(Identity::decode)
+            .find(|id| id.badge == badge)
+    }
+}
+
+/// The identity entry for a run of `service`, the `index`-th service of [`CONFIG_FILE`], with
+/// `badge` and binary hash `program`.
+pub fn identity_of(
+    service: &Service<'_>,
+    index: usize,
+    badge: u64,
+    program: [u8; 32],
+) -> identity::Identity {
+    identity::Identity {
+        badge,
+        principal: service.principal,
+        budget: index as u64 + 1,
+        storage_bytes: service.storage_bytes,
+        program,
+    }
 }
 
 /// What to do about a service whose thread ended.
@@ -473,6 +616,51 @@ mod tests {
             reason("a console-server\nb console-server"),
             "only one service can serve the console"
         );
+    }
+
+    #[test]
+    fn parses_identity_and_minting_settings() {
+        let text = "vstore serves=vstore mint\ncheck uses=vstore principal=1000 storage=64K\n";
+        let services = parse_config(text).unwrap();
+        assert!(services[0].mint);
+        assert_eq!(services[0].principal, 0, "the system by default");
+        assert_eq!(services[1].principal, 1000);
+        assert_eq!(services[1].storage_bytes, 64 << 10);
+        let reason = |t| parse_config(t).unwrap_err().reason;
+        assert_eq!(
+            reason("a mint"),
+            "only a service that serves an endpoint can mint"
+        );
+        assert_eq!(reason("a principal=alice"), "bad uid");
+        assert_eq!(reason("a storage=1G"), "bad storage size");
+    }
+
+    #[test]
+    fn identities_round_trip_and_are_found_by_badge() {
+        let config = parse_config("a\nb principal=7 storage=1M\n").unwrap();
+        let id = identity_of(&config[1], 1, 42, [9; 32]);
+        assert_eq!(
+            id,
+            identity::Identity {
+                badge: 42,
+                principal: 7,
+                budget: 2,
+                storage_bytes: 1 << 20,
+                program: [9; 32],
+            }
+        );
+        assert_eq!(identity::Identity::decode(&id.encode()), Some(id));
+        assert_eq!(
+            identity::Identity::decode(&[0; identity::ENTRY_BYTES]),
+            None,
+            "badge 0 is an empty entry"
+        );
+        let mut table = [0u8; identity::TABLE_BYTES];
+        let at = 5 * identity::ENTRY_BYTES;
+        table[at..at + identity::ENTRY_BYTES].copy_from_slice(&id.encode());
+        assert_eq!(identity::lookup(&table, 42), Some(id));
+        assert_eq!(identity::lookup(&table, 43), None);
+        assert_eq!(identity::lookup(&table, 0), None);
     }
 
     #[test]

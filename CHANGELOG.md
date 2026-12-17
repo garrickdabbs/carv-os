@@ -29,6 +29,18 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P5.5: the `vstore` service (#88, ADR-0009). `services/vstore` keeps a format-v1 volume on the
+  disk `blkd` serves (formatting a blank disk) and serves directory capabilities: badged copies
+  of its endpoint, each naming a directory, whose paths only lead downwards. `DERIVE` mints a
+  narrower one (a subdirectory, optionally read-only) that can be passed on. Changes commit at
+  once or, between `BEGIN` and `COMMIT`, as one commit; `LOG` lists who and what changed a path.
+  Every commit records the principal, budget and BLAKE3 of the program, which `vstore` reads
+  from `svcmgr`'s new identity table by badge, and its new bytes are charged to the principal
+  against its storage limit. `svcmgr` gains the `principal=`, `storage=` and `mint` settings,
+  and `carv_rt::spawn::Spec::own_cspace` gives a minting server a capability to its own
+  CSpace. 12 host tests for the service; the new `vstore` smoke scenario runs
+  `userland/vstorecheck` as user 1000 on two boots and checks the logged program hash against
+  `svcmgr`'s, a read-only refusal, the storage limit and that the commit survives the reboot.
 - P5.4: history API for `carv-vstore-core` (#87). `Store::commit` resolves a retained commit by
   ID; `log(path, limit)` lists the commits that changed a path with their provenance;
   `read_at`, `stat_at` and `list_at` read any retained commit; `commit_before(time)` finds the

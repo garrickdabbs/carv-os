@@ -49,7 +49,8 @@ const USERLAND_PACKAGES: &[&str] = &[INIT_PACKAGE, "hello"];
 /// Programs packed into the initrd (P3.3): the services (`services/*`) and the test clients
 /// `chatter` (console, `userland/chatter`, P3.4) and `blkcheck` (block device,
 /// `userland/blkcheck`, P4.1), `randcheck` (random numbers, `userland/randcheck`, P4.3) and
-/// `date` (wall-clock time, `userland/date`, P4.4).
+/// `date` (wall-clock time, `userland/date`, P4.4), and the versioned object store `vstore`
+/// with its test client `vstorecheck` (`userland/vstorecheck`, P5.5).
 /// `svcmgr` is started by `init` and starts the others as `svcmgr.conf` lists them.
 const SERVICE_PACKAGES: &[&str] = &[
     "svcmgr",
@@ -62,6 +63,8 @@ const SERVICE_PACKAGES: &[&str] = &[
     "randcheck",
     "timed",
     "date",
+    "vstore",
+    "vstorecheck",
 ];
 /// The `svcmgr.conf` of every image except the smoke scenarios that need another: the console
 /// service on COM1 (ports 0x3f8-0x3ff, interrupt 4), the block device service on the
@@ -86,6 +89,14 @@ const RAND_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f
 const DATE_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      timed   memory=2M cpu=500us ports=0x70:2 serves=time console\n\
      date    memory=1M cpu=500us uses=time console restart=no\n";
+/// The `vstore` smoke scenario's `svcmgr.conf`: the console, `blkd`, `timed`, `vstore` (minting
+/// directory capabilities, P5.5) and `vstorecheck` acting for user 1000 with a 64 KiB storage
+/// limit.
+const VSTORE_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
+     blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk console\n\
+     timed   memory=2M cpu=500us ports=0x70:2 serves=time console\n\
+     vstore  memory=16M cpu=1ms serves=vstore mint uses=blk,time console\n\
+     vstorecheck memory=2M cpu=500us uses=vstore principal=1000 storage=64K console restart=no\n";
 /// The `console` smoke scenario's `svcmgr.conf`: the console and two `chatter` clients.
 const CONSOLE_SERVICES: &str = "cons memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      chat1 binary=chatter arg=1 console restart=no\n\
@@ -942,7 +953,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 11 files",
+            "svcmgr: initrd holds 13 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
             "cons: console up (run 1)",
@@ -976,7 +987,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 11 files",
+            "svcmgr: initrd holds 13 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
             "cons: console up (run 1)",
@@ -1086,6 +1097,34 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         input: None,
         check: Some(check_date),
         reboot: None,
+    },
+    Scenario {
+        name: "vstore",
+        bios: false,
+        cmdline: "",
+        root_task: INIT_PACKAGE,
+        services: VSTORE_SERVICES,
+        expect: &[
+            "vstore: formatted a blank disk",
+            "vstore: volume up (run 1)",
+            "vstorecheck: principal 1000 budget 5 storage limit 65536",
+            "vstorecheck: no note yet",
+            "vstorecheck: committed generation 1",
+            "vstorecheck: log home/a/note: 1 commits, newest principal=1000 program=",
+            "vstorecheck: read-only capability refused a write",
+            "vstorecheck: a path cannot lead upwards",
+            "vstorecheck: storage limit refused ",
+            "vstorecheck: done",
+        ],
+        input: None,
+        check: Some(check_vstore_provenance),
+        reboot: Some(&[
+            "vstore: volume up (run 1)",
+            "vstorecheck: read back generation 1",
+            "vstorecheck: committed generation 2",
+            "vstorecheck: log home/a/note: 2 commits, newest principal=1000 program=",
+            "vstorecheck: done",
+        ]),
     },
     Scenario {
         name: "panic",
@@ -1211,6 +1250,34 @@ fn check_rand_samples(log: &str) -> Result<(), String> {
             "expected one sample digest per boot, found {digests:?}"
         )),
     }
+}
+
+/// The `vstore` scenario's check: on each boot the program hash `log` shows for the newest
+/// commit to the note is the BLAKE3 `svcmgr` recorded for `vstorecheck`'s binary.
+fn check_vstore_provenance(log: &str) -> Result<(), String> {
+    for (i, boot) in log.split(REBOOT_MARK).enumerate() {
+        let recorded = boot
+            .lines()
+            .find_map(|l| l.split_once("svcmgr: vstorecheck: "))
+            .and_then(|(_, rest)| rest.split_once("blake3 "))
+            .map(|(_, h)| h.trim())
+            .ok_or(format!(
+                "boot {}: svcmgr recorded no hash for vstorecheck",
+                i + 1
+            ))?;
+        let logged = boot
+            .lines()
+            .find_map(|l| l.split_once("newest principal=1000 program="))
+            .map(|(_, h)| h.trim())
+            .ok_or(format!("boot {}: vstorecheck printed no log entry", i + 1))?;
+        if recorded != logged {
+            return Err(format!(
+                "boot {}: log names program {logged}, svcmgr ran {recorded}",
+                i + 1
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The `console` scenario's check: every line each `chatter` wrote arrived whole, although the
@@ -2078,7 +2145,7 @@ fn test(args: &[String]) -> Result<(), String> {
     }
     if opts.integration {
         results.push((
-            "boot smoke (UEFI, BIOS, hello, restart, console, blk, rand, date, panic, double fault, page fault, stack overflow, OOM)",
+            "boot smoke (UEFI, BIOS, hello, restart, console, blk, rand, date, vstore, panic, double fault, page fault, stack overflow, OOM)",
             run_smoke(opts.release, opts.timeout, None)
                 .map(|()| format!("{} scenarios passed", SMOKE_SCENARIOS.len())),
         ));
@@ -2470,6 +2537,24 @@ fn elf64_entry(bytes: &[u8]) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vstore_check_compares_the_logged_program_with_svcmgrs_hash() {
+        let boot = |hash: &str| {
+            format!(
+                "svcmgr: vstorecheck: 9 bytes, blake3 abcd\nvstorecheck: log home/a/note: 1 commits, newest principal=1000 program={hash}\n"
+            )
+        };
+        let good = format!("{}{REBOOT_MARK}{}", boot("abcd"), boot("abcd"));
+        assert_eq!(check_vstore_provenance(&good), Ok(()));
+        let bad = format!("{}{REBOOT_MARK}{}", boot("abcd"), boot("abce"));
+        assert!(
+            check_vstore_provenance(&bad)
+                .unwrap_err()
+                .contains("boot 2")
+        );
+        assert!(check_vstore_provenance("nothing").is_err());
+    }
 
     fn header(entry: u64) -> Vec<u8> {
         let mut h = vec![0u8; 64];
