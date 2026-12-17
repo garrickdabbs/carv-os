@@ -29,6 +29,11 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P5.1: `docs/vstore-format.md`, the versioned object store's on-disk format v1, and ADR-0007
+  (proposed) (#84). Copy-on-write objects (64 KiB blobs, chunk lists, trees, commits with
+  provenance, refs) on 4 KiB blocks; BLAKE3 IDs over content with locations carried in 48-byte
+  pointers; A/B superblocks; free space derived from reachability instead of an on-disk map; GC by
+  retention policy and history grafts; test vectors for the IDs.
 - P4.4: `timed`, the wall-clock time service, and `date` (#82). New pure crate `carv-rtc` reads
   the CMOS real-time clock consistently (waits out updates, rereads until two reads agree),
   decodes BCD/binary and 12/24-hour registers and converts dates to and from Unix time. `timed`

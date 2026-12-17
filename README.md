@@ -248,6 +248,7 @@ xtask/           cargo xtask: build, limine, image, run, smoke, test, perf, docs
 docs/PLAN.md     design, roadmap with task IDs, GitHub infrastructure, status
 docs/abi.md      syscall and IPC ABI (v1, ADR-0002 plus the accepted ADR-0003 and proposed ADR-0004 to ADR-0006 addenda)
 docs/adr/        architecture decision records
+docs/vstore-format.md  versioned object store on-disk format v1 (P5.1, ADR-0007)
 .github/         CI workflows, Dependabot, CODEOWNERS, PR and issue templates
 CLAUDE.md        rules for AI coding agents working in this repo
 CHANGELOG.md     Keep-a-Changelog; every PR adds a line under Unreleased
