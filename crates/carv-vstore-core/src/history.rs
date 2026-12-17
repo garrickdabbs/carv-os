@@ -25,7 +25,10 @@ const DAY: i64 = 86_400;
 
 /// Most bytes one snapshot can add to `Refs`: its entry (name length, a 64-byte name, the
 /// commit pointer, the time) and the graft GC may need to keep its commit.
-const SNAPSHOT_ROOM: usize = 1 + MAX_SNAPSHOT_NAME + POINTER_BYTES + 8 + 32 + POINTER_BYTES;
+const SNAPSHOT_ROOM: usize = 1 + MAX_SNAPSHOT_NAME + POINTER_BYTES + 8 + GRAFT_BYTES;
+
+/// Bytes of one graft in `Refs`: the commit ID and the parent pointer.
+const GRAFT_BYTES: usize = 32 + POINTER_BYTES;
 
 /// One commit in a [`Store::log`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,9 +265,6 @@ impl<D: BlockDevice> Store<D> {
             Some(id) => self.commit(id)?.0,
             None => self.sb.head,
         };
-        if self.refs.snapshots.len() >= MAX_SNAPSHOTS {
-            return Err(Error::TooManySnapshots);
-        }
         let mut refs = self.refs.clone();
         let at = match refs
             .snapshots
@@ -273,6 +273,9 @@ impl<D: BlockDevice> Store<D> {
             Ok(_) => return Err(Error::AlreadyExists),
             Err(i) => i,
         };
+        if refs.snapshots.len() >= MAX_SNAPSHOTS {
+            return Err(Error::TooManySnapshots);
+        }
         refs.snapshots.insert(
             at,
             Snapshot {
@@ -324,35 +327,22 @@ impl<D: BlockDevice> Store<D> {
         let graph = self.commit_graph()?;
         let (keep, thin) = retained(&graph, &self.refs, self.sb.head, now);
         let mut refs = self.refs.clone();
-        // `Refs` must fit in one object and still leave room for every snapshot not yet taken
-        // (its entry and its graft), so taking one never fails for size. If the policy keeps
-        // too much for that, the oldest kept commits go first, the daily tier before the
-        // keep-all window; the head and the snapshots alone always fit (format §12).
-        let budget =
-            MAX_PAYLOAD - (MAX_SNAPSHOTS - refs.snapshots.len().min(MAX_SNAPSHOTS)) * SNAPSHOT_ROOM;
-        let fits = |k: usize, refs: &mut Refs| {
-            let mut keep = keep.clone();
-            for &i in &thin[..k] {
-                keep[i] = false;
-            }
-            refs.grafts = grafts(&graph, &keep);
-            (refs.encode().len() <= budget, keep)
-        };
-        // Binary search for few drops, keeping `hi` a count that fits; each probe is linear.
-        let (mut lo, mut hi) = (0, thin.len());
-        if fits(0, &mut refs).0 {
-            hi = 0;
+        // `Refs` must fit in one object with room for all MAX_SNAPSHOTS snapshots at their
+        // largest (entry and graft each), so taking, renaming or recreating one never fails for
+        // size. If the policy keeps too much for that, the oldest kept commits go first, the
+        // daily tier before the keep-all window, and no more than needed; the head and the
+        // snapshots alone always fit (format §12).
+        let base = Refs {
+            snapshots: Vec::new(),
+            grafts: Vec::new(),
+            ..refs.clone()
         }
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if fits(mid, &mut refs).0 {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        let (ok, keep) = fits(hi, &mut refs);
-        if !ok {
+        .encode()
+        .len();
+        let max_grafts = (MAX_PAYLOAD - MAX_SNAPSHOTS * SNAPSHOT_ROOM - base) / GRAFT_BYTES;
+        let keep = thin_to_fit(&graph, keep, &thin, max_grafts);
+        refs.grafts = grafts(&graph, &keep);
+        if refs.grafts.len() > max_grafts || refs.encode().len() > MAX_PAYLOAD {
             return Err(Error::DirectoryFull);
         }
         let kept = keep.iter().filter(|k| **k).count();
@@ -526,6 +516,78 @@ fn state_meta(
     }
 }
 
+/// Gives up kept commits in `thin` order, as few as needed, until at most `max_grafts` grafts
+/// remain. The graft count is tracked as commits drop: a dropped commit loses its graft, and the
+/// kept commits right below it now reach down to its nearest kept ancestor instead.
+fn thin_to_fit(
+    graph: &[Node],
+    mut keep: Vec<bool>,
+    thin: &[usize],
+    max_grafts: usize,
+) -> Vec<bool> {
+    let n = graph.len();
+    // The nearest kept commit at or below each node (memoized walk down effective parents).
+    let mut below: Vec<Option<Option<usize>>> = alloc::vec![None; n];
+    for i in 0..n {
+        let mut path = Vec::new();
+        let mut at = graph[i].parent;
+        let found = loop {
+            match at {
+                None => break None,
+                Some(j) if keep[j] => break Some(j),
+                Some(j) => {
+                    if let Some(known) = below[j] {
+                        break known;
+                    }
+                    path.push(j);
+                    at = graph[j].parent;
+                }
+            }
+        };
+        for j in path {
+            below[j] = Some(found);
+        }
+        below[i] = Some(found);
+    }
+    // For each kept commit: its nearest kept ancestor, and the kept commits that reach it.
+    let mut nka: Vec<Option<usize>> = (0..n).map(|i| below[i].flatten()).collect();
+    let mut kids: Vec<Vec<usize>> = alloc::vec![Vec::new(); n];
+    let graft_of =
+        |i: usize, nka: Option<usize>| nka.map(|j| graph[j].ptr) != graph[i].commit.parent;
+    let mut grafted = alloc::vec![false; n];
+    let mut count = 0;
+    for i in 0..n {
+        if keep[i] {
+            if let Some(j) = nka[i] {
+                kids[j].push(i);
+            }
+            grafted[i] = graft_of(i, nka[i]);
+            count += usize::from(grafted[i]);
+        }
+    }
+    for &d in thin {
+        if count <= max_grafts {
+            break;
+        }
+        keep[d] = false;
+        count -= usize::from(core::mem::take(&mut grafted[d]));
+        let down = nka[d];
+        for c in core::mem::take(&mut kids[d]) {
+            if !keep[c] {
+                continue;
+            }
+            nka[c] = down;
+            let g = graft_of(c, down);
+            count = count + usize::from(g) - usize::from(grafted[c]);
+            grafted[c] = g;
+            if let Some(j) = down {
+                kids[j].push(c);
+            }
+        }
+    }
+    keep
+}
+
 /// The grafts that link each kept commit of `graph` to the nearest kept commit down its
 /// effective chain, sorted by commit ID; none where that is its own parent.
 fn grafts(graph: &[Node], keep: &[bool]) -> Vec<Graft> {
@@ -599,4 +661,75 @@ fn retained(graph: &[Node], refs: &Refs, head: Pointer, now: i64) -> (Vec<bool>,
     recent.sort_by_key(|&i| (graph[i].commit.time, core::cmp::Reverse(i)));
     thin.extend(recent);
     (keep, thin)
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use proptest::prelude::*;
+
+    fn node(i: usize, parent: Option<usize>, raw: Option<usize>) -> Node {
+        let ptr = |j: usize| Pointer {
+            id: Id([j as u8; 32]),
+            block: j as u64,
+            len: 1,
+            kind: Kind::Commit,
+        };
+        Node {
+            ptr: ptr(i),
+            commit: Commit {
+                root: ptr(200),
+                parent: raw.map(ptr),
+                time: 0,
+                principal: 0,
+                program: [0; 32],
+                budget: 0,
+                new_bytes: 0,
+                message: String::new(),
+            },
+            parent,
+        }
+    }
+
+    proptest! {
+        /// `thin_to_fit` stops at the first prefix of the thinning order that fits, as dropping
+        /// one commit after another and recounting the grafts each time would.
+        #[test]
+        fn thin_to_fit_drops_the_first_prefix_that_fits(
+            n in 2..40usize,
+            kept in prop::collection::vec(any::<bool>(), 40),
+            grafted in prop::collection::vec(any::<bool>(), 40),
+            order in Just(()).prop_perturb(|_, mut rng| {
+                let mut v: Vec<usize> = (1..40).collect();
+                for i in (1..v.len()).rev() {
+                    v.swap(i, rng.random_range(0..=i));
+                }
+                v
+            }),
+            max in 0..20usize,
+        ) {
+            // A chain 0 → 1 → … → n-1 whose real parents sometimes skip (an earlier GC).
+            let graph: Vec<Node> = (0..n)
+                .map(|i| {
+                    let p = (i + 1 < n).then_some(i + 1);
+                    let raw = if grafted[i] { p.map(|p| p + 1) } else { p };
+                    node(i, p, raw)
+                })
+                .collect();
+            let mut keep: Vec<bool> = (0..n).map(|i| i == 0 || kept[i]).collect();
+            keep[0] = true;
+            let thin: Vec<usize> = order.into_iter().filter(|&i| i < n && keep[i]).collect();
+            let got = thin_to_fit(&graph, keep.clone(), &thin, max);
+            let mut want = keep;
+            for &d in &thin {
+                if grafts(&graph, &want).len() <= max {
+                    break;
+                }
+                want[d] = false;
+            }
+            prop_assert_eq!(got, want);
+        }
+    }
 }

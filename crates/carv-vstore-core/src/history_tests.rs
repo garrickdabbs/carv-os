@@ -763,6 +763,10 @@ fn gc_thins_the_daily_tier_when_refs_would_overflow() {
         s.snapshot(&name, Some(&commit.id), T0 + days * DAY)
             .unwrap();
     }
+    // Replacing the short name with a 64-byte one fits too.
+    s.delete_snapshot("first-week", T0 + days * DAY).unwrap();
+    s.snapshot(&"w".repeat(64), Some(&early), T0 + days * DAY)
+        .unwrap();
     s.gc(T0 + days * DAY).unwrap();
     assert!(format::Object::encode(s.refs()).len() <= format::MAX_PAYLOAD);
 }
@@ -780,6 +784,13 @@ fn gc_thins_the_keep_all_window_when_it_is_sparse() {
     }
     let stats = s.gc(now).unwrap();
     assert!(stats.kept > 100 && stats.kept < 1000, "{} kept", stats.kept);
+    // No more was given up than needed: the grafts nearly fill their share of `Refs`.
+    let max = (format::MAX_PAYLOAD - format::MAX_SNAPSHOTS * 201 - 22) / 80;
+    assert!(
+        s.refs().grafts.len() + 2 >= max,
+        "{} of {max} grafts",
+        s.refs().grafts.len()
+    );
     assert!(format::Object::encode(s.refs()).len() <= format::MAX_PAYLOAD);
     let kept = chain(&mut s);
     assert_eq!(kept[0].0, s.head());
@@ -823,6 +834,7 @@ fn snapshots_are_capped() {
     for i in 0..format::MAX_SNAPSHOTS {
         s.snapshot(&format!("s{i}"), None, T0).unwrap();
     }
+    assert_eq!(s.snapshot("s1", None, T0), Err(Error::AlreadyExists));
     assert_eq!(
         s.snapshot("one-more", None, T0),
         Err(Error::TooManySnapshots)

@@ -40,8 +40,9 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   kept commits over the dropped ones and recomputes free space from the new reachable set. Ordinary
   writes leave a 16-block reserve that only GC, snapshot deletes and policy changes may use, so a
   full volume can still be given a shorter policy and collected; GC keeps `Refs` within one object
-  with room for every snapshot not yet taken, giving up the oldest kept commits (daily tier first)
-  if it must, and a volume holds at most 64 snapshots (format §9, §12). 21 host tests, among them a
+  with room for all 64 snapshots at their largest, giving up as few of the oldest kept commits
+  (daily tier first) as it must, and a volume holds at most 64 snapshots (format §9, §12). 22
+  host tests, among them a
   proptest that overwrites every free block after random commits, undos, snapshots and GCs and
   then reads back every retained commit, and a crash at every point of a GC.
 - P5.3: crash consistency for `carv-vstore-core` (#86). `crash::CrashDevice` loses power after a

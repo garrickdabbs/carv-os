@@ -273,9 +273,10 @@ caller passes:
 It then writes a new `Refs` whose grafts link each kept commit to the next older kept one on its
 effective chain (or end history there), drops grafts for commits no longer kept, and commits that
 through §8 as a superblock-only update (no new commit object). That `Refs` must fit in one object
-(§12) with room left for every snapshot not yet taken (its entry and one graft, 201 bytes), so
-taking a snapshot never fails for size. If the policy keeps more than that allows, GC gives up
-kept commits oldest first, the daily tier before the keep-all window; the head and the
+(§12) with room for all 64 snapshots at their largest (entry and one graft each, 201 bytes), so
+taking, renaming or recreating a snapshot never fails for size. If the policy keeps more than
+that allows, GC gives up kept commits oldest first, the daily tier before the keep-all window,
+and no more of them than needed; the head and the
 snapshots alone always fit, since a volume holds at most 64 snapshots. The dropped commits, and every
 object only they reached, fall out of the reachable set and are free from then on. Because free
 space is defined *by* reachability, GC cannot free a reachable object.
