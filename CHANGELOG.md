@@ -37,7 +37,8 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   and crashes at every point of two fixed workloads, one of them reusing freed blocks after the
   allocator wraps, check that open gives the last acknowledged version (head commit, paths,
   contents and mtimes) or the commit whose superblock was in flight, never needs the degraded
-  fallback, and still takes commits.
+  fallback, keeps every acknowledged version in its parent chain with all their files readable,
+  and still takes commits.
 - P5.2: `carv-vstore-core`, the versioned object store's pure core (#85). It implements
   `docs/vstore-format.md` v1 over a `BlockDevice` trait (`RamDevice` for tests and host tools):
   strict canonical codecs for pointers, blobs, chunk lists, trees, commits, refs and superblocks;
