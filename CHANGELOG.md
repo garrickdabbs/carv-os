@@ -38,9 +38,10 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   `Refs` updates, and `gc(now)` keeps the head, the snapshots, every commit younger than
   `keep_all_secs` and the newest commit of each UTC day within `keep_daily_secs`, grafts the
   kept commits over the dropped ones and recomputes free space from the new reachable set. Ordinary
-  writes leave a 16-block reserve that only space-freeing `Refs` updates may use, so a full volume
-  can still be collected; GC thins the daily tier from its oldest end if `Refs` would outgrow one
-  object, and a volume holds at most 256 snapshots (format §9, §12). 18 host tests, among them a
+  writes leave a 16-block reserve that only GC, snapshot deletes and policy changes may use, so a
+  full volume can still be given a shorter policy and collected; GC keeps `Refs` within one object
+  with room for every snapshot not yet taken, giving up the oldest kept commits (daily tier first)
+  if it must, and a volume holds at most 64 snapshots (format §9, §12). 21 host tests, among them a
   proptest that overwrites every free block after random commits, undos, snapshots and GCs and
   then reads back every retained commit, and a crash at every point of a GC.
 - P5.3: crash consistency for `carv-vstore-core` (#86). `crash::CrashDevice` loses power after a

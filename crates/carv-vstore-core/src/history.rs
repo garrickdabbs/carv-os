@@ -15,13 +15,17 @@ use crate::device::BlockDevice;
 use crate::error::{Error, Result};
 use crate::format::{
     Commit, Entry, EntryKind, Graft, Id, Kind, MAX_PAYLOAD, MAX_SNAPSHOT_NAME, MAX_SNAPSHOTS,
-    Object, Pointer, Refs, Snapshot, valid_name,
+    Object, POINTER_BYTES, Pointer, Refs, Snapshot, valid_name,
 };
 use crate::path;
 use crate::store::{CommitMeta, DirEntry, Metadata, Store, meta};
 
 /// Seconds in a UTC day, for the daily retention tier.
 const DAY: i64 = 86_400;
+
+/// Most bytes one snapshot can add to `Refs`: its entry (name length, a 64-byte name, the
+/// commit pointer, the time) and the graft GC may need to keep its commit.
+const SNAPSHOT_ROOM: usize = 1 + MAX_SNAPSHOT_NAME + POINTER_BYTES + 8 + 32 + POINTER_BYTES;
 
 /// One commit in a [`Store::log`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -302,7 +306,9 @@ impl<D: BlockDevice> Store<D> {
         let mut refs = self.refs.clone();
         refs.keep_all_secs = keep_all_secs;
         refs.keep_daily_secs = keep_daily_secs;
-        self.commit_refs(refs, time, Rebuild::No)
+        // Same size as the old `Refs`, which is freed at once: the reserve is only borrowed,
+        // so a full volume can still be given a shorter policy and then collected.
+        self.commit_refs(refs, time, Rebuild::NoButReserve)
     }
 
     /// Applies the retention policy at time `now` (format §9). It keeps the head, every
@@ -316,20 +322,38 @@ impl<D: BlockDevice> Store<D> {
             return Err(Error::Poisoned);
         }
         let graph = self.commit_graph()?;
-        let (mut keep, daily) = retained(&graph, &self.refs, self.sb.head, now);
+        let (keep, thin) = retained(&graph, &self.refs, self.sb.head, now);
         let mut refs = self.refs.clone();
-        // The daily tier is thinned from its oldest end until `Refs` fits in one object; the
-        // head, the snapshots and the keep-all window always fit (MAX_SNAPSHOTS, format §12).
-        let mut thin = daily.into_iter();
-        loop {
+        // `Refs` must fit in one object and still leave room for every snapshot not yet taken
+        // (its entry and its graft), so taking one never fails for size. If the policy keeps
+        // too much for that, the oldest kept commits go first, the daily tier before the
+        // keep-all window; the head and the snapshots alone always fit (format §12).
+        let budget =
+            MAX_PAYLOAD - (MAX_SNAPSHOTS - refs.snapshots.len().min(MAX_SNAPSHOTS)) * SNAPSHOT_ROOM;
+        let fits = |k: usize, refs: &mut Refs| {
+            let mut keep = keep.clone();
+            for &i in &thin[..k] {
+                keep[i] = false;
+            }
             refs.grafts = grafts(&graph, &keep);
-            if refs.encode().len() <= MAX_PAYLOAD {
-                break;
+            (refs.encode().len() <= budget, keep)
+        };
+        // Binary search for few drops, keeping `hi` a count that fits; each probe is linear.
+        let (mut lo, mut hi) = (0, thin.len());
+        if fits(0, &mut refs).0 {
+            hi = 0;
+        }
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid, &mut refs).0 {
+                hi = mid;
+            } else {
+                lo = mid + 1;
             }
-            match thin.next() {
-                Some(i) => keep[i] = false,
-                None => return Err(Error::DirectoryFull),
-            }
+        }
+        let (ok, keep) = fits(hi, &mut refs);
+        if !ok {
+            return Err(Error::DirectoryFull);
         }
         let kept = keep.iter().filter(|k| **k).count();
         let mut stats = GcStats {
@@ -406,7 +430,7 @@ impl<D: BlockDevice> Store<D> {
 
     /// Commits a new `Refs` as a superblock-only update (format §6.4, §9). With
     /// [`Rebuild::Yes`] the free map is recomputed from the new reachable set, since commits may
-    /// have dropped out, and the write may use the GC reserve.
+    /// have dropped out; that and [`Rebuild::NoButReserve`] may use the GC reserve.
     fn commit_refs(&mut self, refs: Refs, time: i64, rebuild: Rebuild) -> Result<()> {
         if self.poisoned {
             return Err(Error::Poisoned);
@@ -417,7 +441,7 @@ impl<D: BlockDevice> Store<D> {
         let old = self.sb.refs;
         let mut pending = Vec::new();
         // An update that frees space may use the reserve that ordinary writes leave.
-        self.use_reserve = rebuild == Rebuild::Yes;
+        self.use_reserve = rebuild != Rebuild::No;
         let written = self.write_object(&refs, &mut pending);
         self.use_reserve = false;
         let result = written.and_then(|ptr| {
@@ -476,10 +500,15 @@ struct Node {
     parent: Option<usize>,
 }
 
-/// Whether a refs update can drop commits, so free space must be recomputed.
+/// Whether a refs update can drop commits, so free space must be recomputed, and whether it
+/// may use the GC reserve.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rebuild {
+    /// Commits may drop out: rebuild, and use the reserve.
     Yes,
+    /// Only the old `Refs` goes; it does not grow, so it may borrow the reserve.
+    NoButReserve,
+    /// Only the old `Refs` goes; ordinary allocation.
     No,
 }
 
@@ -524,8 +553,9 @@ fn grafts(graph: &[Node], keep: &[bool]) -> Vec<Graft> {
     out
 }
 
-/// Which commits of `graph` the policy in `refs` keeps at `now` (format §9), and the ones only
-/// the daily tier keeps, oldest first.
+/// Which commits of `graph` the policy in `refs` keeps at `now` (format §9), and the order in
+/// which to give kept ones up if `Refs` would not fit: the daily tier oldest first, then the
+/// keep-all window oldest first (never the head or a snapshot).
 fn retained(graph: &[Node], refs: &Refs, head: Pointer, now: i64) -> (Vec<bool>, Vec<usize>) {
     let all_from = now.saturating_sub(i64::try_from(refs.keep_all_secs).unwrap_or(i64::MAX));
     let daily_from = if refs.keep_daily_secs == 0 {
@@ -552,12 +582,21 @@ fn retained(graph: &[Node], refs: &Refs, head: Pointer, now: i64) -> (Vec<bool>,
         }
     }
     // Days in ascending order: oldest first.
-    let mut daily = Vec::new();
+    let mut thin = Vec::new();
     for i in newest.into_values() {
         if !keep[i] {
             keep[i] = true;
-            daily.push(i);
+            thin.push(i);
         }
     }
-    (keep, daily)
+    // Then the keep-all window, oldest first; never the head or a snapshot.
+    let mut recent: Vec<usize> = (0..graph.len())
+        .filter(|&i| {
+            let n = &graph[i];
+            n.commit.time >= all_from && n.ptr != head && !snapshots.contains(&n.ptr)
+        })
+        .collect();
+    recent.sort_by_key(|&i| (graph[i].commit.time, core::cmp::Reverse(i)));
+    thin.extend(recent);
+    (keep, thin)
 }

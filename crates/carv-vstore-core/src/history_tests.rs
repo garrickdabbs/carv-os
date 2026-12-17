@@ -736,7 +736,7 @@ fn gc_thins_the_daily_tier_when_refs_would_overflow() {
     let kept = chain(&mut s);
     assert_eq!(stats.kept, kept.len());
     assert!(
-        kept.len() > 700 && kept.len() < days as usize,
+        kept.len() > 600 && kept.len() < days as usize,
         "{} kept",
         kept.len()
     );
@@ -755,8 +755,66 @@ fn gc_thins_the_daily_tier_when_refs_would_overflow() {
         daily.windows(2).all(|w| w[0] - w[1] == DAY),
         "the newest days, without gaps"
     );
-    let s = reopen(s);
+    let mut s = reopen(s);
     assert_eq!(s.refs().grafts.len(), stats.kept);
+    // Thinning left room for every other snapshot the volume may take, with long names.
+    for (i, (commit, _)) in kept.iter().enumerate().take(format::MAX_SNAPSHOTS).skip(1) {
+        let name = format!("{i:064}");
+        s.snapshot(&name, Some(&commit.id), T0 + days * DAY)
+            .unwrap();
+    }
+    s.gc(T0 + days * DAY).unwrap();
+    assert!(format::Object::encode(s.refs()).len() <= format::MAX_PAYLOAD);
+}
+
+#[test]
+fn gc_thins_the_keep_all_window_when_it_is_sparse() {
+    // Clocks that jump back and forth leave the commits the keep-all window protects spread
+    // out, each needing a graft: too many for one object, so the oldest go too.
+    let mut s = fresh(8192);
+    s.set_retention(DAY as u64, 1, T0).unwrap();
+    let now = T0 + 100 * DAY;
+    for i in 0..2000 {
+        let t = if i % 2 == 0 { now - 3600 + i } else { T0 + i };
+        s.begin(t).unwrap().commit(&by("jumpy")).unwrap();
+    }
+    let stats = s.gc(now).unwrap();
+    assert!(stats.kept > 100 && stats.kept < 1000, "{} kept", stats.kept);
+    assert!(format::Object::encode(s.refs()).len() <= format::MAX_PAYLOAD);
+    let kept = chain(&mut s);
+    assert_eq!(kept[0].0, s.head());
+    // The newest of the protected commits are the ones left.
+    // (The head, from the last, odd step, carries an old time and stays anyway.)
+    let oldest = kept[1..].iter().map(|(_, c)| c.time).min().unwrap();
+    assert!(oldest > now - 3600 + 2000 - 2 * kept.len() as i64 - 2);
+    s.snapshot("after", None, now).unwrap();
+    let s = reopen(s);
+    assert_eq!(s.refs().snapshots.len(), 1);
+}
+
+#[test]
+fn a_full_volume_can_take_a_shorter_policy() {
+    let mut s = fresh(600);
+    // The default policy keeps a week; fill the volume with commits from the last hour.
+    let mut t = T0;
+    loop {
+        t += 1;
+        match s.begin(t).unwrap().commit(&by("tick")) {
+            Ok(_) => {}
+            Err(Error::NoSpace) => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert_eq!(
+        s.gc(t).unwrap().dropped,
+        0,
+        "everything is younger than a week"
+    );
+    s.set_retention(0, 1, t).unwrap();
+    assert!(s.gc(t).unwrap().freed_blocks > 300);
+    let free = s.free_blocks();
+    let s = reopen(s);
+    assert_eq!(s.free_blocks(), free);
 }
 
 #[test]
