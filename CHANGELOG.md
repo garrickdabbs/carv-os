@@ -7,6 +7,16 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
 ## [Unreleased]
 
 ### Fixed
+- The boot-time LAPIC timer check no longer fails under a busy emulator. It counted timer
+  interrupts in a 100 ms PIT wait and required 90–110, but QEMU's TCG drops periodic
+  interrupts while the host deschedules the vCPU (43–88 were seen). The boot and the in-kernel
+  test now check the timer registers against the HPET/PIT calibration and accept 1–110
+  interrupts: a dead timer, a masked one or one running fast still fails.
+  Calibration no longer trusts the wait it asked for: against the HPET it divides by the time
+  that actually passed (retrying a sample if the CPU was away around the start or end of the APIC
+  count, and keeping the PIT rate if eight tries find no clean one), and against
+  the PIT it keeps the smallest of three measurements, since an overshooting wait only inflates
+  the count and would program a slower timer.
 - `cargo update -p serde_json`: bump serde_json 1.0.154 → 1.0.157 (and serde 1.0.230), clearing the
   RUSTSEC advisory and yanked `serde_core` 1.0.229 that failed `cargo deny check`.
 - `cargo update -p rustix`: bump the transitive `rustix` 1.1.5 → 1.1.6 to pick up the fix for

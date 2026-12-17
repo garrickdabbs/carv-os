@@ -464,9 +464,88 @@ fn lapic_timer_ticks_at_one_khz() {
     pit::busy_wait_ms(100);
     x86_64::disable_interrupts();
     let ticks = apic::ticks() - before;
+    assert!(apic::timer_programmed(), "timer registers changed");
     assert!(
-        (90..=110).contains(&ticks),
-        "expected ~100 ticks in 100 ms at 1 kHz, got {ticks}"
+        apic::tick_count_plausible(ticks, 100),
+        "expected 1 to 110 ticks in 100 ms at 1 kHz, got {ticks}"
+    );
+}
+
+#[test_case]
+fn lapic_tick_count_rule_rejects_dead_and_fast_timers() {
+    use crate::arch::x86_64::apic::tick_count_plausible;
+    assert!(tick_count_plausible(100, 100));
+    assert!(
+        tick_count_plausible(43, 100),
+        "emulator drops are tolerated"
+    );
+    assert!(tick_count_plausible(110, 100));
+    assert!(!tick_count_plausible(0, 100), "a dead timer fails");
+    assert!(!tick_count_plausible(111, 100), "a fast timer fails");
+    assert!(
+        !tick_count_plausible(200, 100),
+        "divide by 8 instead of 16 fails"
+    );
+}
+
+#[test_case]
+fn lapic_hpet_sample_divides_by_real_time_and_rejects_late_reads() {
+    use crate::arch::x86_64::apic::HpetSample;
+    const MS: u64 = 1_000_000_000_000; // femtoseconds
+    const US: u64 = MS / 1000;
+    let on_time = HpetSample {
+        counted: 625_000,
+        start_gap_fs: US,
+        run_fs: 10 * MS,
+        end_gap_fs: US,
+    };
+    assert_eq!(on_time.ticks_per_ms(), Some(62_500));
+    // The 10 ms wait overshot to 20 ms and twice the ticks were counted: the rate holds.
+    let stretched = HpetSample {
+        counted: 1_250_000,
+        run_fs: 20 * MS,
+        ..on_time
+    };
+    assert_eq!(
+        stretched.ticks_per_ms(),
+        Some(62_500),
+        "a stretched wait is divided by the time that passed"
+    );
+    assert_eq!(
+        HpetSample {
+            start_gap_fs: 50 * US,
+            end_gap_fs: 50 * US,
+            ..on_time
+        }
+        .ticks_per_ms(),
+        Some(62_500),
+        "50 us gaps are still clean"
+    );
+    assert_eq!(
+        HpetSample {
+            start_gap_fs: 50 * US + 1,
+            ..on_time
+        }
+        .ticks_per_ms(),
+        None,
+        "a late start write is rejected"
+    );
+    assert_eq!(
+        HpetSample {
+            end_gap_fs: 50 * US + 1,
+            ..on_time
+        }
+        .ticks_per_ms(),
+        None,
+        "a late end read is rejected"
+    );
+    assert_eq!(
+        HpetSample {
+            run_fs: 0,
+            ..on_time
+        }
+        .ticks_per_ms(),
+        None
     );
 }
 
