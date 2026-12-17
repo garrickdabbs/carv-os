@@ -124,7 +124,7 @@ pub fn init(hpet: Option<&Hpet>) -> Info {
     write(REG_TIMER_DIVIDE, DIVIDE_BY_16);
 
     let pit_ticks_per_ms = calibrate_pit();
-    let hpet_ticks_per_ms = hpet.map(calibrate_hpet);
+    let hpet_ticks_per_ms = hpet.and_then(calibrate_hpet);
     let ticks_per_ms = hpet_ticks_per_ms.unwrap_or(pit_ticks_per_ms);
     #[cfg(test)]
     {
@@ -184,8 +184,9 @@ fn calibrate_pit() -> u32 {
 /// asked for, so an overshooting wait does not skew the rate. The HPET is read on both sides
 /// of the write that starts the APIC count and of the read that ends it; a sample where either
 /// pair is more than [`HPET_READ_SLACK_FS`] apart (the CPU was away between them) is taken
-/// again.
-fn calibrate_hpet(clock: &Hpet) -> u32 {
+/// again. `None` after [`HPET_ROUNDS`] unclean samples: boot then keeps the PIT calibration
+/// rather than panicking, so a host too busy for a clean HPET window cannot stop the kernel.
+fn calibrate_hpet(clock: &Hpet) -> Option<u32> {
     for _ in 0..HPET_ROUNDS {
         let pre = clock.now();
         write(REG_TIMER_INITIAL, u32::MAX);
@@ -206,10 +207,10 @@ fn calibrate_hpet(clock: &Hpet) -> u32 {
                 ticks_per_ms > 0,
                 "APIC timer did not count during calibration"
             );
-            return ticks_per_ms;
+            return Some(ticks_per_ms);
         }
     }
-    panic!("no clean HPET calibration sample in {HPET_ROUNDS} tries");
+    None
 }
 
 /// One HPET calibration measurement: APIC ticks counted and the HPET times around it.

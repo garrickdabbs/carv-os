@@ -13,7 +13,8 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   test now check the timer registers against the HPET/PIT calibration and accept 1–110
   interrupts: a dead timer, a masked one or one running fast still fails.
   Calibration no longer trusts the wait it asked for: against the HPET it divides by the time
-  that actually passed (retrying a sample if the CPU was away around the start or end of the APIC count), and against
+  that actually passed (retrying a sample if the CPU was away around the start or end of the APIC
+  count, and keeping the PIT rate if eight tries find no clean one), and against
   the PIT it keeps the smallest of three measurements, since an overshooting wait only inflates
   the count and would program a slower timer.
 - `cargo update -p serde_json`: bump serde_json 1.0.154 → 1.0.157 (and serde 1.0.230), clearing the
