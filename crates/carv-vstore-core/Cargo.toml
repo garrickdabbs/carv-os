@@ -17,3 +17,6 @@ blake3 = { version = "1", default-features = false, features = [
     "no_avx2",
     "no_avx512",
 ] }
+
+[dev-dependencies]
+proptest = "1.11.0"

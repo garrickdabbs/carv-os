@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f4082bf1d4bdfb91a29aac79aba19ca696f27d9a9c3347e5a3ff8d7feb00080a # shrinks to steps = [Step { ops: [Write { file: 0, size: 1, seed: 0 }], commit: true }, Step { ops: [Write { file: 0, size: 1, seed: 1 }], commit: true }, Step { ops: [Mkdir(0)], commit: true }, Step { ops: [Write { file: 2, size: 1, seed: 2 }], commit: true }], crash_after = 4, flush_seed = 0, seeds = [0, 0, 3617183718798936887]
