@@ -258,7 +258,8 @@ PLAN §3.3) without an on-disk segment table. An object needs one contiguous run
 blocks. When no run fits, the writer first releases what the open transaction wrote but no
 longer references (overwritten files, chunks of a failed write) and tries again; only then does
 the write fail with "no space". Ordinary writes **SHOULD** leave a small reserve of free blocks
-(16 in `carv-vstore-core`) that only `Refs` updates which free space or do not grow (GC,
+(one contiguous run of 16 in `carv-vstore-core`, as long as the largest object, so
+fragmentation cannot eat it) that only `Refs` updates which free space or do not grow (GC,
 deleting a snapshot, a new retention policy) may use, so a volume that filled up can still be
 given a shorter policy and collected.
 
@@ -273,7 +274,8 @@ caller passes:
 It then writes a new `Refs` whose grafts link each kept commit to the next older kept one on its
 effective chain (or end history there), drops grafts for commits no longer kept, and commits that
 through §8 as a superblock-only update (no new commit object). That `Refs` must fit in one object
-(§12) with room for all 64 snapshots at their largest (entry and one graft each, 201 bytes), so
+(§12) with room for all 64 snapshot entries at their largest (121 bytes each; a snapshot names
+a retained commit, whose graft is already there), so
 taking, renaming or recreating a snapshot never fails for size. If the policy keeps more than
 that allows, GC gives up kept commits oldest first, the daily tier before the keep-all window,
 and no more of them than needed; the head and the

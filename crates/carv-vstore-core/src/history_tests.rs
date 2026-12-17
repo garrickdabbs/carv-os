@@ -785,7 +785,7 @@ fn gc_thins_the_keep_all_window_when_it_is_sparse() {
     let stats = s.gc(now).unwrap();
     assert!(stats.kept > 100 && stats.kept < 1000, "{} kept", stats.kept);
     // No more was given up than needed: the grafts nearly fill their share of `Refs`.
-    let max = (format::MAX_PAYLOAD - format::MAX_SNAPSHOTS * 201 - 22) / 80;
+    let max = (format::MAX_PAYLOAD - format::MAX_SNAPSHOTS * 121 - 22) / 80;
     assert!(
         s.refs().grafts.len() + 2 >= max,
         "{} of {max} grafts",
@@ -852,4 +852,46 @@ fn a_poisoned_store_answers_no_history_questions() {
     assert_eq!(s.read_at("f", &c), Err(Error::Poisoned));
     assert_eq!(s.log("f", 1), Err(Error::Poisoned));
     assert_eq!(s.gc(T0), Err(Error::Poisoned));
+}
+
+#[test]
+fn gc_runs_on_a_full_and_fragmented_volume() {
+    let mut s = fresh(700);
+    s.set_retention(0, 1, T0).unwrap();
+    // 64 snapshots with the longest names: `Refs` takes more than one block.
+    for i in 0..format::MAX_SNAPSHOTS {
+        s.snapshot(&format!("{i:064}"), None, T0).unwrap();
+    }
+    assert!(format::Object::encode(s.refs()).len() > BLOCK_SIZE);
+    // Fill the rest in single blocks, aborting every other write, so free space ends up in
+    // one-block holes.
+    let mut t = T0;
+    'fill: loop {
+        for keep in [true, false] {
+            t += 60;
+            let mut tx = s.begin(t).unwrap();
+            match tx.write_file(&format!("f{t}"), &data(4000, t as u8)) {
+                Ok(()) => {}
+                Err(Error::NoSpace) => break 'fill,
+                Err(e) => panic!("{e}"),
+            }
+            if !keep {
+                tx.abort();
+                continue;
+            }
+            match tx.commit(&by("fill")) {
+                Ok(_) => {}
+                Err(Error::NoSpace) => break 'fill,
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+    // Policy changes, snapshot deletes and GC still work.
+    s.set_retention(0, 1, t).unwrap();
+    s.delete_snapshot(&format!("{:064}", 0), t).unwrap();
+    let stats = s.gc(t).unwrap();
+    assert!(stats.dropped > 0);
+    let free = s.free_blocks();
+    let s = reopen(s);
+    assert_eq!(s.free_blocks(), free);
 }

@@ -57,9 +57,9 @@ pub struct DirEntry {
 }
 
 /// Free blocks ordinary writes leave alone, so that GC (and deleting a snapshot) can always
-/// write the new `Refs` object that frees space, even on a volume that writes filled up. A
-/// one-block `Refs` (up to about 50 grafts and snapshots) always fits; a larger one needs a
-/// contiguous run, which the reserve makes likely but cannot promise.
+/// write the new `Refs` object that frees space, even on a volume that writes filled up. It is
+/// one contiguous run, as long as the largest object, so any `Refs` fits in it however
+/// fragmented the rest of the volume is.
 pub(crate) const GC_RESERVE: u64 = 16;
 
 /// A dedup index entry.
@@ -87,6 +87,8 @@ pub struct Store<D: BlockDevice> {
     used_count: u64,
     /// Whether allocations may take the [`GC_RESERVE`] (only the refs updates that free space).
     pub(crate) use_reserve: bool,
+    /// Where the reserve's contiguous run starts, once one has been picked.
+    reserve_at: Option<u64>,
     pub(crate) cursor: u64,
     /// ID → (pointer, whether its bytes were verified or written by this store). The open walk
     /// never reads blobs, so a blob is verified on its first dedup hit.
@@ -138,6 +140,7 @@ impl<D: BlockDevice> Store<D> {
             used: Vec::new(),
             used_count: 0,
             use_reserve: false,
+            reserve_at: None,
             cursor: 1,
             index: BTreeMap::new(),
             quarantine: Vec::new(),
@@ -201,6 +204,7 @@ impl<D: BlockDevice> Store<D> {
                 used: Vec::new(),
                 used_count: 0,
                 use_reserve: false,
+                reserve_at: None,
                 cursor: 1,
                 index: BTreeMap::new(),
                 quarantine: Vec::new(),
@@ -798,6 +802,7 @@ impl<D: BlockDevice> Store<D> {
         self.index.clear();
         self.quarantine.clear();
         self.used_count = 0;
+        self.reserve_at = None;
         for b in [SUPERBLOCK_A, SUPERBLOCK_B] {
             self.set_used(b, true);
         }
@@ -848,27 +853,41 @@ impl<D: BlockDevice> Store<D> {
     }
 
     /// Next-fit: the first run of `n` free blocks at or after the cursor, wrapping once.
-    /// Ordinary writes leave [`GC_RESERVE`] blocks free, so that GC can always write the `Refs`
-    /// that frees space (format §9).
+    /// Ordinary writes leave a run of [`GC_RESERVE`] blocks free, so that GC can always write
+    /// the `Refs` that frees space (format §9).
     fn allocate(&mut self, n: u64) -> Option<u64> {
         let total = self.sb.total_blocks;
         let reserve = if self.use_reserve { 0 } else { GC_RESERVE };
         if self.free_blocks() < n + reserve {
             return None;
         }
+        // The reserve is one contiguous run, so fragmentation cannot eat it: ordinary writes
+        // keep out of it, and a refs update that used it gives it up to be found again.
+        let avoid = if self.use_reserve {
+            self.reserve_at = None;
+            None
+        } else {
+            let window = match self.reserve_at {
+                Some(r) if (r..r + GC_RESERVE).all(|b| !self.is_used(b)) => r,
+                _ => self.find_run(1, total, GC_RESERVE, None)?,
+            };
+            self.reserve_at = Some(window);
+            Some(window)
+        };
         let start = self.cursor.clamp(1, total);
         let found = self
-            .find_run(start, total, n)
-            .or_else(|| self.find_run(1, start.saturating_add(n - 1).min(total), n))?;
+            .find_run(start, total, n, avoid)
+            .or_else(|| self.find_run(1, start.saturating_add(n - 1).min(total), n, avoid))?;
         self.cursor = found + n;
         Some(found)
     }
 
-    fn find_run(&self, from: u64, to: u64, n: u64) -> Option<u64> {
+    /// The first run of `n` free blocks in `from..to`, outside the reserve window `avoid`.
+    fn find_run(&self, from: u64, to: u64, n: u64, avoid: Option<u64>) -> Option<u64> {
         let mut run = 0;
         let mut b = from;
         while b < to {
-            if self.is_used(b) {
+            if self.is_used(b) || avoid.is_some_and(|r| (r..r + GC_RESERVE).contains(&b)) {
                 run = 0;
             } else {
                 run += 1;

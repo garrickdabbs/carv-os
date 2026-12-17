@@ -507,8 +507,8 @@ fn aborted_writes_cannot_overwrite_reused_blocks() {
             MkfsOptions::default(),
         )
         .unwrap();
-        // Fill most of the volume, then give it all back.
-        let big = data((store.free_blocks() as usize - 24) * BLOCK_SIZE, 1);
+        // Fill most of the volume (all but the GC reserve and some slack), then give it back.
+        let big = data((store.free_blocks() as usize - 40) * BLOCK_SIZE, 1);
         let mut tx = store.begin(T0).unwrap();
         tx.write_file("big", &big).unwrap();
         tx.abort();

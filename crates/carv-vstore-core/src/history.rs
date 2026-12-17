@@ -23,9 +23,10 @@ use crate::store::{CommitMeta, DirEntry, Metadata, Store, meta};
 /// Seconds in a UTC day, for the daily retention tier.
 const DAY: i64 = 86_400;
 
-/// Most bytes one snapshot can add to `Refs`: its entry (name length, a 64-byte name, the
-/// commit pointer, the time) and the graft GC may need to keep its commit.
-const SNAPSHOT_ROOM: usize = 1 + MAX_SNAPSHOT_NAME + POINTER_BYTES + 8 + GRAFT_BYTES;
+/// Most bytes one snapshot entry takes in `Refs`: name length, a 64-byte name, the commit
+/// pointer, the time. A snapshot needs no graft room of its own: it names a retained commit,
+/// whose graft, if it has one, `Refs` already holds.
+const SNAPSHOT_ROOM: usize = 1 + MAX_SNAPSHOT_NAME + POINTER_BYTES + 8;
 
 /// Bytes of one graft in `Refs`: the commit ID and the parent pointer.
 const GRAFT_BYTES: usize = 32 + POINTER_BYTES;
@@ -327,9 +328,8 @@ impl<D: BlockDevice> Store<D> {
         let graph = self.commit_graph()?;
         let (keep, thin) = retained(&graph, &self.refs, self.sb.head, now);
         let mut refs = self.refs.clone();
-        // `Refs` must fit in one object with room for all MAX_SNAPSHOTS snapshots at their
-        // largest (entry and graft each), so taking, renaming or recreating one never fails for
-        // size. If the policy keeps too much for that, the oldest kept commits go first, the
+        // `Refs` must fit in one object with room for all MAX_SNAPSHOTS snapshot entries at
+        // their largest, so taking, renaming or recreating one never fails for size. If the policy keeps too much for that, the oldest kept commits go first, the
         // daily tier before the keep-all window, and no more than needed; the head and the
         // snapshots alone always fit (format §12).
         let base = Refs {
