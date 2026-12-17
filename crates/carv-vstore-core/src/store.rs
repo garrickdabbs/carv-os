@@ -56,36 +56,51 @@ pub struct DirEntry {
     pub meta: Metadata,
 }
 
+/// Free blocks ordinary writes leave alone, so that GC (and deleting a snapshot) can always
+/// write the new `Refs` object that frees space, even on a volume that writes filled up. It is
+/// kept as one contiguous run, as long as the largest object, so any `Refs` fits in it however
+/// fragmented the rest of the volume is. If GC frees space only in shorter holes, the longest
+/// free run is kept instead; a `Refs` update that does not grow it then always fits, because
+/// the `Refs` it replaced leaves a run of its own size. Ordinary writes also leave this many
+/// blocks free in all.
+pub(crate) const GC_RESERVE: u64 = 16;
+
 /// A dedup index entry.
 #[derive(Clone, Copy)]
-struct Indexed {
-    ptr: Pointer,
+pub(crate) struct Indexed {
+    pub(crate) ptr: Pointer,
     /// Whether this copy's bytes were verified (or written) by this store. The open walk never
     /// reads blobs, so a blob is verified on its first dedup hit.
-    verified: bool,
+    pub(crate) verified: bool,
     /// BLAKE3 of the payload as stored, block numbers included. IDs leave block numbers out, so
     /// a list or tree with the same ID may still point at other copies of its children (a blob
     /// rewritten because the old copy was damaged); only an identical encoding is shared.
-    stored: [u8; 32],
+    pub(crate) stored: [u8; 32],
 }
 
 /// An open volume.
 pub struct Store<D: BlockDevice> {
     pub(crate) dev: D,
-    sb: Superblock,
-    refs: Refs,
-    head_commit: Commit,
+    pub(crate) sb: Superblock,
+    pub(crate) refs: Refs,
+    pub(crate) head_commit: Commit,
     /// One bit per block: set when a reachable (or pending) object or a superblock uses it.
     used: Vec<u64>,
-    cursor: u64,
+    /// Bits set in `used`.
+    used_count: u64,
+    /// Whether allocations may take the [`GC_RESERVE`] (only the refs updates that free space).
+    pub(crate) use_reserve: bool,
+    /// The reserve's contiguous run (start, length), once one has been picked.
+    reserve_at: Option<(u64, u64)>,
+    pub(crate) cursor: u64,
     /// ID → (pointer, whether its bytes were verified or written by this store). The open walk
     /// never reads blobs, so a blob is verified on its first dedup hit.
-    index: BTreeMap<Id, Indexed>,
+    pub(crate) index: BTreeMap<Id, Indexed>,
     /// Released blocks whose writes may still be in flight: kept in use until the next
     /// successful flush, so that a late write can never land on a block reused since.
     quarantine: Vec<Pointer>,
     degraded: bool,
-    poisoned: bool,
+    pub(crate) poisoned: bool,
 }
 
 impl<D: BlockDevice> Store<D> {
@@ -126,6 +141,9 @@ impl<D: BlockDevice> Store<D> {
                 message: String::new(),
             },
             used: Vec::new(),
+            used_count: 0,
+            use_reserve: false,
+            reserve_at: None,
             cursor: 1,
             index: BTreeMap::new(),
             quarantine: Vec::new(),
@@ -187,6 +205,9 @@ impl<D: BlockDevice> Store<D> {
                 sb,
                 refs: Refs::default(),
                 used: Vec::new(),
+                used_count: 0,
+                use_reserve: false,
+                reserve_at: None,
                 cursor: 1,
                 index: BTreeMap::new(),
                 quarantine: Vec::new(),
@@ -230,7 +251,7 @@ impl<D: BlockDevice> Store<D> {
     }
 
     /// Rebuilds the free map and the dedup index from the reachable set (format §9).
-    fn walk(&mut self) -> Result<()> {
+    pub(crate) fn walk(&mut self) -> Result<()> {
         self.reset_space();
         // Each pointer with the file size a tree entry gives it, for chunk lists.
         let mut stack: Vec<(Pointer, Option<u64>)> =
@@ -332,7 +353,7 @@ impl<D: BlockDevice> Store<D> {
 
     /// Blocks in use, superblocks included.
     pub fn used_blocks(&self) -> u64 {
-        self.used.iter().map(|w| u64::from(w.count_ones())).sum()
+        self.used_count
     }
 
     /// Blocks free for new objects.
@@ -635,7 +656,7 @@ impl<D: BlockDevice> Store<D> {
     }
 
     /// Drops objects from the dedup index and quarantines their blocks.
-    fn forget(&mut self, ptrs: &[Pointer]) {
+    pub(crate) fn forget(&mut self, ptrs: &[Pointer]) {
         for p in ptrs {
             if self.index.get(&p.id).map(|e| e.ptr) == Some(*p) {
                 self.index.remove(&p.id);
@@ -647,7 +668,7 @@ impl<D: BlockDevice> Store<D> {
     }
 
     /// Frees quarantined blocks; call only after a successful flush.
-    fn drain_quarantine(&mut self) {
+    pub(crate) fn drain_quarantine(&mut self) {
         for p in core::mem::take(&mut self.quarantine) {
             self.mark(&p, false);
         }
@@ -702,17 +723,31 @@ impl<D: BlockDevice> Store<D> {
         let own_blocks = (commit.encode().len() as u64).div_ceil(BLOCK_SIZE as u64);
         let written: u64 = pending.iter().map(Pointer::blocks).sum();
         commit.new_bytes = (written + own_blocks) * BLOCK_SIZE as u64;
-        let sequence = self
-            .sb
+        self.next_sequence()?;
+        let head = self.write_object(&commit, pending)?;
+        let refs = self.sb.refs;
+        self.publish(head, refs, time)?;
+        self.head_commit = commit;
+        Ok(head)
+    }
+
+    fn next_sequence(&self) -> Result<u64> {
+        self.sb
             .sequence
             .checked_add(1)
-            .ok_or(Error::Corrupt("superblock sequence exhausted"))?;
-        let head = self.write_object(&commit, pending)?;
+            .ok_or(Error::Corrupt("superblock sequence exhausted"))
+    }
+
+    /// Steps 2–4 of format §8: flushes the objects written so far, then writes and flushes the
+    /// next superblock naming `head` and `refs`.
+    pub(crate) fn publish(&mut self, head: Pointer, refs: Pointer, time: i64) -> Result<()> {
+        let sequence = self.next_sequence()?;
         self.dev.flush()?;
         self.drain_quarantine();
         let sb = Superblock {
             sequence,
             head,
+            refs,
             time,
             ..self.sb.clone()
         };
@@ -725,8 +760,7 @@ impl<D: BlockDevice> Store<D> {
         self.dev.flush()?;
         self.poisoned = false;
         self.sb = sb;
-        self.head_commit = commit;
-        Ok(head)
+        Ok(())
     }
 
     /// The pending objects reachable from `root`; only pending trees and lists are read, since
@@ -770,6 +804,8 @@ impl<D: BlockDevice> Store<D> {
         self.used = alloc::vec![0; words];
         self.index.clear();
         self.quarantine.clear();
+        self.used_count = 0;
+        self.reserve_at = None;
         for b in [SUPERBLOCK_A, SUPERBLOCK_B] {
             self.set_used(b, true);
         }
@@ -781,10 +817,14 @@ impl<D: BlockDevice> Store<D> {
 
     fn set_used(&mut self, block: u64, used: bool) {
         let w = &mut self.used[(block / 64) as usize];
-        if used {
-            *w |= 1 << (block % 64);
-        } else {
-            *w &= !(1 << (block % 64));
+        let bit = 1 << (block % 64);
+        if (*w & bit != 0) != used {
+            *w ^= bit;
+            if used {
+                self.used_count += 1;
+            } else {
+                self.used_count -= 1;
+            }
         }
     }
 
@@ -794,6 +834,33 @@ impl<D: BlockDevice> Store<D> {
         }
     }
 
+    /// Overwrites every free block with junk and returns how many it wrote, so that a test can
+    /// show nothing reachable was counted as free.
+    #[cfg(test)]
+    pub(crate) fn scribble_free(&mut self) -> u64 {
+        let mut n = 0;
+        for b in 1..self.sb.total_blocks {
+            if !self.is_used(b) {
+                self.dev.write(b, &[0xee; BLOCK_SIZE]).unwrap();
+                n += 1;
+            }
+        }
+        self.dev.flush().unwrap();
+        n
+    }
+
+    /// Marks every free block used except every `gap`-th one, so that a test sees a full volume
+    /// whose free space is single-block holes. Nothing is written.
+    #[cfg(test)]
+    pub(crate) fn fragment(&mut self, gap: u64) {
+        for b in 1..self.sb.total_blocks {
+            if !self.is_used(b) && b % gap != 0 {
+                self.set_used(b, true);
+            }
+        }
+        self.reserve_at = None;
+    }
+
     /// Where the next allocation search starts (tests use it to see the allocator wrap).
     #[cfg(test)]
     pub(crate) fn cursor(&self) -> u64 {
@@ -801,21 +868,67 @@ impl<D: BlockDevice> Store<D> {
     }
 
     /// Next-fit: the first run of `n` free blocks at or after the cursor, wrapping once.
+    /// Ordinary writes leave a run of [`GC_RESERVE`] blocks free, so that GC can always write
+    /// the `Refs` that frees space (format §9).
     fn allocate(&mut self, n: u64) -> Option<u64> {
         let total = self.sb.total_blocks;
+        let reserve = if self.use_reserve { 0 } else { GC_RESERVE };
+        if self.free_blocks() < n + reserve {
+            return None;
+        }
+        // The reserve is a contiguous run, so fragmentation cannot eat it: ordinary writes keep
+        // out of it. It is a run of GC_RESERVE blocks, or the longest free run when GC freed
+        // only shorter holes. A refs update keeps out of it too when it can; if it had to use
+        // it, the next write picks a new one, and the old `Refs` it replaced is a free run of
+        // its own size by then, so an update that does not grow `Refs` always fits again.
+        let window = match self.reserve_at {
+            Some((r, len)) if (r..r + len).all(|b| !self.is_used(b)) => Some((r, len)),
+            _ => self.longest_run(GC_RESERVE),
+        };
+        self.reserve_at = window;
         let start = self.cursor.clamp(1, total);
-        let found = self
-            .find_run(start, total, n)
-            .or_else(|| self.find_run(1, start.saturating_add(n - 1).min(total), n))?;
+        let search = |s: &Self, avoid: Option<(u64, u64)>| {
+            s.find_run(start, total, n, avoid)
+                .or_else(|| s.find_run(1, start.saturating_add(n - 1).min(total), n, avoid))
+        };
+        let found = match search(self, window) {
+            Some(b) => b,
+            None if self.use_reserve => {
+                self.reserve_at = None;
+                search(self, None)?
+            }
+            None => return None,
+        };
         self.cursor = found + n;
         Some(found)
     }
 
-    fn find_run(&self, from: u64, to: u64, n: u64) -> Option<u64> {
+    /// The first free run of `cap` blocks, or else the longest one: (start, length).
+    pub(crate) fn longest_run(&self, cap: u64) -> Option<(u64, u64)> {
+        let mut best: Option<(u64, u64)> = None;
+        let mut run = 0;
+        for b in 1..self.sb.total_blocks {
+            if self.is_used(b) {
+                run = 0;
+                continue;
+            }
+            run += 1;
+            if best.is_none_or(|(_, len)| run > len) {
+                best = Some((b + 1 - run, run));
+                if run == cap {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    /// The first run of `n` free blocks in `from..to`, outside the reserve window `avoid`.
+    fn find_run(&self, from: u64, to: u64, n: u64, avoid: Option<(u64, u64)>) -> Option<u64> {
         let mut run = 0;
         let mut b = from;
         while b < to {
-            if self.is_used(b) {
+            if self.is_used(b) || avoid.is_some_and(|(r, len)| (r..r + len).contains(&b)) {
                 run = 0;
             } else {
                 run += 1;
@@ -829,7 +942,7 @@ impl<D: BlockDevice> Store<D> {
     }
 }
 
-fn meta(e: &Entry) -> Metadata {
+pub(crate) fn meta(e: &Entry) -> Metadata {
     Metadata {
         kind: e.kind,
         size: e.size,
