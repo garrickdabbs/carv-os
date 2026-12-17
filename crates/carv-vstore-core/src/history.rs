@@ -645,7 +645,10 @@ fn grafts(graph: &[Node], keep: &[bool]) -> Vec<Graft> {
             parent = graph[j].parent;
         }
         let want = parent.map(|j| graph[j].ptr);
-        if want.map(|p| p.id) != node.commit.parent.map(|p| p.id) {
+        // Compared by pointer, not ID: a raw parent that names another copy of the same commit
+        // may be a block an earlier graft let go of, so the redirect must stay. `thin_to_fit`
+        // counts by the same rule.
+        if want != node.commit.parent {
             out.push(Graft {
                 commit: node.ptr.id,
                 parent: want,
@@ -781,6 +784,53 @@ mod tests {
         assert_eq!(ids_seen.len(), s.refs.grafts.len());
         let s = Store::open(s.into_device()).unwrap();
         assert!(!s.degraded());
+    }
+
+    /// A graft that redirects a commit to another copy of its own parent must survive GC: the
+    /// raw parent's blocks may be free (and reused) by then.
+    #[test]
+    fn a_redirect_to_another_copy_survives_gc() {
+        let mut s = Store::mkfs(
+            crate::RamDevice::new(1024),
+            crate::MkfsOptions {
+                volume_id: [4; 16],
+                time: 1_000,
+            },
+        )
+        .unwrap();
+        let mut ptrs = Vec::new();
+        for t in [2_000, 3_000, 4_000] {
+            let mut tx = s.begin(t).unwrap();
+            tx.write_file("f", &[t as u8; 10]).unwrap();
+            ptrs.push(tx.commit(&crate::CommitMeta::default()).unwrap());
+        }
+        // A second copy of the middle commit, and a graft that sends the head to it; the first
+        // copy is then unreachable and its blocks get scribbled over.
+        let middle: Commit = s.read_object(&ptrs[1]).unwrap();
+        let mut pending = Vec::new();
+        s.index.remove(&ptrs[1].id);
+        let copy = s.write_object(&middle, &mut pending).unwrap();
+        assert_ne!(copy.block, ptrs[1].block);
+        let mut refs = s.refs.clone();
+        refs.grafts = Vec::from([Graft {
+            commit: ptrs[2].id,
+            parent: Some(copy),
+        }]);
+        s.commit_refs(refs, 5_000, Rebuild::Yes).unwrap();
+        assert!(s.scribble_free() > 0);
+        // GC drops only the mkfs commit, so it writes new grafts; the redirect must stay.
+        s.set_retention(4_000, 1, 5_000).unwrap();
+        let stats = s.gc(6_000).unwrap();
+        assert_eq!(stats.dropped, 1);
+        assert!(
+            s.refs
+                .grafts
+                .iter()
+                .any(|g| g.commit == ptrs[2].id && g.parent == Some(copy))
+        );
+        let mut s = Store::open(s.into_device()).unwrap();
+        assert!(!s.degraded());
+        assert_eq!(s.read_at("f", &ptrs[0].id).unwrap(), [2_000u16 as u8; 10]);
     }
 
     proptest! {
