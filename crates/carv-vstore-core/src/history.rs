@@ -400,14 +400,16 @@ impl<D: BlockDevice> Store<D> {
     /// effective parent; the head first, then in discovery order (newest first along a chain).
     fn commit_graph(&mut self) -> Result<Vec<Node>> {
         let mut nodes: Vec<Node> = Vec::new();
-        let mut at: BTreeMap<Pointer, usize> = BTreeMap::new();
+        // Keyed by ID: two stored copies of one commit (a damaged copy rewritten) are one
+        // commit to history, with one effective parent and at most one graft.
+        let mut at: BTreeMap<Id, usize> = BTreeMap::new();
         let mut starts = Vec::from([self.sb.head]);
         starts.extend(self.refs.snapshots.iter().map(|s| s.commit));
         for start in starts {
             let mut ptr = start;
             let mut prev: Option<usize> = None;
             loop {
-                if let Some(&i) = at.get(&ptr) {
+                if let Some(&i) = at.get(&ptr.id) {
                     if let Some(p) = prev {
                         nodes[p].parent = Some(i);
                     }
@@ -420,7 +422,7 @@ impl<D: BlockDevice> Store<D> {
                 };
                 let i = nodes.len();
                 let next = self.effective_parent(&ptr, &commit);
-                at.insert(ptr, i);
+                at.insert(ptr.id, i);
                 nodes.push(Node {
                     ptr,
                     commit,
@@ -643,7 +645,7 @@ fn grafts(graph: &[Node], keep: &[bool]) -> Vec<Graft> {
             parent = graph[j].parent;
         }
         let want = parent.map(|j| graph[j].ptr);
-        if want != node.commit.parent {
+        if want.map(|p| p.id) != node.commit.parent.map(|p| p.id) {
             out.push(Graft {
                 commit: node.ptr.id,
                 parent: want,
@@ -651,6 +653,9 @@ fn grafts(graph: &[Node], keep: &[bool]) -> Vec<Graft> {
         }
     }
     out.sort_by_key(|g| g.commit.0);
+    // `Refs` holds one graft per commit ID; the graph has one node per ID, so this only
+    // guards the format rule.
+    out.dedup_by_key(|g| g.commit.0);
     out
 }
 
@@ -664,10 +669,10 @@ fn retained(graph: &[Node], refs: &Refs, head: Pointer, now: i64) -> (Vec<bool>,
     } else {
         now.saturating_sub(i64::try_from(refs.keep_daily_secs).unwrap_or(i64::MAX))
     };
-    let snapshots: BTreeSet<Pointer> = refs.snapshots.iter().map(|s| s.commit).collect();
+    let snapshots: BTreeSet<Id> = refs.snapshots.iter().map(|s| s.commit.id).collect();
     let mut keep: Vec<bool> = graph
         .iter()
-        .map(|n| n.ptr == head || snapshots.contains(&n.ptr) || n.commit.time >= all_from)
+        .map(|n| n.ptr.id == head.id || snapshots.contains(&n.ptr.id) || n.commit.time >= all_from)
         .collect();
     // Of the older commits, the newest of each UTC day still in the daily window; on a tie the
     // one found first (nearer the head).
@@ -694,7 +699,7 @@ fn retained(graph: &[Node], refs: &Refs, head: Pointer, now: i64) -> (Vec<bool>,
     let mut recent: Vec<usize> = (0..graph.len())
         .filter(|&i| {
             let n = &graph[i];
-            n.commit.time >= all_from && n.ptr != head && !snapshots.contains(&n.ptr)
+            n.commit.time >= all_from && n.ptr.id != head.id && !snapshots.contains(&n.ptr.id)
         })
         .collect();
     recent.sort_by_key(|&i| (graph[i].commit.time, core::cmp::Reverse(i)));
@@ -730,6 +735,52 @@ mod tests {
             },
             parent,
         }
+    }
+
+    /// A commit with two stored copies (same ID, other blocks) is one commit: GC over a graph
+    /// built from both copies writes one graft for it, and `Refs` stays valid.
+    #[test]
+    fn two_copies_of_a_commit_get_one_graft() {
+        let mut s = Store::mkfs(
+            crate::RamDevice::new(1024),
+            crate::MkfsOptions {
+                volume_id: [3; 16],
+                time: 1_000,
+            },
+        )
+        .unwrap();
+        s.set_retention(0, 1, 1_000).unwrap();
+        let mut ids = Vec::new();
+        for t in [86_400 * 2, 86_400 * 3, 86_400 * 4] {
+            let mut tx = s.begin(t).unwrap();
+            tx.write_file("f", &[t as u8; 10]).unwrap();
+            ids.push(tx.commit(&crate::CommitMeta::default()).unwrap());
+        }
+        // Store a second copy of the middle commit and name it in a snapshot, so the head's
+        // chain reaches one copy and the snapshot the other.
+        let middle: Commit = s.read_object(&ids[1]).unwrap();
+        let mut pending = Vec::new();
+        s.index.remove(&ids[1].id);
+        let copy = s.write_object(&middle, &mut pending).unwrap();
+        assert_eq!(copy.id, ids[1].id);
+        assert_ne!(copy.block, ids[1].block);
+        let mut refs = s.refs.clone();
+        refs.snapshots.push(Snapshot {
+            name: String::from("copy"),
+            commit: copy,
+            time: 0,
+        });
+        s.commit_refs(refs, 86_400 * 4, Rebuild::Yes).unwrap();
+        let graph = s.commit_graph().unwrap();
+        assert_eq!(graph.iter().filter(|n| n.ptr.id == copy.id).count(), 1);
+        // GC keeps the head and the snapshot and drops what lies between and below.
+        let stats = s.gc(86_400 * 10).unwrap();
+        assert_eq!(stats.kept, 2);
+        let mut ids_seen: Vec<Id> = s.refs.grafts.iter().map(|g| g.commit).collect();
+        ids_seen.dedup();
+        assert_eq!(ids_seen.len(), s.refs.grafts.len());
+        let s = Store::open(s.into_device()).unwrap();
+        assert!(!s.degraded());
     }
 
     proptest! {
