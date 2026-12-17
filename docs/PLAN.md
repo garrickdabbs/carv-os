@@ -163,15 +163,20 @@ with `E_BUDGET` when the budget is used up.
   recorded in the versioned log.
 
 #### B. Versioned object store (`vstore`)
-- **On-disk format (v1):** log-structured, copy-on-write, content-addressed.
+- **On-disk format (v1):** log-structured, copy-on-write, content-addressed. The exact layout is
+  [`docs/vstore-format.md`](vstore-format.md) (ADR-0007, P5.1).
   - Two superblocks (A/B, sector 0 and 1 MiB) with a sequence number and checksum; the newer valid
     one wins, so commits are atomic.
   - Objects: `Blob` (file data chunk, fixed 64 KiB in v1; content-defined chunking later),
     `Tree` (sorted entries: name → {kind, object hash, metadata}), `Commit`
     `{parent, root_tree, timestamp, principal uid, program hash, message, budget id}`.
-  - Object ID = BLAKE3 hash. Identical data is stored once (deduplication).
-  - Free space: append-only segments plus a garbage collector that keeps everything reachable from
-    retained commits (retention policy: keep all for N days, then daily snapshots).
+  - Object ID = BLAKE3 hash of the content. Identical data is stored once (deduplication).
+    Objects point to each other with pointers that also carry the disk location, so reads need no
+    index (ADR-0007).
+  - Free space: every block the current state cannot reach, rebuilt in memory when the volume is
+    opened and filled next-fit (append-mostly), so there is no on-disk free map to corrupt. The
+    garbage collector keeps everything reachable from retained commits (retention policy: keep all
+    for N days, then daily snapshots) and steps over dropped commits with grafts (ADR-0007).
 - **Transactions:** the client API offers `begin / write / commit` explicitly. For simple tools,
   each file close auto-commits. Multi-file changes (e.g. `useradd`) run in one transaction.
 - **Provenance:** because the kernel badge identifies the principal and `svcmgr` records the
@@ -249,7 +254,7 @@ carv-os/
 │   ├── PLAN.md                # this document
 │   ├── adr/                   # Architecture Decision Records: NNNN-title.md
 │   ├── abi.md                 # syscall + IPC ABI (source of truth once frozen)
-│   └── vstore-format.md       # on-disk format spec (planned, P5.1)
+│   └── vstore-format.md       # vstore on-disk format v1 (P5.1, ADR-0007)
 ├── rust-toolchain.toml        # pinned nightly + rust-src, llvm-tools
 ├── .cargo/config.toml
 ├── xtask/                     # cargo xtask build|image|run|smoke|test|perf|docs-gate|release-check (gdb planned)
@@ -620,7 +625,7 @@ phase's interfaces are frozen.
 ### Phase 5 — Versioned Object Store ∥ (starts once P2.10 is done; `-core` can start right after Phase 0)
 | ID | Task | AC |
 |---|---|---|
-| P5.1 | `docs/vstore-format.md` spec + ADR | Reviewed |
+| P5.1 | `docs/vstore-format.md` spec + ADR | Reviewed — **in review** (#84): `docs/vstore-format.md` (format v1 with test vectors) and ADR-0007 (proposed) |
 | P5.2 | `carv-vstore-core` (pure, on a `BlockDevice` trait with a RAM implementation for tests): objects, trees, commits, A/B superblocks, mkfs, open, path lookup | Host tests: create/read/rename/delete; dedup of identical blobs |
 | P5.3 | Crash-consistency: a simulated device drops writes after a random point; recovery | Proptest: after any simulated crash, open() gives exactly the last fully committed state |
 | P5.4 | History API: log(path), read_at(path, commit), undo (forward commit), snapshots, GC with retention | Host tests for each; GC never deletes reachable objects |
@@ -738,7 +743,7 @@ If blocked by a design question, write it up in the PR and stop rather than gues
 | P2 Caps/IPC/Budgets | **done** (2026-10-11) | Epic #55. **Done:** P2.1 `carv-abi` (#56), P2.2 `carv-caps` (#57), P2.3 `carv-budget` (#58), P2.10 ABI freeze (#65); P2.4–P2.9 (#59–#64) completed 2026-10-06 — kernel objects with state behind `invoke`, ring-3 entry and context switch, preemptive budgeted scheduler, blocking IPC with capability transfer, IRQ → Notification, `init` loaded from a Limine module. **Bugs:** #140 fixed 2026-10-01, #142 fixed 2026-10-05, #141 fixed 2026-10-06 (cross-CSpace derivation tree in `carv-caps`). Every kernel allocation charges a `carv-budget` Budget (objects to the creator's budget, the heap to its own). ADR-0003 (ABI v1 addendum: syscall results, `invoke` methods, root CSpace) accepted by the maintainer 2026-10-11; sign-off validated with `cargo xtask test` (host tests, 42 in-kernel tests, 7 smoke scenarios) and epic #55 closed |
 | P3 Runtime & svcmgr | **done** (4/4, 2026-12-16) | Epic #66; scheduled for Iteration 3 beginning 2026-10-24. **Done:** P3.3 `spawn` + `svcmgr` (#69, PR #175) and P3.4 `cons` (#70, PR #176), with ADR-0004 and ADR-0005 proposed; P3.2 IPC helpers (#68); P3.1 `carv-rt` (#67) — `_start` via `entry!`, a wrapper per syscall and `invoke` method, a heap growing page by page through `ADDRESS_SPACE_MAP` (charged to the program's budget), panic → print and exit the thread, `println!` over `debug_putc` or a console capability (provisional `WRITE` message encoding for P3.4); `userland/hello` is built separately and booted as the root task by the `hello` smoke scenario; `init` now uses `carv-rt` |
 | P4 Drivers | **done** 4/4 (2026-12-16) | Epic #78. P4.1 `blkd` (#79): ADR-0006 PCI/DMA/shared-frame methods, `carv-pci`, `carv-virtio`, `svcmgr` `pci=`/`serves=`/`uses=`, `blk` reboot smoke scenario. P4.2 `netd` driver half (#80): virtio-net RX/TX, ARP with QEMU's gateway. P4.3 `randd` (#81): virtio-rng `GET` service, `rand` two-boot smoke scenario. P4.4 `timed` + `date` (#82): `carv-rtc`, CMOS RTC over ports 0x70–0x71, `date` smoke scenario |
-| P5 Versioned Store | not started | Epic #83 |
+| P5 Versioned Store | in progress (0/6) | Epic #83. P5.1 (#84) in review: on-disk format v1 spec `docs/vstore-format.md` and ADR-0007 (proposed) |
 | P6 Shell & Coreutils | not started | Epic #90; no iteration assigned yet — only Iterations 1–5 exist |
 | P7 Users & Auth | not started | Epic #104 (created 2026-09-29); no iteration assigned yet — only Iterations 1–5 exist |
 | P8 Networking | not started | Epic #110 (created 2026-09-29); no iteration assigned yet — only Iterations 1–5 exist |

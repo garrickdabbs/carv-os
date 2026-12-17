@@ -16,3 +16,4 @@ Format (Michael Nygard's): **Context** — what forces the decision; **Decision*
 | [0004](0004-abi-v1-addendum-spawn-from-user-space.md) | ABI v1 addendum: spawning processes from user space (CSpace objects, invoke methods 9–14) and the initrd | Proposed |
 | [0005](0005-abi-v1-addendum-io-ports-and-badged-copies.md) | ABI v1 addendum: I/O port capabilities (object type 11, invoke methods 15–17) and badged `CSPACE_COPY` | Proposed |
 | [0006](0006-abi-v1-addendum-pci-devices-dma-and-shared-frames.md) | ABI v1 addendum: PCI device capabilities (object type 12), DMA memory, shared frames and unmapping (invoke methods 18–25) | Proposed |
+| [0007](0007-vstore-on-disk-format-v1.md) | vstore on-disk format, version 1 (P5.1) | Proposed |
