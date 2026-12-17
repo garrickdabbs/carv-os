@@ -214,15 +214,18 @@ can never land on a block that has been reused since.
 
 To **open** a volume:
 
-1. Read both slots. A slot is *valid* when its magic, version, `block_size` and checksum match,
+1. Flush the device: whoever used it before may have left writes in flight, and blocks are only
+   safe to reuse once those are durable.
+2. Read both slots. A slot is *valid* when its magic, version, `block_size` and checksum match,
    `total_blocks` fits the device, and its `sequence` belongs in that slot (§7: even in A, odd in
    B). A superblock in the wrong slot is ignored: if it were the only copy, the next write would
    replace it. Because of that rule, the two valid slots never share a sequence.
-2. Take the valid slot with the higher `sequence`. Read and verify its `head` commit, that
+3. Take the valid slot with the higher `sequence`. Read and verify its `head` commit, that
    commit's root tree and `refs`, then walk its reachable set (§9), which rebuilds the free-space
-   map and the dedup index. If any of that finds corruption, fall back to the other valid slot
-   and report the volume as degraded. No valid slot: not a vstore volume.
-3. A commit after a fallback reuses the next sequence number, so it replaces the damaged slot.
+   map and the dedup index and checks that each chunk list's chunks add up to the file size its
+   tree entry gives. If any of that finds corruption, fall back to the other valid slot and
+   report the volume as degraded. No valid slot: not a vstore volume.
+4. A commit after a fallback reuses the next sequence number, so it replaces the damaged slot.
 
 Why this is enough: objects for commit `N+1` only go into blocks unreachable from commit `N`, and
 are flushed before the superblock that names them. A crash before step 4 completes leaves either
@@ -274,6 +277,8 @@ Identical file data, identical directories and an undo back to an older tree are
 An entry leaves the index when its blocks become free (an aborted transaction, a GC), so a hit
 never points at reused space. Since the open walk never reads blobs, a blob is read and verified
 the first time a write would reuse it; a damaged copy is not shared, a fresh one is written.
+A list or tree is shared only when its stored bytes match too: its ID leaves block numbers out,
+so an equal ID may still point at an older (damaged) copy of a child that was just rewritten.
 
 ## 11. mkfs
 

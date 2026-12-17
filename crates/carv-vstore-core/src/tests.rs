@@ -563,10 +563,24 @@ fn unchanged_commit_reuses_the_root_tree() {
     assert_eq!(tx.commit(&meta(&long)), Err(Error::TooLong));
 }
 
-/// A RAM device whose flush can be made to fail.
+/// A RAM device whose flushes and writes can be made to fail, and that counts flushes.
 struct FlakyFlush {
     ram: RamDevice,
     fail_flush: bool,
+    /// Fail the write after this many more succeed.
+    fail_write_after: Option<u32>,
+    flushes: u32,
+}
+
+impl FlakyFlush {
+    fn new(blocks: u64) -> Self {
+        FlakyFlush {
+            ram: RamDevice::new(blocks),
+            fail_flush: false,
+            fail_write_after: None,
+            flushes: 0,
+        }
+    }
 }
 
 impl BlockDevice for FlakyFlush {
@@ -577,24 +591,25 @@ impl BlockDevice for FlakyFlush {
         self.ram.read(index, buf)
     }
     fn write(&mut self, index: u64, buf: &Block) -> core::result::Result<(), DeviceError> {
+        match self.fail_write_after {
+            Some(0) => return Err(DeviceError::Io),
+            Some(n) => self.fail_write_after = Some(n - 1),
+            None => {}
+        }
         self.ram.write(index, buf)
     }
     fn flush(&mut self) -> core::result::Result<(), DeviceError> {
         if self.fail_flush {
-            Err(DeviceError::Io)
-        } else {
-            Ok(())
+            return Err(DeviceError::Io);
         }
+        self.flushes += 1;
+        Ok(())
     }
 }
 
 #[test]
 fn released_blocks_wait_for_a_flush() {
-    let dev = FlakyFlush {
-        ram: RamDevice::new(1024),
-        fail_flush: false,
-    };
-    let mut store = Store::mkfs(dev, MkfsOptions::default()).unwrap();
+    let mut store = Store::mkfs(FlakyFlush::new(1024), MkfsOptions::default()).unwrap();
     let used = store.used_blocks();
     store.dev.fail_flush = true;
     let mut tx = store.begin(T0).unwrap();
@@ -746,4 +761,108 @@ fn overwritten_data_is_reclaimed_before_running_out_of_space() {
     }
     tx.commit(&meta("many")).unwrap();
     assert_eq!(store.read_file("f").unwrap().len(), 4000 + 599 % 90);
+}
+
+#[test]
+fn open_needs_a_working_flush() {
+    let store = Store::mkfs(FlakyFlush::new(1024), MkfsOptions::default()).unwrap();
+    let mut dev = store.into_device();
+    dev.fail_flush = true;
+    assert_eq!(Store::open(dev).err(), Some(Error::Device(DeviceError::Io)));
+}
+
+#[test]
+fn a_commit_flushes_twice_and_no_more() {
+    let mut store = Store::mkfs(FlakyFlush::new(1024), MkfsOptions::default()).unwrap();
+    store.dev.flushes = 0;
+    let mut tx = store.begin(T0).unwrap();
+    tx.write_file("f", b"x").unwrap();
+    tx.commit(&meta("f")).unwrap();
+    assert_eq!(store.dev.flushes, 2);
+    let mut tx = store.begin(T0 + 1).unwrap();
+    tx.read_file("f").unwrap();
+    drop(tx);
+    assert_eq!(store.dev.flushes, 2);
+}
+
+#[test]
+fn a_failed_write_keeps_its_range_until_flushed() {
+    let mut store = Store::mkfs(FlakyFlush::new(1024), MkfsOptions::default()).unwrap();
+    let used = store.used_blocks();
+    let mut tx = store.begin(T0).unwrap();
+    tx.store.dev.fail_write_after = Some(1);
+    assert_eq!(
+        tx.write_file("f", &pattern(8000, 2)),
+        Err(Error::Device(DeviceError::Io))
+    );
+    // The 2-block range stays reserved: its first write may still land.
+    assert_eq!(tx.store.used_blocks(), used + 2);
+    tx.store.dev.fail_write_after = None;
+    tx.abort();
+    assert_eq!(store.used_blocks(), used);
+}
+
+#[test]
+fn commit_reclaims_overwritten_data_when_the_last_blocks_run_out() {
+    let mut store = fresh(512);
+    // Leave exactly one block for the root tree; the commit needs one of the dropped ones.
+    let writes = store.free_blocks() - 1;
+    let mut tx = store.begin(T0).unwrap();
+    for i in 0..writes {
+        tx.write_file("f", &pattern(100, i as u8).repeat(1 + (i / 256) as usize))
+            .unwrap();
+    }
+    tx.commit(&meta("tight")).unwrap();
+    assert!(store.read_file("f").is_ok());
+}
+
+#[test]
+fn chunk_list_must_match_the_file_size() {
+    let mut store = fresh(1024);
+    let mut tx = store.begin(T0).unwrap();
+    tx.write_file("v", b"one").unwrap();
+    tx.commit(&meta("one")).unwrap();
+    // Hand-build a commit whose tree says 65 538 bytes for chunks holding 65 537.
+    let mut pending = Vec::new();
+    let data = pattern(CHUNK_SIZE + 1, 3);
+    let list = store.write_file_data(&data, &mut pending).unwrap();
+    let mut root: Tree = store
+        .read_object(&store.head_commit().root.clone())
+        .unwrap();
+    root.entries.push(Entry {
+        name: String::from("w"),
+        kind: EntryKind::File,
+        mtime: T0,
+        size: CHUNK_SIZE as u64 + 2,
+        pointer: list,
+    });
+    let root = store.write_object(&root, &mut pending).unwrap();
+    let head = store.head();
+    store
+        .finish_commit(root, Some(head), &mut pending, &meta("bad"), T0 + 1)
+        .unwrap();
+    let store = reopen(store);
+    assert!(store.degraded());
+    assert_eq!(store.head_commit().message, "one");
+}
+
+#[test]
+fn repaired_chunks_reach_new_chunk_lists() {
+    let mut store = fresh(1024);
+    let data = pattern(2 * CHUNK_SIZE + 10, 6);
+    let mut tx = store.begin(T0).unwrap();
+    tx.write_file("f", &data).unwrap();
+    tx.commit(&meta("f")).unwrap();
+    let e = store.entry("f").unwrap().unwrap();
+    let list: ChunkList = store.read_object(&e.pointer).unwrap();
+    let mut dev = store.into_device();
+    dev.as_bytes_mut()[list.chunks[0].block as usize * 4096] ^= 1;
+    let mut store = Store::open(dev).unwrap();
+    let mut tx = store.begin(T0 + 1).unwrap();
+    tx.write_file("g", &data).unwrap();
+    tx.commit(&meta("g")).unwrap();
+    assert_eq!(store.read_file("g").unwrap(), data);
+    assert_ne!(store.entry("g").unwrap().unwrap().pointer, e.pointer);
+    let store = reopen(store);
+    assert!(!store.degraded());
 }

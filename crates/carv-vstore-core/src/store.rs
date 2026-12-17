@@ -56,6 +56,19 @@ pub struct DirEntry {
     pub meta: Metadata,
 }
 
+/// A dedup index entry.
+#[derive(Clone, Copy)]
+struct Indexed {
+    ptr: Pointer,
+    /// Whether this copy's bytes were verified (or written) by this store. The open walk never
+    /// reads blobs, so a blob is verified on its first dedup hit.
+    verified: bool,
+    /// BLAKE3 of the payload as stored, block numbers included. IDs leave block numbers out, so
+    /// a list or tree with the same ID may still point at other copies of its children (a blob
+    /// rewritten because the old copy was damaged); only an identical encoding is shared.
+    stored: [u8; 32],
+}
+
 /// An open volume.
 pub struct Store<D: BlockDevice> {
     pub(crate) dev: D,
@@ -67,7 +80,7 @@ pub struct Store<D: BlockDevice> {
     cursor: u64,
     /// ID → (pointer, whether its bytes were verified or written by this store). The open walk
     /// never reads blobs, so a blob is verified on its first dedup hit.
-    index: BTreeMap<Id, (Pointer, bool)>,
+    index: BTreeMap<Id, Indexed>,
     /// Released blocks whose writes may still be in flight: kept in use until the next
     /// successful flush, so that a late write can never land on a block reused since.
     quarantine: Vec<Pointer>,
@@ -133,6 +146,9 @@ impl<D: BlockDevice> Store<D> {
     /// Opens a volume (format §8): the newest valid superblock whose head verifies, falling back
     /// to the other slot (and reporting [`degraded`](Self::degraded)) when it does not.
     pub fn open(mut dev: D) -> Result<Store<D>> {
+        // Whoever used the device before may have left writes in flight; once they are durable,
+        // every unreachable block is safe to reuse.
+        dev.flush()?;
         let mut slots = Vec::new();
         for block in [SUPERBLOCK_A, SUPERBLOCK_B] {
             let mut buf: Block = [0; BLOCK_SIZE];
@@ -202,11 +218,19 @@ impl<D: BlockDevice> Store<D> {
     /// Rebuilds the free map and the dedup index from the reachable set (format §9).
     fn walk(&mut self) -> Result<()> {
         self.reset_space();
-        let mut stack = Vec::from([self.sb.refs, self.sb.head]);
-        stack.extend(self.refs.snapshots.iter().map(|s| s.commit));
+        // Each pointer with the file size a tree entry gives it, for chunk lists.
+        let mut stack: Vec<(Pointer, Option<u64>)> =
+            Vec::from([(self.sb.refs, None), (self.sb.head, None)]);
+        stack.extend(self.refs.snapshots.iter().map(|s| (s.commit, None)));
         let mut seen = BTreeSet::new();
-        while let Some(ptr) = stack.pop() {
+        let mut list_sizes: BTreeMap<Pointer, u64> = BTreeMap::new();
+        while let Some((ptr, size)) = stack.pop() {
             if !seen.insert(ptr) {
+                if let (Some(want), Some(have)) = (size, list_sizes.get(&ptr))
+                    && want != *have
+                {
+                    return Err(Error::Corrupt("file size does not match its chunks"));
+                }
                 continue;
             }
             self.check_range(&ptr)?;
@@ -214,25 +238,38 @@ impl<D: BlockDevice> Store<D> {
                 return Err(Error::Corrupt("objects overlap"));
             }
             self.mark(&ptr, true);
-            // Everything but blobs was just read and verified.
-            let verified = ptr.kind != Kind::Blob;
-            self.index.entry(ptr.id).or_insert((ptr, verified));
+            let mut stored = ptr.id.0;
             match ptr.kind {
                 Kind::Commit => {
-                    let c: Commit = self.read_object(&ptr)?;
-                    stack.push(c.root);
-                    stack.extend(self.refs.effective_parent(&ptr.id, &c));
+                    let (c, h) = self.read_stored::<Commit>(&ptr)?;
+                    stored = h;
+                    stack.push((c.root, None));
+                    stack.extend(self.refs.effective_parent(&ptr.id, &c).map(|p| (p, None)));
                 }
                 Kind::Tree => {
-                    let t: Tree = self.read_object(&ptr)?;
-                    stack.extend(t.entries.iter().map(|e| e.pointer));
+                    let (t, h) = self.read_stored::<Tree>(&ptr)?;
+                    stored = h;
+                    stack.extend(t.entries.iter().map(|e| (e.pointer, Some(e.size))));
                 }
                 Kind::ChunkList => {
-                    let l: ChunkList = self.read_object(&ptr)?;
-                    stack.extend(l.chunks);
+                    let (l, h) = self.read_stored::<ChunkList>(&ptr)?;
+                    stored = h;
+                    let total: u64 = l.chunks.iter().map(|c| u64::from(c.len)).sum();
+                    if size.is_some_and(|want| want != total) {
+                        return Err(Error::Corrupt("file size does not match its chunks"));
+                    }
+                    list_sizes.insert(ptr, total);
+                    stack.extend(l.chunks.iter().map(|c| (*c, None)));
                 }
-                Kind::Blob | Kind::Refs => {}
+                Kind::Refs => stored = self.read_stored::<Refs>(&ptr)?.1,
+                Kind::Blob => {}
             }
+            // Everything but blobs was just read and verified.
+            self.index.entry(ptr.id).or_insert(Indexed {
+                ptr,
+                verified: ptr.kind != Kind::Blob,
+                stored,
+            });
         }
         self.cursor = 1;
         Ok(())
@@ -447,6 +484,13 @@ impl<D: BlockDevice> Store<D> {
         Ok(out)
     }
 
+    /// [`read_object`](Self::read_object), plus BLAKE3 of the payload as stored.
+    fn read_stored<T: Object>(&mut self, ptr: &Pointer) -> Result<(T, [u8; 32])> {
+        let payload = self.read_payload(ptr)?;
+        let obj = decode_verified(ptr, &payload)?;
+        Ok((obj, *blake3::hash(&payload).as_bytes()))
+    }
+
     /// Reads, verifies and decodes a structured object.
     pub(crate) fn read_object<T: Object>(&mut self, ptr: &Pointer) -> Result<T> {
         let payload = self.read_payload(ptr)?;
@@ -484,20 +528,33 @@ impl<D: BlockDevice> Store<D> {
         if payload.len() > MAX_PAYLOAD {
             return Err(Error::DirectoryFull);
         }
-        if let Some(&(p, verified)) = self.index.get(&id) {
-            if verified {
-                return Ok(p);
+        let stored = if kind == Kind::Blob {
+            id.0
+        } else {
+            *blake3::hash(payload).as_bytes()
+        };
+        if let Some(&hit) = self.index.get(&id) {
+            if hit.verified && hit.stored == stored {
+                return Ok(hit.ptr);
             }
-            // A blob the open walk did not read: make sure the copy is good before sharing it.
-            match self.read_blob(&p) {
-                Ok(_) => {
-                    self.index.insert(id, (p, true));
-                    return Ok(p);
+            if kind == Kind::Blob {
+                // A blob the open walk did not read: make sure the copy is good before sharing
+                // it. A damaged copy stays where it is (old commits point to it); new
+                // references get a fresh one.
+                match self.read_blob(&hit.ptr) {
+                    Ok(_) => {
+                        self.index.insert(
+                            id,
+                            Indexed {
+                                verified: true,
+                                ..hit
+                            },
+                        );
+                        return Ok(hit.ptr);
+                    }
+                    Err(Error::Corrupt(_)) => {}
+                    Err(e) => return Err(e),
                 }
-                // A damaged copy stays where it is (old commits point to it); new references
-                // get a fresh one.
-                Err(Error::Corrupt(_)) => {}
-                Err(e) => return Err(e),
             }
         }
         let len = payload.len() as u32;
@@ -505,7 +562,16 @@ impl<D: BlockDevice> Store<D> {
         let block = if blocks == 0 {
             0
         } else {
-            self.allocate(blocks).ok_or(Error::NoSpace)?
+            match self.allocate(blocks) {
+                Some(b) => b,
+                // Blocks given up earlier may only be waiting for a flush.
+                None if !self.quarantine.is_empty() => {
+                    self.dev.flush()?;
+                    self.drain_quarantine();
+                    self.allocate(blocks).ok_or(Error::NoSpace)?
+                }
+                None => return Err(Error::NoSpace),
+            }
         };
         let ptr = Pointer {
             id,
@@ -513,15 +579,24 @@ impl<D: BlockDevice> Store<D> {
             len,
             kind,
         };
+        // Reserve the range before writing: if a write fails, the pending entry still sends the
+        // range through the quarantine.
+        self.mark(&ptr, true);
+        pending.push(ptr);
         let mut buf: Block = [0; BLOCK_SIZE];
         for (i, chunk) in payload.chunks(BLOCK_SIZE).enumerate() {
             buf[..chunk.len()].copy_from_slice(chunk);
             buf[chunk.len()..].fill(0);
             self.dev.write(block + i as u64, &buf)?;
         }
-        self.mark(&ptr, true);
-        self.index.insert(id, (ptr, true));
-        pending.push(ptr);
+        self.index.insert(
+            id,
+            Indexed {
+                ptr,
+                verified: true,
+                stored,
+            },
+        );
         Ok(ptr)
     }
 
@@ -530,7 +605,7 @@ impl<D: BlockDevice> Store<D> {
     /// next successful flush.
     pub(crate) fn release(&mut self, ptrs: &[Pointer]) {
         self.forget(ptrs);
-        if self.dev.flush().is_ok() {
+        if !self.quarantine.is_empty() && self.dev.flush().is_ok() {
             self.drain_quarantine();
         }
     }
@@ -538,7 +613,7 @@ impl<D: BlockDevice> Store<D> {
     /// Drops objects from the dedup index and quarantines their blocks.
     fn forget(&mut self, ptrs: &[Pointer]) {
         for p in ptrs {
-            if self.index.get(&p.id).map(|e| e.0) == Some(*p) {
+            if self.index.get(&p.id).map(|e| e.ptr) == Some(*p) {
                 self.index.remove(&p.id);
             }
             if p.blocks() > 0 {
