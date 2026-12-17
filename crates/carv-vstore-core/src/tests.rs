@@ -9,8 +9,8 @@ use alloc::vec::Vec;
 use std::format;
 
 use crate::format::{
-    CHUNK_SIZE, ChunkList, Commit, Entry, Object, Refs, SUPERBLOCK_A, SUPERBLOCK_B, Superblock,
-    Tree, blob_id,
+    self, CHUNK_SIZE, ChunkList, Commit, Entry, Object, Refs, SUPERBLOCK_A, SUPERBLOCK_B,
+    Superblock, Tree, blob_id,
 };
 use crate::*;
 
@@ -499,15 +499,20 @@ fn damaged_data_is_detected_not_returned() {
 }
 
 #[test]
-fn same_sequence_in_both_slots_is_corrupt() {
+fn superblock_in_the_wrong_slot_is_ignored() {
+    // Sequence 1 belongs in slot B. A copy in A is not a valid candidate: if it were the
+    // only one, the next commit would overwrite it.
     let store = fresh(1024);
     let sb = store.superblock().clone();
-    let mut dev = store.into_device();
     let block = sb.encode();
-    let a = SUPERBLOCK_A as usize * 4096;
-    dev.as_bytes_mut()[a..a + 4096].copy_from_slice(&block);
-    assert!(matches!(Store::open(dev), Err(Error::Corrupt(_))));
     assert!(Superblock::decode(&block).is_some());
+    let mut dev = store.into_device();
+    let (a, b) = (SUPERBLOCK_A as usize * 4096, SUPERBLOCK_B as usize * 4096);
+    dev.as_bytes_mut()[a..a + 4096].copy_from_slice(&block);
+    let dev = Store::open(dev).unwrap().into_device();
+    let mut dev = dev;
+    dev.as_bytes_mut()[b..b + 4096].fill(0);
+    assert_eq!(Store::open(dev).err(), Some(Error::NotAVolume));
 }
 
 #[test]
@@ -556,4 +561,189 @@ fn unchanged_commit_reuses_the_root_tree() {
     let long = "x".repeat(1025);
     let tx = store.begin(T0 + 6).unwrap();
     assert_eq!(tx.commit(&meta(&long)), Err(Error::TooLong));
+}
+
+/// A RAM device whose flush can be made to fail.
+struct FlakyFlush {
+    ram: RamDevice,
+    fail_flush: bool,
+}
+
+impl BlockDevice for FlakyFlush {
+    fn block_count(&self) -> u64 {
+        self.ram.block_count()
+    }
+    fn read(&mut self, index: u64, buf: &mut Block) -> core::result::Result<(), DeviceError> {
+        self.ram.read(index, buf)
+    }
+    fn write(&mut self, index: u64, buf: &Block) -> core::result::Result<(), DeviceError> {
+        self.ram.write(index, buf)
+    }
+    fn flush(&mut self) -> core::result::Result<(), DeviceError> {
+        if self.fail_flush {
+            Err(DeviceError::Io)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn released_blocks_wait_for_a_flush() {
+    let dev = FlakyFlush {
+        ram: RamDevice::new(1024),
+        fail_flush: false,
+    };
+    let mut store = Store::mkfs(dev, MkfsOptions::default()).unwrap();
+    let used = store.used_blocks();
+    store.dev.fail_flush = true;
+    let mut tx = store.begin(T0).unwrap();
+    tx.write_file("f", &pattern(10_000, 1)).unwrap();
+    tx.abort();
+    // The aborted writes may still be in flight: their 3 blocks stay in use.
+    assert_eq!(store.used_blocks(), used + 3);
+    store.dev.fail_flush = false;
+    let tx = store.begin(T0 + 1).unwrap();
+    tx.commit(&meta("flushed")).unwrap();
+    // The commit's flush drained them; only the new commit block remains.
+    assert_eq!(store.used_blocks(), used + 1);
+}
+
+#[test]
+fn damaged_blob_is_not_shared_by_dedup() {
+    let mut store = fresh(1024);
+    let data = pattern(5000, 8);
+    let mut tx = store.begin(T0).unwrap();
+    tx.write_file("f", &data).unwrap();
+    tx.commit(&meta("f")).unwrap();
+    let e = store.entry("f").unwrap().unwrap();
+    let mut dev = store.into_device();
+    dev.as_bytes_mut()[e.pointer.block as usize * 4096] ^= 1;
+    let mut store = Store::open(dev).unwrap();
+    let mut tx = store.begin(T0 + 1).unwrap();
+    tx.write_file("g", &data).unwrap();
+    tx.commit(&meta("g")).unwrap();
+    assert_eq!(store.read_file("g").unwrap(), data);
+    assert_ne!(store.entry("g").unwrap().unwrap().pointer, e.pointer);
+    assert!(matches!(store.read_file("f"), Err(Error::Corrupt(_))));
+}
+
+#[test]
+fn exhausted_sequence_refuses_to_commit() {
+    let store = fresh(1024);
+    let mut sb = store.superblock().clone();
+    sb.sequence = u64::MAX;
+    let mut dev = store.into_device();
+    let b = SUPERBLOCK_B as usize * 4096;
+    dev.as_bytes_mut()[b..b + 4096].copy_from_slice(&sb.encode());
+    let mut store = Store::open(dev).unwrap();
+    let head = store.head();
+    let used = store.used_blocks();
+    let tx = store.begin(T0).unwrap();
+    assert!(matches!(tx.commit(&meta("x")), Err(Error::Corrupt(_))));
+    assert_eq!(store.head(), head);
+    assert_eq!(store.used_blocks(), used);
+}
+
+#[test]
+fn ram_device_rejects_huge_block_numbers() {
+    let mut dev = RamDevice::new(4);
+    let mut buf = [0; BLOCK_SIZE];
+    for index in [4, usize::MAX as u64 / BLOCK_SIZE as u64, u64::MAX] {
+        assert_eq!(dev.read(index, &mut buf), Err(DeviceError::OutOfRange));
+        assert_eq!(dev.write(index, &buf), Err(DeviceError::OutOfRange));
+    }
+}
+
+#[test]
+fn verification_checks_lengths() {
+    let tree = Tree::default();
+    let mut ptr = Pointer {
+        id: tree.id(),
+        block: 1,
+        len: 5,
+        kind: Kind::Tree,
+    };
+    assert!(format::decode_verified::<Tree>(&ptr, &tree.encode()).is_err());
+    ptr.len = 4;
+    assert!(format::decode_verified::<Tree>(&ptr, &tree.encode()).is_ok());
+    let big = vec![0u8; 65_537];
+    let blob = Pointer {
+        id: blob_id(&big),
+        block: 1,
+        len: 65_537,
+        kind: Kind::Blob,
+    };
+    assert!(format::verify_blob(&blob, &big).is_err());
+    // A refs object past the payload limit does not decode.
+    let refs = Refs {
+        grafts: (0..820u32)
+            .map(|i| {
+                let mut id = [0; 32];
+                id[..4].copy_from_slice(&i.to_be_bytes());
+                format::Graft {
+                    commit: Id(id),
+                    parent: None,
+                }
+            })
+            .collect(),
+        ..Refs::default()
+    };
+    let bytes = refs.encode();
+    assert!(bytes.len() > 65_536);
+    assert!(Refs::decode(&bytes).is_err());
+}
+
+#[test]
+fn rename_keeps_paths_within_the_depth_limit() {
+    let mut store = fresh(2048);
+    let chain: Vec<&str> = vec!["d"; 63];
+    let mut tx = store.begin(T0).unwrap();
+    for i in 1..=63 {
+        tx.mkdir(&chain[..i].join("/")).unwrap();
+    }
+    tx.mkdir("s").unwrap();
+    tx.write_file("s/f", b"x").unwrap();
+    tx.mkdir("e").unwrap();
+    let deep = format!("{}/s", chain.join("/"));
+    assert_eq!(tx.rename("s", &deep), Err(Error::PathTooDeep));
+    tx.commit(&meta("tree")).unwrap();
+    // The same check for a directory that is still only on disk.
+    let mut tx = store.begin(T0 + 1).unwrap();
+    assert_eq!(tx.rename("s", &deep), Err(Error::PathTooDeep));
+    // An empty directory fits at depth 64.
+    tx.rename("e", &deep).unwrap();
+    tx.commit(&meta("moved")).unwrap();
+    assert_eq!(store.stat(&deep).unwrap().kind, EntryKind::Dir);
+}
+
+#[test]
+fn damaged_new_tree_falls_back_to_the_previous_commit() {
+    let mut store = fresh(1024);
+    let mut tx = store.begin(T0).unwrap();
+    tx.write_file("v", b"one").unwrap();
+    tx.commit(&meta("one")).unwrap();
+    let mut tx = store.begin(T0 + 1).unwrap();
+    tx.mkdir("d").unwrap();
+    tx.write_file("d/f", b"two").unwrap();
+    tx.commit(&meta("two")).unwrap();
+    let d = store.entry("d").unwrap().unwrap();
+    let mut dev = store.into_device();
+    dev.as_bytes_mut()[d.pointer.block as usize * 4096] ^= 1;
+    let mut store = Store::open(dev).unwrap();
+    assert!(store.degraded());
+    assert_eq!(store.head_commit().message, "one");
+    assert_eq!(store.stat("d"), Err(Error::NotFound));
+}
+
+#[test]
+fn overwritten_data_is_reclaimed_before_running_out_of_space() {
+    let mut store = fresh(512);
+    let mut tx = store.begin(T0).unwrap();
+    for i in 0..600u32 {
+        let len = 4000 + (i % 90) as usize;
+        tx.write_file("f", &pattern(len, i as u8)).unwrap();
+    }
+    tx.commit(&meta("many")).unwrap();
+    assert_eq!(store.read_file("f").unwrap().len(), 4000 + 599 % 90);
 }

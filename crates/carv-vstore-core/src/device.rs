@@ -85,10 +85,10 @@ impl RamDevice {
             .ok()
             .and_then(|i| i.checked_mul(BLOCK_SIZE))
             .ok_or(DeviceError::OutOfRange)?;
-        let end = start + BLOCK_SIZE;
-        if end > self.bytes.len() {
-            return Err(DeviceError::OutOfRange);
-        }
+        let end = start
+            .checked_add(BLOCK_SIZE)
+            .filter(|&e| e <= self.bytes.len())
+            .ok_or(DeviceError::OutOfRange)?;
         Ok(start..end)
     }
 }

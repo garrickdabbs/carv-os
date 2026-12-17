@@ -65,7 +65,12 @@ pub struct Store<D: BlockDevice> {
     /// One bit per block: set when a reachable (or pending) object or a superblock uses it.
     used: Vec<u64>,
     cursor: u64,
-    index: BTreeMap<Id, Pointer>,
+    /// ID → (pointer, whether its bytes were verified or written by this store). The open walk
+    /// never reads blobs, so a blob is verified on its first dedup hit.
+    index: BTreeMap<Id, (Pointer, bool)>,
+    /// Released blocks whose writes may still be in flight: kept in use until the next
+    /// successful flush, so that a late write can never land on a block reused since.
+    quarantine: Vec<Pointer>,
     degraded: bool,
     poisoned: bool,
 }
@@ -107,6 +112,7 @@ impl<D: BlockDevice> Store<D> {
             used: Vec::new(),
             cursor: 1,
             index: BTreeMap::new(),
+            quarantine: Vec::new(),
             degraded: false,
             poisoned: false,
         };
@@ -131,16 +137,17 @@ impl<D: BlockDevice> Store<D> {
         for block in [SUPERBLOCK_A, SUPERBLOCK_B] {
             let mut buf: Block = [0; BLOCK_SIZE];
             dev.read(block, &mut buf)?;
+            // A superblock outside its own slot would let the next write replace the only
+            // valid copy, so it does not count.
             if let Some(sb) = Superblock::decode(&buf)
                 && sb.total_blocks <= dev.block_count()
+                && sb.slot() == block
             {
                 slots.push(sb);
             }
         }
+        // Each slot only holds one parity of sequence, so the two never tie.
         slots.sort_by_key(|s| core::cmp::Reverse(s.sequence));
-        if slots.len() == 2 && slots[0].sequence == slots[1].sequence {
-            return Err(Error::Corrupt("both superblocks claim the same sequence"));
-        }
         let mut last = Error::NotAVolume;
         let mut store = None;
         for (i, sb) in slots.into_iter().enumerate() {
@@ -161,11 +168,12 @@ impl<D: BlockDevice> Store<D> {
                 used: Vec::new(),
                 cursor: 1,
                 index: BTreeMap::new(),
+                quarantine: Vec::new(),
                 degraded: i > 0,
                 poisoned: false,
             };
             s.reset_space();
-            match s.load_head() {
+            match s.load_head().and_then(|()| s.walk()) {
                 Ok(()) => {
                     store = Some(s);
                     break;
@@ -177,9 +185,7 @@ impl<D: BlockDevice> Store<D> {
                 Err(e) => return Err(e),
             }
         }
-        let mut store = store.ok_or(last)?;
-        store.walk()?;
-        Ok(store)
+        store.ok_or(last)
     }
 
     /// Reads and verifies the head commit, its root tree and the refs object.
@@ -208,7 +214,9 @@ impl<D: BlockDevice> Store<D> {
                 return Err(Error::Corrupt("objects overlap"));
             }
             self.mark(&ptr, true);
-            self.index.entry(ptr.id).or_insert(ptr);
+            // Everything but blobs was just read and verified.
+            let verified = ptr.kind != Kind::Blob;
+            self.index.entry(ptr.id).or_insert((ptr, verified));
             match ptr.kind {
                 Kind::Commit => {
                     let c: Commit = self.read_object(&ptr)?;
@@ -281,8 +289,9 @@ impl<D: BlockDevice> Store<D> {
         self.sb.total_blocks - self.used_blocks()
     }
 
-    /// Gives the device back.
-    pub fn into_device(self) -> D {
+    /// Gives the device back, flushed so that no write of this store is still in flight.
+    pub fn into_device(mut self) -> D {
+        let _ = self.dev.flush();
         self.dev
     }
 
@@ -475,8 +484,21 @@ impl<D: BlockDevice> Store<D> {
         if payload.len() > MAX_PAYLOAD {
             return Err(Error::DirectoryFull);
         }
-        if let Some(p) = self.index.get(&id) {
-            return Ok(*p);
+        if let Some(&(p, verified)) = self.index.get(&id) {
+            if verified {
+                return Ok(p);
+            }
+            // A blob the open walk did not read: make sure the copy is good before sharing it.
+            match self.read_blob(&p) {
+                Ok(_) => {
+                    self.index.insert(id, (p, true));
+                    return Ok(p);
+                }
+                // A damaged copy stays where it is (old commits point to it); new references
+                // get a fresh one.
+                Err(Error::Corrupt(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
         let len = payload.len() as u32;
         let blocks = u64::from(len).div_ceil(BLOCK_SIZE as u64);
@@ -498,18 +520,37 @@ impl<D: BlockDevice> Store<D> {
             self.dev.write(block + i as u64, &buf)?;
         }
         self.mark(&ptr, true);
-        self.index.insert(id, ptr);
+        self.index.insert(id, (ptr, true));
         pending.push(ptr);
         Ok(ptr)
     }
 
-    /// Forgets objects written by a transaction that will not commit; their blocks are free.
+    /// Forgets objects written by a transaction that no longer needs them. Their blocks become
+    /// free once a flush has made their writes durable: now, if the flush succeeds, or at the
+    /// next successful flush.
     pub(crate) fn release(&mut self, ptrs: &[Pointer]) {
+        self.forget(ptrs);
+        if self.dev.flush().is_ok() {
+            self.drain_quarantine();
+        }
+    }
+
+    /// Drops objects from the dedup index and quarantines their blocks.
+    fn forget(&mut self, ptrs: &[Pointer]) {
         for p in ptrs {
-            self.mark(p, false);
-            if self.index.get(&p.id) == Some(p) {
+            if self.index.get(&p.id).map(|e| e.0) == Some(*p) {
                 self.index.remove(&p.id);
             }
+            if p.blocks() > 0 {
+                self.quarantine.push(*p);
+            }
+        }
+    }
+
+    /// Frees quarantined blocks; call only after a successful flush.
+    fn drain_quarantine(&mut self) {
+        for p in core::mem::take(&mut self.quarantine) {
+            self.mark(&p, false);
         }
     }
 
@@ -547,7 +588,7 @@ impl<D: BlockDevice> Store<D> {
         let keep = self.pending_reachable(&root, pending)?;
         let (kept, orphans): (Vec<Pointer>, Vec<Pointer>) =
             pending.iter().partition(|p| keep.contains(*p));
-        self.release(&orphans);
+        self.forget(&orphans);
         *pending = kept;
         let mut commit = Commit {
             root,
@@ -562,10 +603,16 @@ impl<D: BlockDevice> Store<D> {
         let own_blocks = (commit.encode().len() as u64).div_ceil(BLOCK_SIZE as u64);
         let written: u64 = pending.iter().map(Pointer::blocks).sum();
         commit.new_bytes = (written + own_blocks) * BLOCK_SIZE as u64;
+        let sequence = self
+            .sb
+            .sequence
+            .checked_add(1)
+            .ok_or(Error::Corrupt("superblock sequence exhausted"))?;
         let head = self.write_object(&commit, pending)?;
         self.dev.flush()?;
+        self.drain_quarantine();
         let sb = Superblock {
-            sequence: self.sb.sequence + 1,
+            sequence,
             head,
             time,
             ..self.sb.clone()
@@ -623,6 +670,7 @@ impl<D: BlockDevice> Store<D> {
         let words = self.sb.total_blocks.div_ceil(64) as usize;
         self.used = alloc::vec![0; words];
         self.index.clear();
+        self.quarantine.clear();
         for b in [SUPERBLOCK_A, SUPERBLOCK_B] {
             self.set_used(b, true);
         }
@@ -698,8 +746,17 @@ pub struct Transaction<'s, D: BlockDevice> {
 impl<D: BlockDevice> Transaction<'_, D> {
     /// Commits every change as one commit and returns its pointer.
     pub fn commit(mut self, meta: &CommitMeta) -> Result<Pointer> {
+        let mut written = Vec::new();
+        let mut result = path::write_dir(self.store, &self.root, &mut written);
+        if result == Err(Error::NoSpace) {
+            // Trees written so far are unreferenced too: reclaim them with the rest and retry.
+            self.pending.append(&mut written);
+            self.reclaim()?;
+            result = path::write_dir(self.store, &self.root, &mut written);
+        }
         let mut pending = core::mem::take(&mut self.pending);
-        let root = match path::write_dir(self.store, &self.root, &mut pending) {
+        pending.append(&mut written);
+        let root = match result {
             Ok(r) => r,
             Err(e) => {
                 self.store.release(&pending);

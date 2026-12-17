@@ -222,11 +222,20 @@ fn view(hash_view: bool) -> View {
     if hash_view { View::Hash } else { View::Disk }
 }
 
+/// The payload must be exactly as long as the pointer says, and within the format's limit.
+fn check_len(ptr: &Pointer, payload: &[u8]) -> Result<()> {
+    if payload.len() != ptr.len as usize || payload.len() > MAX_PAYLOAD {
+        return Err(Error::Corrupt("object length does not match its pointer"));
+    }
+    Ok(())
+}
+
 /// Verifies `payload` against `ptr` and decodes it.
 pub fn decode_verified<T: Object>(ptr: &Pointer, payload: &[u8]) -> Result<T> {
     if ptr.kind != T::KIND {
         return Err(Error::Corrupt("pointer kind does not match the object"));
     }
+    check_len(ptr, payload)?;
     let obj = T::decode(payload)?;
     if obj.id() != ptr.id {
         return Err(Error::Corrupt("object ID mismatch"));
@@ -236,6 +245,7 @@ pub fn decode_verified<T: Object>(ptr: &Pointer, payload: &[u8]) -> Result<T> {
 
 /// Verifies a blob's bytes against its pointer.
 pub fn verify_blob(ptr: &Pointer, data: &[u8]) -> Result<()> {
+    check_len(ptr, data)?;
     if ptr.kind != Kind::Blob || blob_id(data) != ptr.id {
         return Err(Error::Corrupt("object ID mismatch"));
     }
@@ -316,7 +326,7 @@ impl Object for Tree {
     }
 
     fn decode(payload: &[u8]) -> Result<Tree> {
-        let mut r = Reader::new(payload);
+        let mut r = Reader::object(payload)?;
         let count = r.u32()? as usize;
         if count > payload.len() / ENTRY_FIXED {
             return Err(Error::Corrupt("tree entry count"));
@@ -385,7 +395,7 @@ impl Object for ChunkList {
     }
 
     fn decode(payload: &[u8]) -> Result<ChunkList> {
-        let mut r = Reader::new(payload);
+        let mut r = Reader::object(payload)?;
         let count = r.u32()? as usize;
         if !(2..=MAX_CHUNKS).contains(&count) {
             return Err(Error::Corrupt("chunk count"));
@@ -441,7 +451,7 @@ impl Object for Commit {
     }
 
     fn decode(payload: &[u8]) -> Result<Commit> {
-        let mut r = Reader::new(payload);
+        let mut r = Reader::object(payload)?;
         let root = Pointer::decode_some(&mut r, Kind::Tree, "commit root is not a tree")?;
         let parent = Pointer::decode_opt(&mut r, Kind::Commit, "commit parent")?;
         let time = r.i64()?;
@@ -544,7 +554,7 @@ impl Object for Refs {
     }
 
     fn decode(payload: &[u8]) -> Result<Refs> {
-        let mut r = Reader::new(payload);
+        let mut r = Reader::object(payload)?;
         let keep_all_secs = r.u64()?;
         let keep_daily_secs = r.u64()?;
         let count = r.u16()? as usize;
@@ -683,6 +693,14 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Reader { buf, pos: 0 }
+    }
+
+    /// A reader over an object payload, which is never larger than [`MAX_PAYLOAD`].
+    fn object(payload: &'a [u8]) -> Result<Self> {
+        if payload.len() > MAX_PAYLOAD {
+            return Err(Error::Corrupt("object too large"));
+        }
+        Ok(Reader::new(payload))
     }
 
     fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {

@@ -34,9 +34,13 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   strict canonical codecs for pointers, blobs, chunk lists, trees, commits, refs and superblocks;
   `mkfs`; `open` with A/B superblock selection and fallback; a reachability walk that rebuilds the
   free map and the dedup index; next-fit allocation; and transactions (write, read, list, stat,
-  mkdir, remove, rename) committed through the superblocks, with blocks released on abort.
+  mkdir, remove, rename) committed through the superblocks. Released blocks stay in use until a
+  flush drains their writes; a transaction reclaims what it overwrote before reporting no space;
+  a blob found by dedup is verified before it is shared; a superblock in the wrong slot is
+  ignored, and open falls back to the older slot when the newer state's walk finds corruption.
   The spec's default retention is now every commit for 7 days, then one per day until 90 days
-  (was: daily forever), and walks deduplicate by pointer rather than by ID.
+  (was: daily forever), walks deduplicate by pointer rather than by ID, and a crash during the
+  final superblock flush may open either the old or the new state.
 - P5.1: `docs/vstore-format.md`, the versioned object store's on-disk format v1, and ADR-0007
   (proposed) (#84). Copy-on-write objects (64 KiB blobs, chunk lists, trees, commits with
   provenance, refs) on 4 KiB blocks; BLAKE3 IDs over content with locations carried in 48-byte

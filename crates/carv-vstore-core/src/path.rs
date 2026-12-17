@@ -4,14 +4,15 @@
 //! deduplicate to the trees they came from.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::device::BlockDevice;
 use crate::error::{Error, Result};
 use crate::format::{
-    Entry, EntryKind, MAX_PATH_DEPTH, MAX_PAYLOAD, Pointer, Tree, file_pointer_shape, valid_name,
+    ChunkList, Entry, EntryKind, Kind, MAX_PATH_DEPTH, MAX_PAYLOAD, Pointer, Tree,
+    file_pointer_shape, valid_name,
 };
 use crate::store::{DirEntry, Metadata, Store, Transaction};
 
@@ -188,6 +189,66 @@ pub(crate) fn write_dir<D: BlockDevice>(
     store.write_object(&Tree { entries }, pending)
 }
 
+/// Whether anything inside the directory `dir` lies more than `levels` levels below it.
+fn open_dir_too_deep<D: BlockDevice>(
+    store: &mut Store<D>,
+    dir: &Dir,
+    levels: usize,
+) -> Result<bool> {
+    if dir.entries.is_empty() {
+        return Ok(false);
+    }
+    if levels == 0 {
+        return Ok(true);
+    }
+    for child in dir.entries.values() {
+        let deep = match child {
+            Child::Open(d) => open_dir_too_deep(store, d, levels - 1)?,
+            Child::Clean(e) if e.kind == EntryKind::Dir => {
+                tree_too_deep(store, &e.pointer, levels - 1)?
+            }
+            Child::Clean(_) => false,
+        };
+        if deep {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// [`open_dir_too_deep`] for a directory still on disk.
+fn tree_too_deep<D: BlockDevice>(
+    store: &mut Store<D>,
+    tree: &Pointer,
+    levels: usize,
+) -> Result<bool> {
+    let t: Tree = store.read_object(tree)?;
+    if t.entries.is_empty() {
+        return Ok(false);
+    }
+    if levels == 0 {
+        return Ok(true);
+    }
+    for e in &t.entries {
+        if e.kind == EntryKind::Dir && tree_too_deep(store, &e.pointer, levels - 1)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Adds every pointer the opened directories hold to `out`.
+fn collect_live(dir: &Dir, out: &mut BTreeSet<Pointer>) {
+    for child in dir.entries.values() {
+        match child {
+            Child::Clean(e) => {
+                out.insert(e.pointer);
+            }
+            Child::Open(d) => collect_live(d, out),
+        }
+    }
+}
+
 fn split_last<'p, 'a>(comps: &'p [&'a str]) -> Result<(&'p [&'a str], &'a str)> {
     match comps.split_last() {
         Some((name, parent)) => Ok((parent, name)),
@@ -207,7 +268,13 @@ impl<D: BlockDevice> Transaction<'_, D> {
             return Err(Error::IsADirectory);
         }
         dir.fits(existing.map(|_| name), name)?;
-        let pointer = self.store.write_file_data(data, &mut self.pending)?;
+        let pointer = match self.store.write_file_data(data, &mut self.pending) {
+            Err(Error::NoSpace) => {
+                self.reclaim()?;
+                self.store.write_file_data(data, &mut self.pending)?
+            }
+            r => r?,
+        };
         debug_assert_eq!(
             file_pointer_shape(data.len() as u64),
             (pointer.kind, u64::from(pointer.len))
@@ -279,6 +346,22 @@ impl<D: BlockDevice> Transaction<'_, D> {
         if src == dst {
             return Ok(());
         }
+        // Moving a directory deeper must not push anything inside it past the depth limit.
+        if kind == EntryKind::Dir && dst.len() > src.len() {
+            let levels = MAX_PATH_DEPTH - dst.len();
+            let src_dir = descend(self.store, &mut self.root, src_parent)?;
+            let deep = match src_dir.entries.get(src_name) {
+                Some(Child::Open(d)) => open_dir_too_deep(self.store, d, levels)?,
+                Some(Child::Clean(e)) => {
+                    let tree = e.pointer;
+                    tree_too_deep(self.store, &tree, levels)?
+                }
+                None => return Err(Error::NotFound),
+            };
+            if deep {
+                return Err(Error::PathTooDeep);
+            }
+        }
         let same_parent = src_parent == dst_parent;
         let dir = descend(self.store, &mut self.root, dst_parent)?;
         let replaced = match dir.entries.get(dst_name) {
@@ -308,6 +391,30 @@ impl<D: BlockDevice> Transaction<'_, D> {
             open => open,
         };
         descend(self.store, &mut self.root, dst_parent)?.insert(dst_name, child, time);
+        Ok(())
+    }
+
+    /// Releases what this transaction wrote that nothing in it refers to any more (files
+    /// overwritten or removed, the chunks of a write that failed), so the space can be reused.
+    pub(crate) fn reclaim(&mut self) -> Result<()> {
+        let mut live = BTreeSet::new();
+        collect_live(&self.root, &mut live);
+        let pending: BTreeSet<Pointer> = self.pending.iter().copied().collect();
+        let lists: Vec<Pointer> = live
+            .iter()
+            .filter(|p| p.kind == Kind::ChunkList && pending.contains(*p))
+            .copied()
+            .collect();
+        for l in lists {
+            let list: ChunkList = self.store.read_object(&l)?;
+            live.extend(list.chunks);
+        }
+        let (keep, dead): (Vec<Pointer>, Vec<Pointer>) =
+            self.pending.iter().partition(|p| live.contains(*p));
+        if !dead.is_empty() {
+            self.store.release(&dead);
+        }
+        self.pending = keep;
         Ok(())
     }
 
