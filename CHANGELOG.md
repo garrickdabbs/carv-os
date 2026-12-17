@@ -39,7 +39,8 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   against its storage limit. `svcmgr` gains the `principal=`, `storage=` and `mint` settings,
   and `carv_rt::spawn::Spec::own_cspace` gives a minting server a capability to its own
   CSpace. `carv-vstore-core` gains `Store::read_range` (reads only the chunks a range covers)
-  and `Transaction::append_file`. 15 host tests for the service; the new `vstore` smoke scenario runs
+  and `Transaction::append_file`, and `Store::log_page` skips without keeping what it skips. 16
+  host tests for the service; the new `vstore` smoke scenario runs
   `userland/vstorecheck` as user 1000 on two boots and checks the logged program hash against
   `svcmgr`'s, a read-only refusal, the storage limit and that the commit survives the reboot.
 - P5.4: history API for `carv-vstore-core` (#87). `Store::commit` resolves a retained commit by

@@ -140,11 +140,18 @@ impl<D: BlockDevice> Store<D> {
     /// Rewriting a file with the same bytes within the same second it was last written is not
     /// a change.
     pub fn log(&mut self, path: &str, limit: usize) -> Result<Vec<LogEntry>> {
+        self.log_page(path, 0, limit)
+    }
+
+    /// Like [`Store::log`], but leaves out the newest `skip` changes without keeping them, so a
+    /// page deep in a long history costs the walk but no more memory than `limit` entries.
+    pub fn log_page(&mut self, path: &str, skip: usize, limit: usize) -> Result<Vec<LogEntry>> {
         let comps = path::parse(path)?;
         let mut out = Vec::new();
         if limit == 0 {
             return Ok(out);
         }
+        let mut skipped = 0;
         // Each commit's state is compared with its parent's, read on the next step.
         let mut newer: Option<(Pointer, Commit, PathState)> = None;
         self.walk_history(|s, ptr, c| {
@@ -152,6 +159,11 @@ impl<D: BlockDevice> Store<D> {
             if let Some((p, info, st)) = newer.take()
                 && st != state
             {
+                if skipped < skip {
+                    skipped += 1;
+                    newer = Some((*ptr, c.clone(), state));
+                    return Ok(true);
+                }
                 let meta = st.map(|st| state_meta(st, &info, comps.is_empty()));
                 out.push(LogEntry {
                     commit: p,
@@ -166,6 +178,7 @@ impl<D: BlockDevice> Store<D> {
             Ok(true)
         })?;
         if out.len() < limit
+            && skipped == skip
             && let Some((p, info, Some(st))) = newer
         {
             let meta = Some(state_meta(st, &info, comps.is_empty()));

@@ -352,6 +352,15 @@ pub fn parse_config(text: &str) -> Result<Vec<Service<'_>>, ConfigError<'_>> {
             reason: "only one service can serve the console",
         });
     }
+    if services.len() > identity::ENTRIES && services.iter().any(|s| s.mint) {
+        // A service past the table's end would have no identity, and every request it made
+        // of a minting service would be refused.
+        return Err(ConfigError {
+            line: 0,
+            word: "mint",
+            reason: "a mint service needs every service in the identity table (64 at most)",
+        });
+    }
     for (i, s) in services.iter().enumerate() {
         if let Some(name) = s.serves
             && services[..i].iter().any(|o| o.serves == Some(name))
@@ -643,6 +652,15 @@ mod tests {
         assert_eq!(
             reason("a serves=a mint arg=3"),
             "a mint service needs the run number as its argument, not arg="
+        );
+        let many: std::string::String = (0..identity::ENTRIES)
+            .map(|i| std::format!("s{i} cpu=1us\n"))
+            .collect();
+        assert_eq!(parse_config(&many).unwrap().len(), identity::ENTRIES);
+        let with_minter = std::format!("{many}m serves=m mint cpu=1us\n");
+        assert_eq!(
+            reason(&with_minter),
+            "a mint service needs every service in the identity table (64 at most)"
         );
         assert_eq!(reason("a principal=alice"), "bad uid");
         assert_eq!(reason("a storage=1G"), "bad storage size");

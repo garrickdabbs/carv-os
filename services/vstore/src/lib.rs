@@ -16,8 +16,11 @@
 //!   BLAKE3 of the binary, so a client cannot claim to be anyone else.
 //! - [`DERIVE`] makes a narrower capability: a subdirectory, optionally read-only. `vstore` mints
 //!   it as a new badged copy of its endpoint (badge [`MINTED`] | run ≪ 32 | counter, never one of
-//!   `svcmgr`'s) and replies with it; it can be passed on like any capability. A derived
-//!   capability keeps the identity of the one it came from. Paths can only lead downwards
+//!   `svcmgr`'s) and replies with it; it can be passed on like any capability. Every `DERIVE`
+//!   mints a new badge, and the badge keys the buffer and the transaction, so each caller gets
+//!   a session of its own; holders of one capability passed on share them (as processes
+//!   sharing a file descriptor share its offset), and a holder that wants its own derives a
+//!   copy. A derived capability keeps the identity of the one it came from. Paths can only lead downwards
 //!   (`.` and `..` are refused), so a subtree capability never reaches outside its directory,
 //!   and no capability can remove, move or replace its own directory.
 //! - A capability names a directory, not a path: once a commit removes or renames that
@@ -515,14 +518,11 @@ pub enum Outcome {
     Reply(Message),
     /// [`ATTACH`] from a known capability: give it its buffer.
     Attach,
-    /// [`DERIVE`]: reply carrying the capability minted with `badge`; `fresh` when it must be
-    /// minted now, false when an identical one was minted before (reuse its copy). If minting
-    /// fails, call [`Vstore::forget`] and reply [`Status::Busy`].
+    /// [`DERIVE`]: mint a capability with `badge` and reply carrying it. If minting fails,
+    /// call [`Vstore::forget`] and reply [`Status::Busy`].
     Mint {
         /// The new capability's badge.
         badge: u64,
-        /// Whether it is new.
-        fresh: bool,
     },
 }
 
@@ -536,6 +536,8 @@ pub struct Vstore<D: BlockDevice> {
     /// Bytes charged per principal.
     charged: BTreeMap<u64, u64>,
     commits_since_gc: u32,
+    /// When garbage was last collected.
+    last_gc: i64,
 }
 
 impl<D: BlockDevice> Vstore<D> {
@@ -553,6 +555,7 @@ impl<D: BlockDevice> Vstore<D> {
             staged: BTreeMap::new(),
             charged: BTreeMap::new(),
             commits_since_gc: 0,
+            last_gc: now,
         };
         // A failed collection only keeps old commits a while longer.
         let _ = v.store.gc(now);
@@ -761,10 +764,10 @@ impl<D: BlockDevice> Vstore<D> {
                 let path = resolve(cap, text(buffer, 0, w(0)?)?)?;
                 let skip = usize::try_from(w(1)?).unwrap_or(usize::MAX);
                 let per_call = BUFFER_BYTES / LOG_RECORD_BYTES;
-                let want = skip.saturating_add(per_call + 1);
-                let entries = self.store.log(&path, want)?;
+                // One more than fits says whether there are more.
+                let entries = self.store.log_page(&path, skip, per_call + 1)?;
                 let mut count = 0;
-                for (i, e) in entries.iter().skip(skip).take(per_call).enumerate() {
+                for (i, e) in entries.iter().take(per_call).enumerate() {
                     let (kind, size) = match e.meta {
                         Some(Metadata { kind, size, .. }) => (kind_code(kind), size),
                         None => (0, 0),
@@ -783,7 +786,7 @@ impl<D: BlockDevice> Vstore<D> {
                         .copy_from_slice(&record.encode());
                     count += 1;
                 }
-                let more = entries.len() > skip.saturating_add(per_call);
+                let more = entries.len() > per_call;
                 ok(&[count, u64::from(more)])
             }
             DERIVE => {
@@ -801,24 +804,21 @@ impl<D: BlockDevice> Vstore<D> {
                 if self.store.stat(&path)?.kind != EntryKind::Dir {
                     return Err(Status::NotADirectory);
                 }
+                // Always a new badge, even for a directory, rights and identity minted before:
+                // the badge also keys the buffer and the transaction, so each DERIVE gives its
+                // caller a session of its own.
                 let new = Cap {
                     root,
                     writable,
                     identity: cap.identity,
                 };
-                if let Some((&badge, _)) = self.minted.iter().find(|(_, c)| **c == new) {
-                    return Ok(Outcome::Mint {
-                        badge,
-                        fresh: false,
-                    });
-                }
                 if self.minted.len() >= MAX_MINTED || self.next_minted > u64::from(u32::MAX) {
                     return Err(Status::Busy);
                 }
                 let badge = MINTED | (self.run << 32) | self.next_minted;
                 self.next_minted += 1;
                 self.minted.insert(badge, new);
-                Ok(Outcome::Mint { badge, fresh: true })
+                Ok(Outcome::Mint { badge })
             }
             _ => Err(Status::BadRequest),
         }
@@ -863,7 +863,14 @@ impl<D: BlockDevice> Vstore<D> {
                 };
                 bound = bound.saturating_add(op.allocation_bound(tail));
             }
-            if self.charged(id.principal).saturating_add(bound) > id.storage_bytes {
+            let over = |v: &Self| v.charged(id.principal).saturating_add(bound) > id.storage_bytes;
+            // Commits past retention may have expired since the last collection; collecting
+            // gives their bytes back. At most once a second, which is as fine as retention
+            // goes, so a client at its limit cannot make every request a collection.
+            if over(self) && now > self.last_gc {
+                self.collect(now);
+            }
+            if over(self) {
                 return Err(Status::OverQuota);
             }
         }
@@ -874,8 +881,7 @@ impl<D: BlockDevice> Vstore<D> {
             message,
         };
         let mut result = self.apply(staged, &meta, now);
-        if result == Err(Error::NoSpace) && self.store.gc(now).is_ok() {
-            let _ = self.recount();
+        if result == Err(Error::NoSpace) && self.collect(now) {
             result = self.apply(staged, &meta, now);
         }
         result?;
@@ -884,12 +890,21 @@ impl<D: BlockDevice> Vstore<D> {
         self.revoke_moved(staged);
         self.commits_since_gc += 1;
         if self.commits_since_gc >= GC_EVERY {
-            self.commits_since_gc = 0;
-            if self.store.gc(now).is_ok() {
-                let _ = self.recount();
-            }
+            self.collect(now);
         }
         Ok(new_bytes)
+    }
+
+    /// Collects garbage at `now` and counts the charges again; whether it collected.
+    fn collect(&mut self, now: i64) -> bool {
+        self.commits_since_gc = 0;
+        self.last_gc = now;
+        if self.store.gc(now).is_err() {
+            return false;
+        }
+        // If the count fails the old charges stay, which only errs towards refusing.
+        let _ = self.recount();
+        true
     }
 
     /// Forgets every minted capability whose directory a committed change removed or moved

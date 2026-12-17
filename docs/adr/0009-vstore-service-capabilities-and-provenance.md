@@ -74,8 +74,10 @@ recorded). Three things in ABI v1 shape how that can be built without changing t
 
 - No kernel or `docs/abi.md` change; `svcmgr`, `carv-rt` and `vstore` carry the convention.
 - Every minted capability keeps a slot of `vstore`'s CSpace for good (point 3), so one run mints
-  at most 768; minting the same directory, rights and identity again reuses the copy. A
-  capability a client sends anyway also keeps the slot it lands in. A capability-delete method
+  at most 768. Every `DERIVE` mints afresh, because the badge also keys the capability's
+  buffer and transaction: two callers deriving the same directory get separate sessions,
+  while holders of one capability passed on share its session (a receiver that wants its own
+  derives a copy). A capability a client sends anyway also keeps the slot it lands in. A capability-delete method
   (and a way to refuse incoming capabilities) would lift this (a future ABI ADR).
 - In ABI v1, `DESTROY` on an endpoint needs only `WRITE`, so any holder of a directory
   capability could destroy `vstore`'s endpoint, as any client of any service can today. This

@@ -167,6 +167,15 @@ fn log_lists_only_the_commits_that_changed_a_path() {
         assert_eq!(e.meta, Some(s.stat_at("/", &e.commit.id).unwrap()));
     }
     assert_eq!(root.last().unwrap().info.message, "mkfs");
+    // Pages skip without keeping what they skip and agree with the whole log, up to and
+    // past its oldest entry.
+    for skip in 0..=root.len() + 1 {
+        for limit in 1..=3 {
+            let page = s.log_page("/", skip, limit).unwrap();
+            let want: Vec<_> = root.iter().skip(skip).take(limit).cloned().collect();
+            assert_eq!(page, want, "skip {skip}, limit {limit}");
+        }
+    }
     // A path that never existed has no history; a bad path is an error.
     assert!(s.log("nope", usize::MAX).unwrap().is_empty());
     assert_eq!(s.log("a/../b", 1), Err(Error::InvalidName));

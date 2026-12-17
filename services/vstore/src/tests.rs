@@ -199,15 +199,12 @@ fn a_subtree_cap_reaches_only_below_its_directory() {
     // A capability to a file, or to nothing, is refused.
     assert_eq!(h.derive(ALICE, "b/secret", 0), Err(Status::NotADirectory));
     assert_eq!(h.derive(ALICE, "c", 0), Err(Status::NotFound));
-    // Deriving twice gives the same capability; a narrower one is another.
-    assert_eq!(h.derive(ALICE, "a", RIGHT_WRITE), Ok(a));
-    let ab = h.derive(a, "", 0).unwrap();
-    assert_ne!(ab, a);
-    assert_eq!(
-        h.derive(ALICE, "a", 0),
-        Ok(ab),
-        "same directory, rights and identity"
-    );
+    // Deriving twice gives two capabilities, each with its own buffer and transaction.
+    let again = h.derive(ALICE, "a", RIGHT_WRITE).unwrap();
+    assert_ne!(again, a);
+    h.ok(a, BEGIN, &[], &[]);
+    assert_eq!(h.status(again, ABORT, &[], &[]), Status::NoTransaction);
+    h.ok(a, ABORT, &[], &[]);
     // Writes through a derived capability keep the identity it came from.
     assert_eq!(h.log(ALICE, "a/x")[0].principal, 1000);
 }
@@ -465,8 +462,7 @@ fn minted_badges_carry_the_run_and_stay_apart_from_svcmgrs() {
     assert_eq!(
         second,
         Outcome::Mint {
-            badge: MINTED | (2 << 32) | 1,
-            fresh: true
+            badge: MINTED | (2 << 32) | 1
         },
         "a later run never reuses an earlier run's badges"
     );
@@ -598,4 +594,25 @@ fn transactions_of_ended_runs_give_their_places_up() {
     assert_eq!(send(100, BEGIN), Err(Status::Busy));
     alive.set(false);
     send(100, BEGIN).unwrap();
+}
+
+#[test]
+fn a_principal_at_its_limit_gets_room_back_once_old_versions_expire() {
+    let mut h = Harness::new();
+    let mut result = Ok(());
+    for i in 0..40u8 {
+        // One file rewritten: every old version is kept only by retention.
+        result = h.write(BOB, "f", &[i; 4000], REPLACE);
+        if result.is_err() {
+            break;
+        }
+    }
+    assert_eq!(result, Err(Status::OverQuota));
+    let full = h.v.charged(1001);
+    // Past retention, with no other writer to trigger a collection: the refused commit
+    // collects first and then fits.
+    h.now += 91 * 24 * 3600;
+    h.write(BOB, "f", &[0xee; 4000], REPLACE).unwrap();
+    assert!(h.v.charged(1001) < full, "{} vs {full}", h.v.charged(1001));
+    assert_eq!(h.read(BOB, "f").unwrap(), [0xee; 4000]);
 }

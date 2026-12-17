@@ -17,8 +17,6 @@ carv_rt::entry!(service::main);
 mod service {
     extern crate alloc;
 
-    use alloc::collections::BTreeMap;
-
     use blkd::{Attach, Buffer, Clients, MAX_CLIENTS};
     use carv_rt::carv_abi::{Message, MessageInfo, ObjectType, Rights, init, map};
     use carv_rt::slots::SlotAllocator;
@@ -109,7 +107,6 @@ mod service {
         let mut server = Server {
             v,
             clients: Clients::new(),
-            minted: BTreeMap::new(),
             slots: SlotAllocator::new(
                 svcmgr::MINT_FIRST_OWN_SLOT,
                 (svcmgr::MINT_CSPACE_SLOTS - svcmgr::MINT_FIRST_OWN_SLOT) as usize,
@@ -294,8 +291,6 @@ mod service {
     struct Server {
         v: Vstore<Disk>,
         clients: Clients,
-        /// Our slot of each capability we minted, by badge.
-        minted: BTreeMap<u64, u64>,
         slots: SlotAllocator,
         buffer: alloc::boxed::Box<[u8; BUFFER_BYTES]>,
     }
@@ -385,32 +380,24 @@ mod service {
             match outcome {
                 Outcome::Reply(m) => m,
                 Outcome::Attach => self.attach(badge),
-                Outcome::Mint { badge, fresh } => self.mint(badge, fresh),
+                Outcome::Mint { badge } => self.mint(badge),
             }
         }
 
-        /// Replies with the capability minted with `badge`, minting it first if `fresh`.
-        fn mint(&mut self, badge: u64, fresh: bool) -> Message {
-            let slot = match (fresh, self.minted.get(&badge)) {
-                (false, Some(&slot)) => slot,
-                _ => {
-                    let Some(slot) = self.slots.allocate() else {
-                        self.v.forget(badge);
-                        return vstore::error(Status::Busy);
-                    };
-                    let rights = Rights::WRITE | Rights::GRANT;
-                    if let Err(e) =
-                        sys::cspace_copy(svcmgr::OWN_CSPACE_SLOT, ENDPOINT, slot, rights, badge)
-                    {
-                        println!("vstore: cannot mint a capability: {e:?}");
-                        self.slots.free(slot);
-                        self.v.forget(badge);
-                        return vstore::error(Status::Busy);
-                    }
-                    self.minted.insert(badge, slot);
-                    slot
-                }
+        /// Mints a capability with `badge` and replies carrying it.
+        fn mint(&mut self, badge: u64) -> Message {
+            let Some(slot) = self.slots.allocate() else {
+                self.v.forget(badge);
+                return vstore::error(Status::Busy);
             };
+            let rights = Rights::WRITE | Rights::GRANT;
+            if let Err(e) = sys::cspace_copy(svcmgr::OWN_CSPACE_SLOT, ENDPOINT, slot, rights, badge)
+            {
+                println!("vstore: cannot mint a capability: {e:?}");
+                self.slots.free(slot);
+                self.v.forget(badge);
+                return vstore::error(Status::Busy);
+            }
             let mut reply = vstore::message(vstore::OK, &[]);
             reply.caps[0] = slot;
             reply.info = MessageInfo::new(0, 1).expect("one capability");
