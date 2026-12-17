@@ -4,8 +4,13 @@
 //! chosen number of writes and flushes it "loses power": every further operation fails. The
 //! image a reboot would find is then [`CrashDevice::crash_image`]: the durable image plus any
 //! subset of the unflushed writes, applied in any order, each possibly torn at sector
-//! granularity. Each flush also applies its writes in a seeded random order. That is exactly
-//! what the format's device contract allows (format §3).
+//! granularity. That is what the format's device contract allows (format §3).
+//!
+//! The simulator is stricter than that contract in one way: each flush makes its writes durable
+//! in a seeded random order, so two writes to one block in the same flush interval may leave
+//! either one on disk (as a device that completes queued writes out of order could). Live reads
+//! still see the latest write. The store never writes a block twice in one flush interval; this
+//! is what catches it if it does.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -20,6 +25,9 @@ const SECTOR: usize = 512;
 /// A device that crashes after a set number of writes and flushes.
 #[derive(Clone, Debug)]
 pub struct CrashDevice {
+    /// What reads see: every write, in order.
+    live: RamDevice,
+    /// What survives a crash.
     durable: RamDevice,
     /// Writes since the last flush, oldest first.
     pending: Vec<(u64, Box<Block>)>,
@@ -33,6 +41,7 @@ impl CrashDevice {
     /// Wraps an image; it never crashes until [`crash_after`](Self::crash_after) is called.
     pub fn new(image: RamDevice) -> Self {
         CrashDevice {
+            live: image.clone(),
             durable: image,
             pending: Vec::new(),
             ops: 0,
@@ -70,6 +79,11 @@ impl CrashDevice {
     /// Writes issued since the last successful flush.
     pub fn unflushed(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Whether a write to `block` was issued since the last successful flush.
+    pub fn unflushed_write_to(&self, block: u64) -> bool {
+        self.pending.iter().any(|(b, _)| *b == block)
     }
 
     /// What a reboot could find, chosen by `seed`: the durable image plus a random subset of
@@ -122,13 +136,7 @@ impl BlockDevice for CrashDevice {
             return Err(DeviceError::Io);
         }
         // Reads see the newest write, flushed or not.
-        match self.pending.iter().rev().find(|(b, _)| *b == index) {
-            Some((_, data)) => {
-                buf.copy_from_slice(&data[..]);
-                Ok(())
-            }
-            None => self.durable.read(index, buf),
-        }
+        self.live.read(index, buf)
     }
 
     fn write(&mut self, index: u64, buf: &Block) -> Result<(), DeviceError> {
@@ -136,6 +144,7 @@ impl BlockDevice for CrashDevice {
             return Err(DeviceError::OutOfRange);
         }
         self.step()?;
+        self.live.write(index, buf)?;
         self.pending.push((index, Box::new(*buf)));
         Ok(())
     }

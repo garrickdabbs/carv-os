@@ -32,9 +32,12 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
 - P5.3: crash consistency for `carv-vstore-core` (#86). `crash::CrashDevice` loses power after a
   chosen number of writes and flushes; the image a reboot finds keeps every flushed write plus
   any subset of the unflushed ones, in any order and torn by sector, and each flush applies its
-  writes in a random order. A proptest (random workloads with aborts, crash points and images)
-  and a crash at every point of a fixed workload check that open gives the last acknowledged
-  state or the commit in flight, never needs the degraded fallback, and still takes commits.
+  writes durably in a random order (reads always see the latest write). A proptest (random
+  workloads with aborts, crash points spread over each workload's own length, several images)
+  and crashes at every point of two fixed workloads, one of them reusing freed blocks after the
+  allocator wraps, check that open gives the last acknowledged version (head commit, paths,
+  contents and mtimes) or the commit whose superblock was in flight, never needs the degraded
+  fallback, and still takes commits.
 - P5.2: `carv-vstore-core`, the versioned object store's pure core (#85). It implements
   `docs/vstore-format.md` v1 over a `BlockDevice` trait (`RamDevice` for tests and host tools):
   strict canonical codecs for pointers, blobs, chunk lists, trees, commits, refs and superblocks;

@@ -13,12 +13,21 @@ use std::format;
 use proptest::prelude::*;
 
 use crate::crash::CrashDevice;
+use crate::format::{SUPERBLOCK_A, SUPERBLOCK_B};
 use crate::*;
 
 const T0: i64 = 1_797_379_200;
 
-/// Everything a volume holds: path → contents (`None` for a directory).
-type Snapshot = BTreeMap<String, Option<Vec<u8>>>;
+/// Everything a volume holds: path → (mtime, contents, `None` for a directory).
+type Tree = BTreeMap<String, (i64, Option<Vec<u8>>)>;
+
+/// One complete version: the head commit's time (each step commits at its own time, so it
+/// names the commit) and the tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Version {
+    head_time: i64,
+    tree: Tree,
+}
 
 const FILES: [&str; 6] = ["a", "b", "d/x", "d/y", "e/z", "d/f/w"];
 const DIRS: [&str; 3] = ["d", "e", "d/f"];
@@ -77,12 +86,23 @@ fn data(size: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
-/// Runs `f` and turns a device failure into `Err`, anything else into `Ok` (an operation that
-/// fails for its own reasons, like removing a missing file, is part of the workload).
+/// Sorts an operation's result: a device failure ends the run (the power went), an error the
+/// workload can cause by itself (removing a missing file, a full volume) is part of it, and
+/// anything else is a store bug.
 fn device_ok<T>(r: Result<T>) -> core::result::Result<(), DeviceError> {
     match r {
+        Ok(_) => Ok(()),
         Err(Error::Device(e)) => Err(e),
-        _ => Ok(()),
+        Err(
+            Error::NotFound
+            | Error::AlreadyExists
+            | Error::NotADirectory
+            | Error::IsADirectory
+            | Error::NotEmpty
+            | Error::InvalidRename
+            | Error::NoSpace,
+        ) => Ok(()),
+        Err(e) => panic!("store error during the workload: {e}"),
     }
 }
 
@@ -100,56 +120,75 @@ fn apply<D: BlockDevice>(
     }
 }
 
-fn dump_tx<D: BlockDevice>(tx: &mut Transaction<'_, D>) -> Result<Snapshot> {
-    let mut out = Snapshot::new();
+fn dump_tx<D: BlockDevice>(tx: &mut Transaction<'_, D>) -> Result<Tree> {
+    let mut out = Tree::new();
     let mut dirs = Vec::from([String::new()]);
     while let Some(dir) = dirs.pop() {
         for e in tx.list(&dir)? {
-            let p = if dir.is_empty() {
-                e.name.clone()
-            } else {
-                format!("{dir}/{}", e.name)
-            };
+            let p = join(&dir, &e.name);
             if e.meta.kind == EntryKind::Dir {
-                out.insert(p.clone(), None);
+                out.insert(p.clone(), (e.meta.mtime, None));
                 dirs.push(p);
             } else {
                 let bytes = tx.read_file(&p)?;
-                out.insert(p, Some(bytes));
+                out.insert(p, (e.meta.mtime, Some(bytes)));
             }
         }
     }
     Ok(out)
 }
 
-fn dump(store: &mut Store<RamDevice>) -> Result<Snapshot> {
-    let mut out = Snapshot::new();
+fn dump(store: &mut Store<RamDevice>) -> Result<Version> {
+    let mut tree = Tree::new();
     let mut dirs = Vec::from([String::new()]);
     while let Some(dir) = dirs.pop() {
         for e in store.list(&dir)? {
-            let p = if dir.is_empty() {
-                e.name.clone()
-            } else {
-                format!("{dir}/{}", e.name)
-            };
+            let p = join(&dir, &e.name);
             if e.meta.kind == EntryKind::Dir {
-                out.insert(p.clone(), None);
+                tree.insert(p.clone(), (e.meta.mtime, None));
                 dirs.push(p);
             } else {
                 let bytes = store.read_file(&p)?;
-                out.insert(p, Some(bytes));
+                tree.insert(p, (e.meta.mtime, Some(bytes)));
             }
         }
     }
-    Ok(out)
+    Ok(Version {
+        head_time: store.head_commit().time,
+        tree,
+    })
 }
 
-/// What a run leaves behind: the crashed device and the states a reboot may find.
+fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        String::from(name)
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// Stops the run on an injected device failure; any other error is a store bug.
+fn or_crash<T>(r: Result<T>) -> Option<T> {
+    match r {
+        Ok(v) => Some(v),
+        Err(Error::Device(_)) => None,
+        Err(e) => panic!("store error during the workload: {e}"),
+    }
+}
+
+/// What a run leaves behind: the crashed device and the versions a reboot may find (the last
+/// acknowledged one first).
 struct Run {
     dev: CrashDevice,
-    allowed: Vec<Snapshot>,
+    allowed: Vec<Version>,
     commits: usize,
+    /// Whether the allocator wrapped around and reused freed blocks.
+    wrapped: bool,
 }
+
+/// Leave this much room, so the workload never fills the volume and the check after recovery
+/// can still commit.
+const RESERVE: u64 = 48;
 
 /// Formats a volume, then runs `steps` with the power failing after `crash_after` writes and
 /// flushes (never, for `None`).
@@ -166,11 +205,20 @@ fn run(steps: &[Step], crash_after: Option<u64>, seed: u64) -> Run {
     if let Some(n) = crash_after {
         store.dev.crash_after(n);
     }
-    let mut acked = Snapshot::new();
+    let mut acked = Version {
+        head_time: T0,
+        tree: Tree::new(),
+    };
     let mut in_flight = None;
     let mut commits = 0;
+    let mut wrapped = false;
+    let mut cursor = store.cursor();
     'steps: for (i, s) in steps.iter().enumerate() {
-        let Ok(mut tx) = store.begin(T0 + 1 + i as i64) else {
+        if store.free_blocks() < RESERVE {
+            break;
+        }
+        let time = T0 + 1 + i as i64;
+        let Some(mut tx) = or_crash(store.begin(time)) else {
             break;
         };
         for op in &s.ops {
@@ -180,27 +228,40 @@ fn run(steps: &[Step], crash_after: Option<u64>, seed: u64) -> Run {
         }
         if !s.commit {
             tx.abort();
-            if store.dev.crashed() {
+        } else {
+            let Some(tree) = or_crash(dump_tx(&mut tx)) else {
                 break;
+            };
+            match tx.commit(&CommitMeta::default()) {
+                Ok(_) => {
+                    acked = Version {
+                        head_time: time,
+                        tree,
+                    };
+                    commits += 1;
+                }
+                Err(Error::Device(_)) => {
+                    // The commit is only possible on disk if its superblock was issued.
+                    let dev = &store.dev;
+                    if dev.unflushed_write_to(SUPERBLOCK_A) || dev.unflushed_write_to(SUPERBLOCK_B)
+                    {
+                        in_flight = Some(Version {
+                            head_time: time,
+                            tree,
+                        });
+                    }
+                    break;
+                }
+                // A full volume refuses the commit and keeps the last version.
+                Err(Error::NoSpace) => {}
+                Err(e) => panic!("commit failed: {e}"),
             }
-            continue;
         }
-        let Ok(candidate) = dump_tx(&mut tx) else {
+        if store.dev.crashed() {
             break;
-        };
-        match tx.commit(&CommitMeta::default()) {
-            Ok(_) => {
-                acked = candidate;
-                commits += 1;
-            }
-            Err(Error::Device(_)) => {
-                in_flight = Some(candidate);
-                break;
-            }
-            // A full volume refuses the commit and keeps the last state.
-            Err(Error::NoSpace) => {}
-            Err(e) => panic!("commit failed: {e}"),
         }
+        wrapped |= store.cursor() < cursor;
+        cursor = store.cursor();
     }
     let mut allowed = Vec::from([acked]);
     allowed.extend(in_flight);
@@ -208,12 +269,13 @@ fn run(steps: &[Step], crash_after: Option<u64>, seed: u64) -> Run {
         dev: store.into_device(),
         allowed,
         commits,
+        wrapped,
     }
 }
 
-/// Reboots from the image `seed` picks and checks the recovered state and that the volume
-/// still takes commits.
-fn check_recovery(run: &Run, seed: u64) -> core::result::Result<(), TestCaseError> {
+/// Reboots from the image `seed` picks, checks that it holds one complete allowed version and
+/// that the volume still takes commits; returns which version it found.
+fn check_recovery(run: &Run, seed: u64) -> core::result::Result<usize, TestCaseError> {
     let image = run.dev.crash_image(seed);
     let mut store = match Store::open(image) {
         Ok(s) => s,
@@ -222,26 +284,28 @@ fn check_recovery(run: &Run, seed: u64) -> core::result::Result<(), TestCaseErro
     // A newer superblock is only ever written once its objects are durable, so a crash never
     // needs the fallback for damaged objects.
     prop_assert!(!store.degraded(), "open fell back to the older superblock");
-    let state = dump(&mut store).map_err(|e| TestCaseError::fail(format!("read: {e}")))?;
-    prop_assert!(
-        run.allowed.contains(&state),
-        "recovered {:?}, allowed {:?}",
-        state.keys().collect::<Vec<_>>(),
-        run.allowed
-            .iter()
-            .map(|s| s.keys().collect::<Vec<_>>())
-            .collect::<Vec<_>>()
-    );
+    let found = dump(&mut store).map_err(|e| TestCaseError::fail(format!("read: {e}")))?;
+    let Some(which) = run.allowed.iter().position(|v| *v == found) else {
+        return Err(TestCaseError::fail(format!(
+            "recovered head {} with {:?}; allowed heads {:?}",
+            found.head_time,
+            found.tree.keys().collect::<Vec<_>>(),
+            run.allowed.iter().map(|v| v.head_time).collect::<Vec<_>>()
+        )));
+    };
     // The recovered volume is a normal one: change it, reopen, and see the change.
     let mut tx = store.begin(T0 + 1000).unwrap();
     tx.write_file("after-crash", b"ok").unwrap();
     tx.commit(&CommitMeta::default()).unwrap();
     let mut store = Store::open(store.into_device()).unwrap();
-    prop_assert_eq!(store.read_file("after-crash").unwrap(), b"ok");
-    let mut expect = state;
-    expect.insert(String::from("after-crash"), Some(Vec::from(&b"ok"[..])));
+    let mut expect = found;
+    expect.head_time = T0 + 1000;
+    expect.tree.insert(
+        String::from("after-crash"),
+        (T0 + 1000, Some(Vec::from(&b"ok"[..]))),
+    );
     prop_assert_eq!(dump(&mut store).unwrap(), expect);
-    Ok(())
+    Ok(which)
 }
 
 proptest! {
@@ -250,12 +314,14 @@ proptest! {
     /// P5.3's acceptance property.
     #[test]
     fn open_after_any_crash_gives_the_last_committed_state(
-        steps in prop::collection::vec(step(), 1..8),
-        crash_after in 0u64..400,
+        steps in prop::collection::vec(step(), 1..16),
+        crash_at in 0u32..=1000,
         flush_seed in any::<u64>(),
         seeds in prop::array::uniform3(any::<u64>()),
     ) {
-        let run = run(&steps, Some(crash_after), flush_seed);
+        // Pick the crash point within the workload's own length.
+        let total = run(&steps, None, flush_seed).dev.ops();
+        let run = run(&steps, Some(total * u64::from(crash_at) / 1000), flush_seed);
         for seed in seeds {
             check_recovery(&run, seed)?;
         }
@@ -321,12 +387,14 @@ fn crash_at_every_point_of_a_fixed_workload() {
     let mut saw_in_flight = false;
     for k in 0..=total {
         let r = run(&steps, Some(k), k);
-        saw_in_flight |= r.allowed.len() == 2;
         for seed in 0..6 {
-            check_recovery(&r, seed).unwrap();
+            saw_in_flight |= check_recovery(&r, seed).unwrap() == 1;
         }
     }
-    assert!(saw_in_flight);
+    assert!(
+        saw_in_flight,
+        "no reboot found the commit that was in flight"
+    );
 }
 
 #[test]
@@ -387,4 +455,41 @@ fn aborted_writes_cannot_overwrite_reused_blocks() {
         let mut store = Store::open(image).unwrap();
         assert_eq!(store.read_file("x").unwrap(), x, "seed {seed}");
     }
+}
+
+/// Power loss while the allocator is reusing blocks it got back from aborted writes.
+#[test]
+fn crash_while_reusing_freed_blocks() {
+    let w = |file, size, seed| Op::Write { file, size, seed };
+    let mut steps = Vec::from([Step {
+        ops: Vec::from([w(0, 4, 1)]),
+        commit: true,
+    }]);
+    // Aborted big writes move the cursor around the volume and give their blocks back.
+    for i in 0..5 {
+        steps.push(Step {
+            ops: Vec::from([w(0, 5, 10 + i), w(1, 5, 20 + i), w(0, 5, 30 + i)]),
+            commit: false,
+        });
+    }
+    steps.push(Step {
+        ops: Vec::from([w(1, 5, 2), w(0, 3, 3)]),
+        commit: true,
+    });
+    steps.push(Step {
+        ops: Vec::from([Op::Rename(1, 0), w(1, 2, 4)]),
+        commit: true,
+    });
+    let full = run(&steps, None, 7);
+    assert!(full.wrapped, "the workload must make the allocator wrap");
+    assert_eq!(full.commits, 3);
+    let total = full.dev.ops();
+    let mut found = [false; 2];
+    for k in 0..=total {
+        let r = run(&steps, Some(k), k ^ 0x5a5a);
+        for seed in 0..2 {
+            found[check_recovery(&r, 2 * k + seed).unwrap()] = true;
+        }
+    }
+    assert_eq!(found, [true, true]);
 }
