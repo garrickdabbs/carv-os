@@ -211,10 +211,18 @@ mod check {
         let limit = info.words[4];
         if limit != 0 {
             root.call(vstore::BEGIN, &[], &[])?;
-            let chunk = [0x5au8; 4000];
-            let mut staged = 0;
+            use core::fmt::Write;
+            // Separate files, each numbered so that nothing deduplicates.
+            let mut chunk = [0x5au8; 4000];
+            let mut staged = 0u64;
+            let mut name = [0u8; 16];
             while staged <= limit {
-                root.write("home/a/big", &chunk, vstore::APPEND)?;
+                chunk[..8].copy_from_slice(&staged.to_le_bytes());
+                let mut c = Cursor(&mut name, 0);
+                let _ = write!(c, "home/a/big{}", staged / chunk.len() as u64);
+                let len = c.1;
+                let path = core::str::from_utf8(&name[..len]).map_err(|_| Status::BadRequest)?;
+                root.write(path, &chunk, vstore::REPLACE)?;
                 staged += chunk.len() as u64;
             }
             match root.call(vstore::COMMIT, &[], &[0]) {

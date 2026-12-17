@@ -234,6 +234,7 @@ impl From<Error> for Status {
             Error::InvalidName | Error::PathTooDeep | Error::InvalidRename => Self::InvalidPath,
             Error::DirectoryFull | Error::FileTooLarge | Error::TooLong => Self::TooLarge,
             Error::NoSpace => Self::NoSpace,
+            Error::OverLimit => Self::OverQuota,
             Error::Device(_)
             | Error::NotAVolume
             | Error::Corrupt(_)
@@ -428,6 +429,10 @@ pub struct Cap {
     pub writable: bool,
     /// Whom it acts for: principal, budget, storage limit and program.
     pub identity: Identity,
+    /// [`LOG`] lists only commits after this time (that of the newest commit when it was
+    /// minted), so a capability never shows what its path held before it was granted, say a
+    /// directory renamed away and replaced. `None` for one `svcmgr` granted (the whole volume).
+    pub history_after: Option<i64>,
 }
 
 /// One staged change of a transaction, with absolute paths.
@@ -464,37 +469,9 @@ impl Op {
     fn moved(&self) -> &[String] {
         match self {
             Op::Remove(p) => core::slice::from_ref(p),
-            Op::Rename(a, _) => core::slice::from_ref(a),
+            // Renaming a path to itself changes nothing (the store treats it as a no-op).
+            Op::Rename(a, b) if a != b => core::slice::from_ref(a),
             _ => &[],
-        }
-    }
-
-    /// A conservative bound on the bytes it allocates: its data rounded up to blocks, a chunk
-    /// list, one tree for each directory on its paths, and for an append the last chunk it
-    /// rewrites (`tail` bytes at most).
-    fn allocation_bound(&self, tail: u64) -> u64 {
-        let block = carv_vstore_core::BLOCK_SIZE as u64;
-        let trees = |p: &str| p.split('/').filter(|c| !c.is_empty()).count() as u64 + 1;
-        let data = |len: u64| len.div_ceil(block) + 1;
-        let blocks = match self {
-            Op::Write(p, d) => data(d.len() as u64) + trees(p),
-            Op::Append(p, d) => data(tail + d.len() as u64) + trees(p),
-            Op::Mkdir(p) | Op::Remove(p) => trees(p),
-            Op::Rename(a, b) => trees(a) + trees(b),
-        };
-        blocks * block
-    }
-
-    /// Whether it may change what `path` holds.
-    fn touches(&self, path: &str) -> bool {
-        let related = |p: &str| {
-            p == path
-                || path.strip_prefix(p).is_some_and(|r| r.starts_with('/'))
-                || p.strip_prefix(path).is_some_and(|r| r.starts_with('/'))
-        };
-        match self {
-            Op::Write(p, _) | Op::Append(p, _) | Op::Mkdir(p) | Op::Remove(p) => related(p),
-            Op::Rename(a, b) => related(a) || related(b),
         }
     }
 }
@@ -538,6 +515,8 @@ pub struct Vstore<D: BlockDevice> {
     commits_since_gc: u32,
     /// When garbage was last collected.
     last_gc: i64,
+    /// The charges may count collected history: a recount after a collection failed.
+    stale: bool,
 }
 
 impl<D: BlockDevice> Vstore<D> {
@@ -556,6 +535,7 @@ impl<D: BlockDevice> Vstore<D> {
             charged: BTreeMap::new(),
             commits_since_gc: 0,
             last_gc: now,
+            stale: false,
         };
         // A failed collection only keeps old commits a while longer.
         let _ = v.store.gc(now);
@@ -605,6 +585,7 @@ impl<D: BlockDevice> Vstore<D> {
             root: Vec::new(),
             writable: true,
             identity,
+            history_after: None,
         })
     }
 
@@ -765,7 +746,9 @@ impl<D: BlockDevice> Vstore<D> {
                 let skip = usize::try_from(w(1)?).unwrap_or(usize::MAX);
                 let per_call = BUFFER_BYTES / LOG_RECORD_BYTES;
                 // One more than fits says whether there are more.
-                let entries = self.store.log_page(&path, skip, per_call + 1)?;
+                let entries = self
+                    .store
+                    .log_page(&path, skip, per_call + 1, cap.history_after)?;
                 let mut count = 0;
                 for (i, e) in entries.iter().take(per_call).enumerate() {
                     let (kind, size) = match e.meta {
@@ -811,8 +794,11 @@ impl<D: BlockDevice> Vstore<D> {
                     root,
                     writable,
                     identity: cap.identity,
+                    history_after: cap.history_after.max(Some(self.store.head_commit().time)),
                 };
-                if self.minted.len() >= MAX_MINTED || self.next_minted > u64::from(u32::MAX) {
+                // Counted over the run, not over the live ones: a revoked capability still
+                // keeps its slot.
+                if self.next_minted > MAX_MINTED as u64 {
                     return Err(Status::Busy);
                 }
                 let badge = MINTED | (self.run << 32) | self.next_minted;
@@ -848,31 +834,8 @@ impl<D: BlockDevice> Vstore<D> {
         now: i64,
     ) -> Result<u64, Status> {
         let id = cap.identity;
-        if id.storage_bytes != 0 {
-            // The commit object and the root tree, then each change's bound.
-            let block = carv_vstore_core::BLOCK_SIZE as u64;
-            let chunk = carv_vstore_core::format::CHUNK_SIZE as u64;
-            let mut bound = 2 * block;
-            for (i, op) in staged.ops.iter().enumerate() {
-                // An append rewrites the file's last chunk: as large as the file now is, or a
-                // whole chunk if an earlier change in the transaction may have grown it.
-                let tail = match op {
-                    Op::Append(p, _) if staged.ops[..i].iter().any(|o| o.touches(p)) => chunk,
-                    Op::Append(p, _) => self.store.stat(p).map_or(0, |m| m.size.min(chunk)),
-                    _ => 0,
-                };
-                bound = bound.saturating_add(op.allocation_bound(tail));
-            }
-            let over = |v: &Self| v.charged(id.principal).saturating_add(bound) > id.storage_bytes;
-            // Commits past retention may have expired since the last collection; collecting
-            // gives their bytes back. At most once a second, which is as fine as retention
-            // goes, so a client at its limit cannot make every request a collection.
-            if over(self) && now > self.last_gc {
-                self.collect(now);
-            }
-            if over(self) {
-                return Err(Status::OverQuota);
-            }
+        if self.stale && self.recount().is_ok() {
+            self.stale = false;
         }
         let meta = CommitMeta {
             principal: id.principal,
@@ -880,9 +843,30 @@ impl<D: BlockDevice> Vstore<D> {
             budget: id.budget,
             message,
         };
-        let mut result = self.apply(staged, &meta, now);
-        if result == Err(Error::NoSpace) && self.collect(now) {
-            result = self.apply(staged, &meta, now);
+        // The room left under the storage limit; the store refuses (`OverLimit`), before
+        // publishing anything, a commit whose exact new bytes would not fit.
+        let room = |v: &Self| {
+            if id.storage_bytes == 0 {
+                u64::MAX
+            } else {
+                id.storage_bytes.saturating_sub(v.charged(id.principal))
+            }
+        };
+        let mut result = self.apply(staged, &meta, now, room(self));
+        // Commits past retention may have expired since the last collection; collecting gives
+        // their bytes back. For the limit at most once a second, which is as fine as retention
+        // goes, so a client at its limit cannot make every request a collection.
+        let worth_collecting = |v: &Self, r: &carv_vstore_core::Result<()>| match r {
+            Err(Error::NoSpace) => true,
+            Err(Error::OverLimit) => now > v.last_gc,
+            _ => false,
+        };
+        if worth_collecting(self, &result) {
+            let before = room(self);
+            // Worth another try only if collecting freed space or gave this principal room.
+            if self.collect(now) && (result == Err(Error::NoSpace) || room(self) > before) {
+                result = self.apply(staged, &meta, now, room(self));
+            }
         }
         result?;
         let new_bytes = self.store.head_commit().new_bytes;
@@ -902,8 +886,9 @@ impl<D: BlockDevice> Vstore<D> {
         if self.store.gc(now).is_err() {
             return false;
         }
-        // If the count fails the old charges stay, which only errs towards refusing.
-        let _ = self.recount();
+        // If the count fails the old charges stay, which only errs towards refusing, and the
+        // next commit counts again.
+        self.stale = self.recount().is_err();
         true
     }
 
@@ -933,12 +918,13 @@ impl<D: BlockDevice> Vstore<D> {
         staged: &Staged,
         meta: &CommitMeta,
         now: i64,
+        max_new_bytes: u64,
     ) -> carv_vstore_core::Result<()> {
         let mut tx = self.store.begin(now)?;
         for op in &staged.ops {
             op.apply(&mut tx)?;
         }
-        tx.commit(meta).map(|_| ())
+        tx.commit_within(meta, max_new_bytes).map(|_| ())
     }
 }
 

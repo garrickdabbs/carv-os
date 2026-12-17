@@ -113,8 +113,7 @@ mod service {
             ),
             buffer: alloc::boxed::Box::new([0; BUFFER_BYTES]),
         };
-        let e = server.serve();
-        println!("vstore: endpoint failed: {e:?}");
+        server.serve();
     }
 
     /// Formats the disk if it is blank; anything else that is not a volume is left alone.
@@ -312,11 +311,13 @@ mod service {
     }
 
     impl Server {
-        fn serve(&mut self) -> carv_rt::SysError {
+        /// Serves until the endpoint fails or the store is poisoned; either way the service
+        /// then ends, and `svcmgr` restarts it (reopening the volume).
+        fn serve(&mut self) {
             let mut message = Message::default();
             let mut received = match sys::recv(ENDPOINT, &mut message) {
                 Ok(r) => r,
-                Err(e) => return e,
+                Err(e) => return println!("vstore: endpoint failed: {e:?}"),
             };
             loop {
                 // A capability a client sends anyway stays in the slot it landed in (ABI v1
@@ -325,10 +326,16 @@ mod service {
                 for &slot in &message.caps[..count] {
                     self.slots.reserve(slot);
                 }
+                if self.v.store().poisoned() {
+                    // A superblock write failed while handling the last request (answered with
+                    // IoError): only reopening can tell what the disk holds. Ending lets svcmgr
+                    // restart the service; this caller sees what it would of any crash.
+                    return println!("vstore: a commit failed mid-publish; ending to reopen");
+                }
                 message = self.handle(received.badge, &message);
                 received = match sys::reply_recv(ENDPOINT, &mut message) {
                     Ok(r) => r,
-                    Err(e) => return e,
+                    Err(e) => return println!("vstore: endpoint failed: {e:?}"),
                 };
             }
         }

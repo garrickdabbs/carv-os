@@ -140,12 +140,21 @@ impl<D: BlockDevice> Store<D> {
     /// Rewriting a file with the same bytes within the same second it was last written is not
     /// a change.
     pub fn log(&mut self, path: &str, limit: usize) -> Result<Vec<LogEntry>> {
-        self.log_page(path, 0, limit)
+        self.log_page(path, 0, limit, None)
     }
 
     /// Like [`Store::log`], but leaves out the newest `skip` changes without keeping them, so a
     /// page deep in a long history costs the walk but no more memory than `limit` entries.
-    pub fn log_page(&mut self, path: &str, skip: usize, limit: usize) -> Result<Vec<LogEntry>> {
+    /// With `after`, history ends at the newest commit made at or before that time: only
+    /// changes made by later commits are listed (a capability minted at `after` sees nothing
+    /// of what its path held before).
+    pub fn log_page(
+        &mut self,
+        path: &str,
+        skip: usize,
+        limit: usize,
+        after: Option<i64>,
+    ) -> Result<Vec<LogEntry>> {
         let comps = path::parse(path)?;
         let mut out = Vec::new();
         if limit == 0 {
@@ -161,18 +170,21 @@ impl<D: BlockDevice> Store<D> {
             {
                 if skipped < skip {
                     skipped += 1;
-                    newer = Some((*ptr, c.clone(), state));
-                    return Ok(true);
+                } else {
+                    let meta = st.map(|st| state_meta(st, &info, comps.is_empty()));
+                    out.push(LogEntry {
+                        commit: p,
+                        info,
+                        meta,
+                    });
+                    if out.len() == limit {
+                        return Ok(false);
+                    }
                 }
-                let meta = st.map(|st| state_meta(st, &info, comps.is_empty()));
-                out.push(LogEntry {
-                    commit: p,
-                    info,
-                    meta,
-                });
-                if out.len() == limit {
-                    return Ok(false);
-                }
+            }
+            if after.is_some_and(|t| c.time <= t) {
+                // The floor: compared against, never listed (`newer` stays empty).
+                return Ok(false);
             }
             newer = Some((*ptr, c.clone(), state));
             Ok(true)

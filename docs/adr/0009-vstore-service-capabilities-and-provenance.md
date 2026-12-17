@@ -20,7 +20,8 @@ recorded). Three things in ABI v1 shape how that can be built without changing t
 - **Identity table.** `svcmgr` keeps a 4 KiB Frame, written only by itself, with one 64-byte entry
   per configured service: the current run's badge, its principal (`principal=<uid>`, default 0),
   a budget id (the service's index + 1), a storage limit (`storage=<n>`) and the BLAKE3 of its
-  binary. It writes an entry before starting the run, badge word last. A service configured with
+  binary. It writes an entry before starting the run, badge word last, and clears it as soon as
+  the run ends or fails to start, so a minting server stops honouring that badge at once. A service configured with
   `mint` gets that Frame read-only, so it can map a badge to an identity without trusting the
   client. The layout is `svcmgr::identity`, user-space convention like the initrd format.
 - **Minting.** A `mint` service also gets its served endpoint with `GRANT` and, through the new
@@ -43,21 +44,27 @@ recorded). Three things in ABI v1 shape how that can be built without changing t
   at once. Only a writable capability may begin or commit one. Reads see the last commit and
   read only the chunks a range covers. An append is staged as data and applied to the file as
   it is at commit, so a concurrent append that committed first is kept.
-- **Storage** is charged per principal: each commit's `new_bytes` after it lands. Before it
-  lands, a conservative bound on what it can allocate (its data in blocks, a chunk list and one
-  tree per directory on each path, the rewritten last chunk of an append, the commit and root)
-  must fit under the identity's limit, so no commit overshoots it. Charges are recomputed from
+- **Storage** is charged per principal: each commit's `new_bytes` after it lands. The commit is
+  made with `Transaction::commit_within(room left)`, which counts its exact `new_bytes` before
+  publishing and refuses (freeing what it wrote) if they do not fit, so no commit overshoots
+  the limit and none that fits is refused. A refused commit first collects garbage (at most once
+  a second) in case expired versions give room back. Charges are recomputed from
   the retained history whenever the volume is opened or collected, so nothing is persisted
   beside the format; if that recount fails, `vstore` does not start. Format v1 records no
   owner for a block, so once collection drops the commit that brought data in, that data is no
   longer anyone's charge; attributing it to the principal of a later commit would charge one
   user for another's data. The limit therefore bounds what a principal writes within the
   retention window, not everything it ever stored; exact ownership needs a format v2 change.
+- **History through a capability.** `LOG` through a minted capability lists only commits newer
+  than the volume's head when it was minted, so a grant never reveals what its path held
+  before (a directory renamed away and replaced, say). `svcmgr`'s capabilities, which name the
+  whole volume, see all retained history.
 - **Startup and the disk.** `vstore` formats the disk only when its first and last MiB (and
   both superblock slots) are all zero, where every partition table and common filesystem
   header lives. It refuses to start, or to commit, without the time from `timed`, rather than
   stamping commits with 0. If `blkd` takes its buffer back, it attaches again and retries
-  once.
+  once. If a superblock write fails mid-commit the store is poisoned; `vstore` then ends, and
+  `svcmgr` restarts it to reopen the volume.
 
 ## Alternatives considered
 

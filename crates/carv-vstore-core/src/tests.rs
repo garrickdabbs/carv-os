@@ -1003,3 +1003,34 @@ fn appends_match_whole_writes_and_ranges_read_slices() {
     assert_eq!(s.read_file("new").unwrap(), b"x");
     assert_eq!(s.read_range("d", 0, 1), Err(Error::IsADirectory));
 }
+
+#[test]
+fn commit_within_refuses_a_commit_over_its_limit_and_frees_it() {
+    let mut s = fresh(1024);
+    let head = s.head();
+    let used = s.used_blocks();
+    fn stage(s: &mut Store<RamDevice>) -> Transaction<'_, RamDevice> {
+        let mut tx = s.begin(T0 + 1).unwrap();
+        tx.mkdir("d").unwrap();
+        tx.write_file("d/f", &pattern(20_000, 9)).unwrap();
+        tx
+    }
+    // 20 000 bytes take five blocks of data alone.
+    let tx = stage(&mut s);
+    assert_eq!(
+        tx.commit_within(&meta("big"), 5 * BLOCK_SIZE as u64),
+        Err(Error::OverLimit)
+    );
+    assert_eq!((s.head(), s.used_blocks()), (head, used));
+    assert!(!s.poisoned());
+    // The exact size passes; one byte less does not.
+    stage(&mut s).commit_within(&meta("big"), u64::MAX).unwrap();
+    let exact = s.head_commit().new_bytes;
+    let mut t = fresh(1024);
+    assert_eq!(
+        stage(&mut t).commit_within(&meta("big"), exact - 1),
+        Err(Error::OverLimit)
+    );
+    stage(&mut t).commit_within(&meta("big"), exact).unwrap();
+    assert_eq!(t.read_file("d/f").unwrap(), pattern(20_000, 9));
+}

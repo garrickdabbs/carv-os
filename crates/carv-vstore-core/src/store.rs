@@ -351,6 +351,12 @@ impl<D: BlockDevice> Store<D> {
         self.degraded
     }
 
+    /// Whether a superblock write failed, leaving the on-disk state unknown: every change and
+    /// most reads fail with [`Error::Poisoned`] until the volume is opened again.
+    pub fn poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     /// Blocks in use, superblocks included.
     pub fn used_blocks(&self) -> u64 {
         self.used_count
@@ -741,11 +747,25 @@ impl<D: BlockDevice> Store<D> {
         meta: &CommitMeta,
         time: i64,
     ) -> Result<Pointer> {
+        self.finish_commit_within(root, parent, pending, meta, time, u64::MAX)
+    }
+
+    /// [`Store::finish_commit`], refused with [`Error::OverLimit`] before anything is published
+    /// if the commit's `new_bytes` would exceed `max_new_bytes`.
+    pub(crate) fn finish_commit_within(
+        &mut self,
+        root: Pointer,
+        parent: Option<Pointer>,
+        pending: &mut Vec<Pointer>,
+        meta: &CommitMeta,
+        time: i64,
+        max_new_bytes: u64,
+    ) -> Result<Pointer> {
         if meta.message.len() > MAX_MESSAGE {
             self.release(pending);
             return Err(Error::TooLong);
         }
-        let result = self.try_commit(root, parent, pending, meta, time);
+        let result = self.try_commit(root, parent, pending, meta, time, max_new_bytes);
         if result.is_err() {
             self.release(pending);
         }
@@ -760,6 +780,7 @@ impl<D: BlockDevice> Store<D> {
         pending: &mut Vec<Pointer>,
         meta: &CommitMeta,
         time: i64,
+        max_new_bytes: u64,
     ) -> Result<Pointer> {
         // Release what this transaction wrote but no longer uses (a file overwritten twice).
         let keep = self.pending_reachable(&root, pending)?;
@@ -780,6 +801,9 @@ impl<D: BlockDevice> Store<D> {
         let own_blocks = (commit.encode().len() as u64).div_ceil(BLOCK_SIZE as u64);
         let written: u64 = pending.iter().map(Pointer::blocks).sum();
         commit.new_bytes = (written + own_blocks) * BLOCK_SIZE as u64;
+        if commit.new_bytes > max_new_bytes {
+            return Err(Error::OverLimit);
+        }
         self.next_sequence()?;
         let head = self.write_object(&commit, pending)?;
         let refs = self.sb.refs;
@@ -1020,7 +1044,16 @@ pub struct Transaction<'s, D: BlockDevice> {
 
 impl<D: BlockDevice> Transaction<'_, D> {
     /// Commits every change as one commit and returns its pointer.
-    pub fn commit(mut self, meta: &CommitMeta) -> Result<Pointer> {
+    pub fn commit(self, meta: &CommitMeta) -> Result<Pointer> {
+        self.commit_within(meta, u64::MAX)
+    }
+
+    /// Like [`Transaction::commit`], but fails with [`Error::OverLimit`], publishing nothing
+    /// and freeing every block it wrote, if the commit would allocate more than
+    /// `max_new_bytes` (its [`Commit::new_bytes`](crate::format::Commit::new_bytes), exact, as
+    /// counted before publishing). A service charging storage uses it to hold a writer to the
+    /// room it has left.
+    pub fn commit_within(mut self, meta: &CommitMeta, max_new_bytes: u64) -> Result<Pointer> {
         let mut written = Vec::new();
         let mut result = path::write_dir(self.store, &self.root, &mut written);
         if result == Err(Error::NoSpace) {
@@ -1041,7 +1074,7 @@ impl<D: BlockDevice> Transaction<'_, D> {
         let parent = Some(self.store.sb.head);
         let time = self.time;
         self.store
-            .finish_commit(root, parent, &mut pending, meta, time)
+            .finish_commit_within(root, parent, &mut pending, meta, time, max_new_bytes)
     }
 
     /// Drops every change.

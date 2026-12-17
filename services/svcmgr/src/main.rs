@@ -417,6 +417,10 @@ mod service_manager {
         };
         match ended {
             Some(exit) => {
+                // The run is over: its badge must stop naming an identity at once, so a minting
+                // server treats its capabilities (and anything they left open) as gone.
+                s.badge = 0;
+                record_identity(s, shared);
                 // A one-shot service that ended on its own is simply done; say nothing, since
                 // other services may be writing to the console right now.
                 let quiet = !s.config.restart && exit != thread_exit::FAULTED;
@@ -529,7 +533,11 @@ mod service_manager {
         };
         match spawn::spawn(&mut SysKernel, init::ROOT_BUDGET, slots, &spec) {
             Ok(child) => s.child = Some(child),
-            Err(e) => println!("svcmgr: starting {} failed: {e:?}", s.config.name),
+            Err(e) => {
+                println!("svcmgr: starting {} failed: {e:?}", s.config.name);
+                s.badge = 0;
+                record_identity(s, shared);
+            }
         }
     }
 }

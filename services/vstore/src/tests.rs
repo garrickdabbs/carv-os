@@ -33,8 +33,12 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_blocks(2048)
+    }
+
+    fn with_blocks(blocks: u64) -> Self {
         let store = Store::mkfs(
-            RamDevice::new(2048),
+            RamDevice::new(blocks),
             MkfsOptions {
                 volume_id: [1; 16],
                 time: 1_000,
@@ -615,4 +619,74 @@ fn a_principal_at_its_limit_gets_room_back_once_old_versions_expire() {
     h.write(BOB, "f", &[0xee; 4000], REPLACE).unwrap();
     assert!(h.v.charged(1001) < full, "{} vs {full}", h.v.charged(1001));
     assert_eq!(h.read(BOB, "f").unwrap(), [0xee; 4000]);
+}
+
+#[test]
+fn a_capability_logs_nothing_from_before_it_was_minted() {
+    let mut h = Harness::new();
+    h.mkdir(ALICE, "public");
+    h.write(ALICE, "public/secret", b"old contents", REPLACE)
+        .unwrap();
+    // The directory is renamed away and replaced (in one commit, so the path never lapses).
+    h.ok(ALICE, BEGIN, &[], &[]);
+    h.ok(ALICE, RENAME, &[b"public", b"old"], &[6, 3]);
+    h.mkdir(ALICE, "public");
+    h.ok(ALICE, COMMIT, &[], &[0]);
+    let public = h.derive(ALICE, "public", RIGHT_WRITE).unwrap();
+    assert!(h.log(public, "secret").is_empty());
+    assert!(h.log(public, "").is_empty());
+    // What happens after it was granted shows.
+    h.write(public, "secret", b"new", REPLACE).unwrap();
+    assert_eq!(h.log(public, "secret").len(), 1);
+    // A capability derived from it starts no earlier.
+    let sub = h.derive(public, "", 0).unwrap();
+    assert!(h.log(sub, "secret").is_empty());
+    // The volume's own capability still sees the whole history of the path.
+    assert_eq!(h.log(ALICE, "public/secret").len(), 3);
+}
+
+#[test]
+fn renaming_a_directory_to_itself_revokes_nothing() {
+    let mut h = Harness::new();
+    h.mkdir(ALICE, "a");
+    let a = h.derive(ALICE, "a", RIGHT_WRITE).unwrap();
+    h.ok(ALICE, RENAME, &[b"a", b"a"], &[1, 1]);
+    h.ok(a, INFO, &[], &[]);
+}
+
+#[test]
+fn revoked_capabilities_still_count_against_the_mint_limit() {
+    // Room for the history of 1 500 commits.
+    let mut h = Harness::with_blocks(16 * 1024);
+    for _ in 0..MAX_MINTED {
+        h.mkdir(ALICE, "d");
+        h.derive(ALICE, "d", 0).unwrap();
+        h.ok(ALICE, REMOVE, &[b"d"], &[1]);
+    }
+    h.mkdir(ALICE, "d");
+    assert_eq!(h.derive(ALICE, "d", 0), Err(Status::Busy));
+}
+
+#[test]
+fn the_storage_limit_is_held_exactly() {
+    let mut h = Harness::new();
+    // A transaction that fits under 64 KiB commits, whatever its shape.
+    h.ok(BOB, BEGIN, &[], &[]);
+    h.write(BOB, "f", &[1; 4000], REPLACE).unwrap();
+    h.write(BOB, "f", &[2; 4000], APPEND).unwrap();
+    h.ok(BOB, COMMIT, &[], &[0]);
+    // Filling up stops just short of the limit, never past it.
+    let mut i = 0u32;
+    while h
+        .write(BOB, &std::format!("g{i}"), &i.to_le_bytes(), REPLACE)
+        .is_ok()
+    {
+        i += 1;
+    }
+    let charged = h.v.charged(1001);
+    assert!(charged <= 64 << 10, "{charged}");
+    assert!(
+        charged > (64 << 10) - 4 * 4096,
+        "{charged}: refused with room left"
+    );
 }
