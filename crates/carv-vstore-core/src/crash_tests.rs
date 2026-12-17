@@ -159,6 +159,44 @@ fn dump(store: &mut Store<RamDevice>) -> Result<Version> {
     })
 }
 
+/// The tree a commit's `root` points at, read straight from the objects (any commit, not only
+/// the head).
+fn dump_root(store: &mut Store<RamDevice>, root: &Pointer) -> Result<Tree> {
+    let mut out = Tree::new();
+    let mut dirs = Vec::from([(String::new(), *root)]);
+    while let Some((dir, ptr)) = dirs.pop() {
+        let t: format::Tree = store.read_object(&ptr)?;
+        for e in t.entries {
+            let p = join(&dir, &e.name);
+            if e.kind == EntryKind::Dir {
+                out.insert(p.clone(), (e.mtime, None));
+                dirs.push((p, e.pointer));
+            } else {
+                let bytes = store.read_file_entry(&e)?;
+                out.insert(p, (e.mtime, Some(bytes)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Every version the commit chain holds, newest first, with each commit's files read back
+/// (which verifies their blobs, also those only older commits still reach).
+fn history(store: &mut Store<RamDevice>) -> Result<Vec<Version>> {
+    let mut out = Vec::new();
+    let mut commit = store.head_commit().clone();
+    loop {
+        out.push(Version {
+            head_time: commit.time,
+            tree: dump_root(store, &commit.root)?,
+        });
+        let Some(parent) = commit.parent else {
+            return Ok(out);
+        };
+        commit = store.read_object(&parent)?;
+    }
+}
+
 fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         String::from(name)
@@ -181,6 +219,8 @@ fn or_crash<T>(r: Result<T>) -> Option<T> {
 struct Run {
     dev: CrashDevice,
     allowed: Vec<Version>,
+    /// Every acknowledged version, oldest (the empty volume `mkfs` made) first.
+    history: Vec<Version>,
     commits: usize,
     /// Whether the allocator wrapped around and reused freed blocks.
     wrapped: bool,
@@ -209,6 +249,7 @@ fn run(steps: &[Step], crash_after: Option<u64>, seed: u64) -> Run {
         head_time: T0,
         tree: Tree::new(),
     };
+    let mut history = Vec::from([acked.clone()]);
     let mut in_flight = None;
     let mut commits = 0;
     let mut wrapped = false;
@@ -238,6 +279,7 @@ fn run(steps: &[Step], crash_after: Option<u64>, seed: u64) -> Run {
                         head_time: time,
                         tree,
                     };
+                    history.push(acked.clone());
                     commits += 1;
                 }
                 Err(Error::Device(_)) => {
@@ -268,6 +310,7 @@ fn run(steps: &[Step], crash_after: Option<u64>, seed: u64) -> Run {
     Run {
         dev: store.into_device(),
         allowed,
+        history,
         commits,
         wrapped,
     }
@@ -293,6 +336,23 @@ fn check_recovery(run: &Run, seed: u64) -> core::result::Result<usize, TestCaseE
             run.allowed.iter().map(|v| v.head_time).collect::<Vec<_>>()
         )));
     };
+    // No commit got lost from the history either: walking the parents gives every
+    // acknowledged version (after the in-flight one, if that is what the reboot found), and
+    // reading each one's files verifies the blobs only older commits reach.
+    let mut expect_history: Vec<Version> = run.history.iter().rev().cloned().collect();
+    if which == 1 {
+        expect_history.insert(0, found.clone());
+    }
+    let got = history(&mut store).map_err(|e| TestCaseError::fail(format!("history: {e}")))?;
+    prop_assert!(
+        got == expect_history,
+        "history {:?}; expected {:?}",
+        got.iter().map(|v| v.head_time).collect::<Vec<_>>(),
+        expect_history
+            .iter()
+            .map(|v| v.head_time)
+            .collect::<Vec<_>>()
+    );
     // The recovered volume is a normal one: change it, reopen, and see the change.
     let mut tx = store.begin(T0 + 1000).unwrap();
     tx.write_file("after-crash", b"ok").unwrap();
