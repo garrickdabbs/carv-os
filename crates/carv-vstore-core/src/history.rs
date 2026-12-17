@@ -410,6 +410,16 @@ impl<D: BlockDevice> Store<D> {
             let mut prev: Option<usize> = None;
             loop {
                 if let Some(&i) = at.get(&ptr.id) {
+                    if ptr != nodes[i].ptr {
+                        // Another copy: note its raw parent, which decides whether this
+                        // commit needs a graft (`Node::needs_graft`).
+                        let copy: Commit = self.read_object(&ptr)?;
+                        let n = &mut nodes[i];
+                        if copy.parent != n.commit.parent && !n.other_parents.contains(&copy.parent)
+                        {
+                            n.other_parents.push(copy.parent);
+                        }
+                    }
                     if let Some(p) = prev {
                         nodes[p].parent = Some(i);
                     }
@@ -427,6 +437,7 @@ impl<D: BlockDevice> Store<D> {
                     ptr,
                     commit,
                     parent: None,
+                    other_parents: Vec::new(),
                 });
                 if let Some(p) = prev {
                     nodes[p].parent = Some(i);
@@ -529,6 +540,18 @@ struct Node {
     commit: Commit,
     /// Index of the effective parent.
     parent: Option<usize>,
+    /// The raw parents of other stored copies of this commit that differ from
+    /// `commit.parent`. An ID hashes parent IDs, not block addresses, so copies of one commit
+    /// can name different copies of its parent.
+    other_parents: Vec<Option<Pointer>>,
+}
+
+impl Node {
+    /// Whether this commit needs a graft to reach `want`: a graft applies to every copy (it is
+    /// keyed by ID), so it is needed when any copy's raw parent is another pointer.
+    fn needs_graft(&self, want: Option<Pointer>) -> bool {
+        want != self.commit.parent || self.other_parents.iter().any(|p| *p != want)
+    }
 }
 
 /// Whether a refs update can drop commits, so free space must be recomputed, and whether it
@@ -593,8 +616,7 @@ fn thin_to_fit(
     // For each kept commit: its nearest kept ancestor, and the kept commits that reach it.
     let mut nka: Vec<Option<usize>> = (0..n).map(|i| below[i].flatten()).collect();
     let mut kids: Vec<Vec<usize>> = alloc::vec![Vec::new(); n];
-    let graft_of =
-        |i: usize, nka: Option<usize>| nka.map(|j| graph[j].ptr) != graph[i].commit.parent;
+    let graft_of = |i: usize, nka: Option<usize>| graph[i].needs_graft(nka.map(|j| graph[j].ptr));
     let mut grafted = alloc::vec![false; n];
     let mut count = 0;
     for i in 0..n {
@@ -645,10 +667,10 @@ fn grafts(graph: &[Node], keep: &[bool]) -> Vec<Graft> {
             parent = graph[j].parent;
         }
         let want = parent.map(|j| graph[j].ptr);
-        // Compared by pointer, not ID: a raw parent that names another copy of the same commit
-        // may be a block an earlier graft let go of, so the redirect must stay. `thin_to_fit`
-        // counts by the same rule.
-        if want != node.commit.parent {
+        // Compared by pointer, not ID, over every copy: a raw parent that names another copy
+        // of the same commit may be a block an earlier graft let go of, so the redirect must
+        // stay. `thin_to_fit` counts by the same rule.
+        if node.needs_graft(want) {
             out.push(Graft {
                 commit: node.ptr.id,
                 parent: want,
@@ -737,6 +759,7 @@ mod tests {
                 message: String::new(),
             },
             parent,
+            other_parents: Vec::new(),
         }
     }
 
@@ -827,6 +850,68 @@ mod tests {
                 .grafts
                 .iter()
                 .any(|g| g.commit == ptrs[2].id && g.parent == Some(copy))
+        );
+        let mut s = Store::open(s.into_device()).unwrap();
+        assert!(!s.degraded());
+        assert_eq!(s.read_at("f", &ptrs[0].id).unwrap(), [2_000u16 as u8; 10]);
+    }
+
+    /// Copies of one commit can name different copies of its parent (an ID hashes parent IDs,
+    /// not blocks). When the head's copy already points where GC wants but a snapshot's copy
+    /// does not, the graft must stay: the snapshot copy's raw parent may be reused blocks.
+    #[test]
+    fn a_graft_any_copy_needs_survives_gc() {
+        let mut s = Store::mkfs(
+            crate::RamDevice::new(1024),
+            crate::MkfsOptions {
+                volume_id: [5; 16],
+                time: 1_000,
+            },
+        )
+        .unwrap();
+        let mut ptrs = Vec::new();
+        for t in [2_000, 3_000, 4_000] {
+            let mut tx = s.begin(t).unwrap();
+            tx.write_file("f", &[t as u8; 10]).unwrap();
+            ptrs.push(tx.commit(&crate::CommitMeta::default()).unwrap());
+        }
+        // A second copy of the oldest commit, and a second copy of the middle one whose raw
+        // parent is that copy; a snapshot names the middle copy.
+        let mut pending = Vec::new();
+        let oldest: Commit = s.read_object(&ptrs[0]).unwrap();
+        s.index.remove(&ptrs[0].id);
+        let oldest_copy = s.write_object(&oldest, &mut pending).unwrap();
+        let mut middle: Commit = s.read_object(&ptrs[1]).unwrap();
+        assert_eq!(middle.parent, Some(ptrs[0]));
+        middle.parent = Some(oldest_copy);
+        s.index.remove(&ptrs[1].id);
+        let middle_copy = s.write_object(&middle, &mut pending).unwrap();
+        assert_eq!(middle_copy.id, ptrs[1].id);
+        assert_ne!(middle_copy.block, ptrs[1].block);
+        // A graft sends every copy of the middle commit to the first copy of the oldest, so
+        // the second copy of the oldest is unreachable and gets scribbled over.
+        let mut refs = s.refs.clone();
+        refs.snapshots.push(Snapshot {
+            name: String::from("copy"),
+            commit: middle_copy,
+            time: 0,
+        });
+        refs.grafts = Vec::from([Graft {
+            commit: ptrs[1].id,
+            parent: Some(ptrs[0]),
+        }]);
+        s.commit_refs(refs, 5_000, Rebuild::Yes).unwrap();
+        assert!(s.scribble_free() > 0);
+        // GC drops only the mkfs commit. The head's copy of the middle commit already names
+        // the first copy of the oldest, but the snapshot's copy does not: the graft must stay.
+        s.set_retention(4_000, 1, 5_000).unwrap();
+        let stats = s.gc(6_000).unwrap();
+        assert_eq!(stats.dropped, 1);
+        assert!(
+            s.refs
+                .grafts
+                .iter()
+                .any(|g| g.commit == ptrs[1].id && g.parent == Some(ptrs[0]))
         );
         let mut s = Store::open(s.into_device()).unwrap();
         assert!(!s.degraded());
