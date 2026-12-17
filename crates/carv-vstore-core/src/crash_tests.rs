@@ -224,6 +224,9 @@ struct Run {
     commits: usize,
     /// Whether the allocator wrapped around and reused freed blocks.
     wrapped: bool,
+    /// Writes and flushes the workload itself issued (after `mkfs`, before the final flush),
+    /// the range a crash point is drawn from.
+    workload_ops: u64,
 }
 
 /// Leave this much room, so the workload never fills the volume and the check after recovery
@@ -242,6 +245,7 @@ fn run(steps: &[Step], crash_after: Option<u64>, seed: u64) -> Run {
         },
     )
     .unwrap();
+    let start = store.dev.ops();
     if let Some(n) = crash_after {
         store.dev.crash_after(n);
     }
@@ -307,12 +311,14 @@ fn run(steps: &[Step], crash_after: Option<u64>, seed: u64) -> Run {
     }
     let mut allowed = Vec::from([acked]);
     allowed.extend(in_flight);
+    let workload_ops = store.dev.ops() - start;
     Run {
         dev: store.into_device(),
         allowed,
         history,
         commits,
         wrapped,
+        workload_ops,
     }
 }
 
@@ -380,7 +386,7 @@ proptest! {
         seeds in prop::array::uniform3(any::<u64>()),
     ) {
         // Pick the crash point within the workload's own length.
-        let total = run(&steps, None, flush_seed).dev.ops();
+        let total = run(&steps, None, flush_seed).workload_ops;
         let run = run(&steps, Some(total * u64::from(crash_at) / 1000), flush_seed);
         for seed in seeds {
             check_recovery(&run, seed)?;
@@ -442,7 +448,7 @@ fn crash_at_every_point_of_a_fixed_workload() {
     ];
     let full = run(&steps, None, 0);
     assert_eq!(full.commits, 3);
-    let total = full.dev.ops();
+    let total = full.workload_ops;
     assert!(total > 20, "{total} operations");
     let mut saw_in_flight = false;
     for k in 0..=total {
@@ -543,7 +549,7 @@ fn crash_while_reusing_freed_blocks() {
     let full = run(&steps, None, 7);
     assert!(full.wrapped, "the workload must make the allocator wrap");
     assert_eq!(full.commits, 3);
-    let total = full.dev.ops();
+    let total = full.workload_ops;
     let mut found = [false; 2];
     for k in 0..=total {
         let r = run(&steps, Some(k), k ^ 0x5a5a);
