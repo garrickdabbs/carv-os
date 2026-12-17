@@ -419,10 +419,10 @@ fn parse_cpu(v: &str) -> Option<u64> {
 /// The identity table: who each badge `svcmgr` hands out belongs to.
 ///
 /// One 4 KiB Frame, written only by `svcmgr` and mapped read-only by every `mint` service.
-/// Entry `i` ([`ENTRY_BYTES`] bytes at `i * ENTRY_BYTES`) describes the current run of the `i`-th
-/// service of [`CONFIG_FILE`]: before starting a run with a badge, `svcmgr` writes the entry
-/// with the badge word zeroed, then the badge word last, so a reader that finds a badge also finds
-/// the rest of its entry. Badge 0 marks an empty entry (a service whose run has no badge).
+/// Entry `i` ([`ENTRY_BYTES`](identity::ENTRY_BYTES) bytes at `i * ENTRY_BYTES`) describes the
+/// current run of the `i`-th service of [`CONFIG_FILE`]: before starting a run with a badge,
+/// `svcmgr` writes the entry with the badge word zeroed, then the badge word last, so a reader
+/// that finds a badge also finds the rest of its entry. Badge 0 marks an empty entry (a service whose run has no badge).
 ///
 /// | Bytes | Field |
 /// |---|---|
