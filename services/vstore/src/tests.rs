@@ -42,7 +42,7 @@ impl Harness {
         )
         .unwrap();
         Self {
-            v: Vstore::new(store, 1, 1_000),
+            v: Vstore::new(store, 1, 1_000).unwrap(),
             buf: [0; BUFFER_BYTES],
             now: 2_000,
         }
@@ -151,11 +151,9 @@ fn commits_record_who_and_what_and_read_only_caps_refuse_writes() {
     assert_eq!(h.read(ro, "note").unwrap(), b"hello");
     assert_eq!(h.write(ro, "note", b"bye", REPLACE), Err(Status::ReadOnly));
     assert_eq!(h.status(ro, MKDIR, &[b"d"], &[1]), Status::ReadOnly);
-    // A transaction on a read-only capability opens (it can only ever be empty), but nothing
-    // can be staged in it.
-    h.ok(ro, BEGIN, &[], &[]);
-    assert_eq!(h.write(ro, "note", b"bye", REPLACE), Err(Status::ReadOnly));
-    h.ok(ro, ABORT, &[], &[]);
+    // Not even an empty commit: a read-only capability changes nothing in the history.
+    assert_eq!(h.status(ro, BEGIN, &[], &[]), Status::ReadOnly);
+    assert_eq!(h.status(ro, COMMIT, &[], &[0]), Status::ReadOnly);
     assert_eq!(
         h.derive(ro, "", RIGHT_WRITE),
         Err(Status::ReadOnly),
@@ -196,6 +194,8 @@ fn a_subtree_cap_reaches_only_below_its_directory() {
         h.status(a, RENAME, &[b"x", b"/"], &[1, 1]),
         Status::InvalidPath
     );
+    assert_eq!(h.write(a, "", b"f", REPLACE), Err(Status::InvalidPath));
+    assert_eq!(h.write(a, "/", b"f", APPEND), Err(Status::InvalidPath));
     // A capability to a file, or to nothing, is refused.
     assert_eq!(h.derive(ALICE, "b/secret", 0), Err(Status::NotADirectory));
     assert_eq!(h.derive(ALICE, "c", 0), Err(Status::NotFound));
@@ -317,14 +317,9 @@ fn transactions_of_two_capabilities_do_not_see_each_other() {
     );
     assert_eq!(h.read(ALICE, "b").unwrap(), b"2");
     for b in 0..MAX_TRANSACTIONS as u64 {
-        let id = h.derive(ALICE, "", if b % 2 == 0 { 0 } else { RIGHT_WRITE });
-        let badge = match b {
-            0 | 1 => id.unwrap(),
-            _ => {
-                h.mkdir(ALICE, &std::format!("d{b}"));
-                h.derive(ALICE, &std::format!("d{b}"), 0).unwrap()
-            }
-        };
+        let dir = std::format!("d{b}");
+        h.mkdir(ALICE, &dir);
+        let badge = h.derive(ALICE, &dir, RIGHT_WRITE).unwrap();
         h.ok(badge, BEGIN, &[], &[]);
     }
     assert_eq!(h.status(ALICE, BEGIN, &[], &[]), Status::Busy);
@@ -345,15 +340,27 @@ fn appends_extend_the_file_as_the_transaction_left_it() {
 
     h.ok(ALICE, BEGIN, &[], &[]);
     h.write(ALICE, "f", b"ef", APPEND).unwrap();
+    h.write(ALICE, "g", b"1", REPLACE).unwrap();
     h.write(ALICE, "f", b"gh", APPEND).unwrap();
-    h.ok(ALICE, MKDIR, &[b"d"], &[1]);
-    h.write(ALICE, "g", b"1", APPEND).unwrap();
     h.ok(ALICE, RENAME, &[b"g", b"h"], &[1, 1]);
-    assert_eq!(h.write(ALICE, "g", b"2", APPEND), Err(Status::Conflict));
-    assert_eq!(h.write(ALICE, "h", b"2", APPEND), Err(Status::Conflict));
+    h.write(ALICE, "h", b"2", APPEND).unwrap();
+    h.write(ALICE, "g", b"3", APPEND).unwrap();
     h.ok(ALICE, COMMIT, &[], &[0]);
     assert_eq!(h.read(ALICE, "f").unwrap(), b"abcdefgh");
-    assert_eq!(h.read(ALICE, "h").unwrap(), b"1");
+    assert_eq!(
+        h.read(ALICE, "h").unwrap(),
+        b"12",
+        "appends follow the staged changes"
+    );
+    assert_eq!(h.read(ALICE, "g").unwrap(), b"3");
+
+    // An append applies to the file as the newest commit left it: another capability's
+    // append committed meanwhile is kept.
+    h.ok(ALICE, BEGIN, &[], &[]);
+    h.write(ALICE, "f", b"-alice", APPEND).unwrap();
+    h.write(BOB, "f", b"-bob", APPEND).unwrap();
+    h.ok(ALICE, COMMIT, &[], &[0]);
+    assert_eq!(h.read(ALICE, "f").unwrap(), b"abcdefgh-bob-alice");
 
     // Large files go in pieces, staged within the transaction limit.
     h.ok(ALICE, BEGIN, &[], &[]);
@@ -365,6 +372,17 @@ fn appends_extend_the_file_as_the_transaction_left_it() {
     }
     h.ok(ALICE, COMMIT, &[], &[0]);
     assert_eq!(h.read(ALICE, "big").unwrap(), expected);
+}
+
+#[test]
+fn a_transaction_cannot_stage_more_changes_than_its_limit() {
+    let mut h = Harness::new();
+    h.ok(ALICE, BEGIN, &[], &[]);
+    for _ in 0..MAX_STAGED_OPS {
+        h.mkdir(ALICE, "d");
+    }
+    assert_eq!(h.status(ALICE, MKDIR, &[b"d"], &[1]), Status::TooLarge);
+    h.ok(ALICE, ABORT, &[], &[]);
 }
 
 #[test]
@@ -401,12 +419,7 @@ fn storage_is_charged_to_the_principal_and_limited() {
         }
     }
     assert_eq!(result, Err(Status::OverQuota));
-    // File data never passes the limit; a commit's trees can take the charge a little past it.
-    assert!(
-        h.v.charged(1001) <= (64 << 10) + 4 * 4096,
-        "{}",
-        h.v.charged(1001)
-    );
+    assert!(h.v.charged(1001) <= 64 << 10, "{}", h.v.charged(1001));
     // Alice has no limit.
     for i in 0..40 {
         let mut data = big.clone();
@@ -414,6 +427,13 @@ fn storage_is_charged_to_the_principal_and_limited() {
         h.write(ALICE, &std::format!("a{i}"), &data, REPLACE)
             .unwrap();
     }
+    // Small payloads count as the blocks they take, not their length.
+    h.ok(BOB, BEGIN, &[], &[]);
+    for i in 0..128u8 {
+        h.write(BOB, &std::format!("tiny{i}"), &[i], REPLACE)
+            .unwrap();
+    }
+    assert_eq!(h.status(BOB, COMMIT, &[], &[0]), Status::OverQuota);
     let info = h.ok(BOB, INFO, &[], &[]);
     assert_eq!(info.words[3], h.v.charged(1001));
     assert_eq!(info.words[4], 64 << 10);
@@ -426,7 +446,7 @@ fn charges_are_recounted_from_history_when_reopened() {
     h.write(ALICE, "g", &[4; 3500], REPLACE).unwrap();
     let (bob, alice) = (h.v.charged(1001), h.v.charged(1000));
     let dev = Store::open(h.v.store.into_device()).unwrap();
-    let v = Vstore::new(dev, 2, 3_000);
+    let v = Vstore::new(dev, 2, 3_000).unwrap();
     assert_eq!((v.charged(1001), v.charged(1000)), (bob, alice));
 }
 
@@ -438,7 +458,7 @@ fn minted_badges_carry_the_run_and_stay_apart_from_svcmgrs() {
     h.v.forget(a);
     assert_eq!(h.status(a, INFO, &[], &[]), Status::UnknownCapability);
     let store = Store::open(h.v.store.into_device()).unwrap();
-    let mut v = Vstore::new(store, 2, 3_000);
+    let mut v = Vstore::new(store, 2, 3_000).unwrap();
     let mut buf = [0u8; BUFFER_BYTES];
     let m = message(DERIVE, &[0, 0]);
     let second = v.handle(ALICE, &identity, &m, &mut buf, 3_001);
@@ -514,4 +534,68 @@ fn reading_in_pieces_follows_new_commits() {
         (0, 3),
         "past the end reads nothing"
     );
+}
+
+#[test]
+fn removing_or_renaming_a_directory_revokes_its_capabilities() {
+    let mut h = Harness::new();
+    h.mkdir(ALICE, "public");
+    h.mkdir(ALICE, "private");
+    h.write(ALICE, "private/secret", b"s", REPLACE).unwrap();
+    let public = h.derive(ALICE, "public", RIGHT_WRITE).unwrap();
+    h.mkdir(public, "sub");
+    let sub = h.derive(public, "sub", 0).unwrap();
+    h.ok(public, BEGIN, &[], &[]);
+    h.ok(ALICE, RENAME, &[b"public", b"old"], &[6, 3]);
+    h.ok(ALICE, RENAME, &[b"private", b"public"], &[7, 6]);
+    assert_eq!(h.read(public, "secret"), Err(Status::UnknownCapability));
+    assert_eq!(
+        h.status(sub, INFO, &[], &[]),
+        Status::UnknownCapability,
+        "below it too"
+    );
+    assert_eq!(
+        h.status(public, COMMIT, &[], &[0]),
+        Status::UnknownCapability
+    );
+    // A capability for the directory now at that path is a new grant, with a new badge.
+    let again = h.derive(ALICE, "public", RIGHT_WRITE).unwrap();
+    assert_ne!(again, public);
+    assert_eq!(h.read(again, "secret").unwrap(), b"s");
+    // Changes below a capability's directory leave it alone.
+    h.ok(ALICE, REMOVE, &[b"public/secret"], &[13]);
+    h.ok(again, INFO, &[], &[]);
+    h.ok(ALICE, REMOVE, &[b"public"], &[6]);
+    assert_eq!(h.status(again, INFO, &[], &[]), Status::UnknownCapability);
+}
+
+#[test]
+fn transactions_of_ended_runs_give_their_places_up() {
+    let mut h = Harness::new();
+    let alive = std::cell::Cell::new(true);
+    // Badge 100 + i is the run of service i, alive while `alive` holds for i > 0.
+    let ids = |badge: u64| {
+        let i = badge.checked_sub(100)?;
+        (i < 20 && (i == 0 || alive.get())).then(|| Identity {
+            badge,
+            ..identity(ALICE).unwrap()
+        })
+    };
+    let mut buf = [0u8; BUFFER_BYTES];
+    let mut send = |badge: u64, label: u64| match h.v.handle(
+        badge,
+        &ids,
+        &message(label, &[]),
+        &mut buf,
+        5_000,
+    ) {
+        Outcome::Reply(m) => reply(&m),
+        other => panic!("{other:?}"),
+    };
+    for i in 1..=MAX_TRANSACTIONS as u64 {
+        send(100 + i, BEGIN).unwrap();
+    }
+    assert_eq!(send(100, BEGIN), Err(Status::Busy));
+    alive.set(false);
+    send(100, BEGIN).unwrap();
 }

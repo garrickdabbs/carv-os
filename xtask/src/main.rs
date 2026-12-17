@@ -96,7 +96,7 @@ const VSTORE_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x
      blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk console\n\
      timed   memory=2M cpu=500us ports=0x70:2 serves=time console\n\
      vstore  memory=16M cpu=1ms serves=vstore mint uses=blk,time console\n\
-     vstorecheck memory=2M cpu=500us uses=vstore principal=1000 storage=64K console restart=no\n";
+     vstorecheck memory=2M cpu=500us uses=vstore principal=1000 storage=256K console restart=no\n";
 /// The `console` smoke scenario's `svcmgr.conf`: the console and two `chatter` clients.
 const CONSOLE_SERVICES: &str = "cons memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      chat1 binary=chatter arg=1 console restart=no\n\
@@ -1107,7 +1107,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "vstore: formatted a blank disk",
             "vstore: volume up (run 1)",
-            "vstorecheck: principal 1000 budget 5 storage limit 65536",
+            "vstorecheck: principal 1000 budget 5 storage limit 262144",
             "vstorecheck: no note yet",
             "vstorecheck: committed generation 1",
             "vstorecheck: log home/a/note: 1 commits, newest principal=1000 program=",

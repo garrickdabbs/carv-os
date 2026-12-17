@@ -406,6 +406,59 @@ impl<D: BlockDevice> Store<D> {
         }
     }
 
+    /// Up to `len` bytes of the file at `path` in the head commit, from `offset`, and the file's
+    /// size. Only the chunks the range covers are read, so a large file never has to fit in
+    /// memory; a range past the end reads nothing.
+    pub fn read_range(&mut self, path: &str, offset: u64, len: usize) -> Result<(Vec<u8>, u64)> {
+        let comps = path::parse(path)?;
+        match self.lookup_at_head(&comps)? {
+            None => Err(Error::IsADirectory),
+            Some(e) => self.read_entry_range(&e, offset, len),
+        }
+    }
+
+    pub(crate) fn read_entry_range(
+        &mut self,
+        e: &Entry,
+        offset: u64,
+        len: usize,
+    ) -> Result<(Vec<u8>, u64)> {
+        if e.kind != EntryKind::File {
+            return Err(Error::IsADirectory);
+        }
+        let start = offset.min(e.size);
+        let end = start.saturating_add(len as u64).min(e.size);
+        let mismatch = Error::Corrupt("file size does not match its data");
+        if e.pointer.kind == Kind::Blob {
+            let data = self.read_blob(&e.pointer)?;
+            if data.len() as u64 != e.size {
+                return Err(mismatch);
+            }
+            return Ok((data[start as usize..end as usize].to_vec(), e.size));
+        }
+        let list: ChunkList = self.read_object(&e.pointer)?;
+        if list.chunks.iter().map(|c| u64::from(c.len)).sum::<u64>() != e.size {
+            return Err(mismatch);
+        }
+        let mut out = Vec::with_capacity((end - start) as usize);
+        let mut at = 0u64;
+        for c in &list.chunks {
+            let (from, to) = (at, at + u64::from(c.len));
+            at = to;
+            if to <= start {
+                continue;
+            }
+            if from >= end {
+                break;
+            }
+            let data = self.read_blob(c)?;
+            out.extend_from_slice(
+                &data[(start.max(from) - from) as usize..(end.min(to) - from) as usize],
+            );
+        }
+        Ok((out, e.size))
+    }
+
     /// Entries of the directory at `path` in the head commit, sorted by name.
     pub fn list(&mut self, path: &str) -> Result<Vec<DirEntry>> {
         let comps = path::parse(path)?;
@@ -558,7 +611,11 @@ impl<D: BlockDevice> Store<D> {
         self.write_payload(T::KIND, obj.id(), &payload, pending)
     }
 
-    fn write_blob(&mut self, data: &[u8], pending: &mut Vec<Pointer>) -> Result<Pointer> {
+    pub(crate) fn write_blob(
+        &mut self,
+        data: &[u8],
+        pending: &mut Vec<Pointer>,
+    ) -> Result<Pointer> {
         self.write_payload(Kind::Blob, blob_id(data), data, pending)
     }
 

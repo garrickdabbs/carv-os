@@ -18,7 +18,7 @@
 //! | `binary=<file>` | the program in the initrd | the service's name |
 //! | `memory=<n>[K\|M]` | memory budget in bytes, KiB or MiB | [`DEFAULT_MEMORY_BYTES`] |
 //! | `cpu=<n>us\|ms` | CPU time per 10 ms period | [`DEFAULT_CPU_NS`] |
-//! | `arg=<n>` | the start argument | the run number (1, 2, … across restarts) |
+//! | `arg=<n>` | the start argument (not with `mint`) | the run number (1, 2, … across restarts) |
 //! | `console-server` | serves the console: gets the console endpoint unbadged (slot [`CONSOLE_SLOT`]) | off |
 //! | `console` | a console client: gets the console endpoint, write-only, badged with a number of its own (slot [`CONSOLE_SLOT`]) | off |
 //! | `ports=<base>:<count>` | an IoPort capability (slot [`PORTS_SLOT`]); base in hex with `0x` or decimal | none |
@@ -320,6 +320,15 @@ pub fn parse_config(text: &str) -> Result<Vec<Service<'_>>, ConfigError<'_>> {
                 line,
                 word: "mint",
                 reason: "only a service that serves an endpoint can mint",
+            });
+        }
+        if service.mint && service.arg.is_some() {
+            // A minting service puts the run number in every badge it mints, so a fixed
+            // argument would let a restarted service reissue the badges of its last run.
+            return Err(ConfigError {
+                line,
+                word: "mint",
+                reason: "a mint service needs the run number as its argument, not arg=",
             });
         }
         reserved += service.cpu_ns;
@@ -630,6 +639,10 @@ mod tests {
         assert_eq!(
             reason("a mint"),
             "only a service that serves an endpoint can mint"
+        );
+        assert_eq!(
+            reason("a serves=a mint arg=3"),
+            "a mint service needs the run number as its argument, not arg="
         );
         assert_eq!(reason("a principal=alice"), "bad uid");
         assert_eq!(reason("a storage=1G"), "bad storage size");

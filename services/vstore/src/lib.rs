@@ -18,27 +18,39 @@
 //!   it as a new badged copy of its endpoint (badge [`MINTED`] | run ≪ 32 | counter, never one of
 //!   `svcmgr`'s) and replies with it; it can be passed on like any capability. A derived
 //!   capability keeps the identity of the one it came from. Paths can only lead downwards
-//!   (`.` and `..` are refused), so a subtree capability never reaches outside its directory.
+//!   (`.` and `..` are refused), so a subtree capability never reaches outside its directory,
+//!   and no capability can remove, move or replace its own directory.
+//! - A capability names a directory, not a path: once a commit removes or renames that
+//!   directory (or one above it), every capability minted for it is forgotten, with its open
+//!   transaction, and its badge is refused from then on. Whatever takes the path later is a
+//!   different directory it was never granted.
 //! - Every commit records the principal, budget and program hash of the capability that made
 //!   it: `log` shows who and what changed a path.
 //!
 //! # Transactions
 //!
 //! A change sent outside a transaction is committed at once. [`BEGIN`] opens a transaction for
-//! the capability: changes are kept in `vstore`'s memory (at most [`MAX_STAGED_BYTES`] of file
-//! data) and [`COMMIT`] applies them all in one commit, or none if any fails. Reads always see
-//! the last commit, not changes still staged. Two transactions do not lock each other out: each
-//! commit applies its changes to the newest head, and fails if they no longer apply.
+//! the capability (a writable one): changes are kept in `vstore`'s memory (at most
+//! [`MAX_STAGED_OPS`] changes and [`MAX_STAGED_BYTES`] of paths and data) and [`COMMIT`] applies
+//! them all in one commit, or none if any fails. Reads always see the last commit, not changes
+//! still staged. Two transactions do not lock each other out: each commit applies its changes
+//! to the newest head, in order, and fails if they no longer apply; an [`APPEND`] adds to the
+//! file as it is then, so it never drops what another commit appended meanwhile. When
+//! [`MAX_TRANSACTIONS`] are open, a new one first takes the places of transactions whose
+//! capability no longer exists (a client run that ended, a revoked capability).
 //!
 //! # Storage
 //!
-//! Each commit's newly allocated bytes are charged to its principal; when the identity sets a
-//! storage limit, a change whose file data would take the principal past it fails with
-//! [`Status::OverQuota`]. The charges are recomputed from the retained history whenever the
-//! volume is opened or garbage-collected, so they always mean "bytes the retained history holds
-//! because of this principal". The limit is checked against file data before a commit; the
-//! commit's own metadata (its trees and the commit object) can take a charge a few blocks past
-//! it.
+//! Each commit's newly allocated bytes are charged to its principal. When the identity sets a
+//! storage limit, a commit fails with [`Status::OverQuota`] unless a conservative bound on what
+//! it can allocate (its data rounded up to blocks, a chunk list, a tree for each directory on
+//! its paths, the commit object) fits under the limit, so a charge stays within the limit
+//! (deduplication only makes the real charge smaller; a directory tree larger than a block can
+//! still add a little). The charges are recomputed from the retained history whenever the
+//! volume is opened or garbage-collected: a principal is charged for the bytes its retained
+//! commits brought in. Format v1 records no owner for data, so once GC drops the commit that
+//! brought data in, that data is no one's charge, even while later commits still hold it: a
+//! limit bounds what a principal wrote within the retention window (ADR-0009).
 //!
 //! # Protocol
 //!
@@ -81,7 +93,7 @@ use alloc::vec::Vec;
 use carv_abi::{Message, MessageInfo};
 use carv_vstore_core::format::MAX_MESSAGE;
 use carv_vstore_core::{
-    BlockDevice, CommitMeta, EntryKind, Error, Id, Metadata, Store, Transaction, parse_path,
+    BlockDevice, CommitMeta, EntryKind, Error, Metadata, Store, Transaction, parse_path,
 };
 use svcmgr::identity::Identity;
 
@@ -127,8 +139,10 @@ pub const RIGHT_WRITE: u64 = 1;
 
 /// Bytes of a capability's buffer (one frame).
 pub const BUFFER_BYTES: usize = 4096;
-/// File data one transaction may stage.
+/// Bytes of paths and file data one transaction may stage.
 pub const MAX_STAGED_BYTES: usize = 1 << 20;
+/// Changes one transaction may stage.
+pub const MAX_STAGED_OPS: usize = 1024;
 /// Transactions open at once (across all capabilities).
 pub const MAX_TRANSACTIONS: usize = 8;
 /// Capabilities one run of `vstore` mints: each keeps a slot of its CSpace for good.
@@ -178,8 +192,6 @@ pub enum Status {
     Busy = 16,
     /// The disk failed or the volume is damaged.
     IoError = 17,
-    /// [`APPEND`] to a path an earlier change in the transaction moved or removed (commit first).
-    Conflict = 18,
 }
 
 impl Status {
@@ -203,7 +215,6 @@ impl Status {
             15 => Self::TransactionOpen,
             16 => Self::Busy,
             17 => Self::IoError,
-            18 => Self::Conflict,
             _ => return None,
         })
     }
@@ -420,12 +431,58 @@ pub struct Cap {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Op {
     Write(String, Vec<u8>),
+    Append(String, Vec<u8>),
     Mkdir(String),
     Remove(String),
     Rename(String, String),
 }
 
 impl Op {
+    fn apply<D: BlockDevice>(&self, tx: &mut Transaction<'_, D>) -> carv_vstore_core::Result<()> {
+        match self {
+            Op::Write(p, data) => tx.write_file(p, data),
+            Op::Append(p, data) => tx.append_file(p, data),
+            Op::Mkdir(p) => tx.mkdir(p),
+            Op::Remove(p) => tx.remove(p),
+            Op::Rename(a, b) => tx.rename(a, b),
+        }
+    }
+
+    /// Bytes it keeps in memory while staged: its paths and data.
+    fn staged_bytes(&self) -> usize {
+        match self {
+            Op::Write(p, d) | Op::Append(p, d) => p.len() + d.len(),
+            Op::Mkdir(p) | Op::Remove(p) => p.len(),
+            Op::Rename(a, b) => a.len() + b.len(),
+        }
+    }
+
+    /// The paths whose directory (and everything below) it may take away or replace.
+    fn moved(&self) -> &[String] {
+        match self {
+            Op::Remove(p) => core::slice::from_ref(p),
+            Op::Rename(a, _) => core::slice::from_ref(a),
+            _ => &[],
+        }
+    }
+
+    /// A conservative bound on the bytes it allocates: its data rounded up to blocks, a chunk
+    /// list, one tree for each directory on its paths, and for an append the last chunk it
+    /// rewrites (`tail` bytes at most).
+    fn allocation_bound(&self, tail: u64) -> u64 {
+        let block = carv_vstore_core::BLOCK_SIZE as u64;
+        let trees = |p: &str| p.split('/').filter(|c| !c.is_empty()).count() as u64 + 1;
+        let data = |len: u64| len.div_ceil(block) + 1;
+        let blocks = match self {
+            Op::Write(p, d) => data(d.len() as u64) + trees(p),
+            Op::Append(p, d) => data(tail + d.len() as u64) + trees(p),
+            Op::Mkdir(p) | Op::Remove(p) => trees(p),
+            Op::Rename(a, b) => trees(a) + trees(b),
+        };
+        blocks * block
+    }
+
+    /// Whether it may change what `path` holds.
     fn touches(&self, path: &str) -> bool {
         let related = |p: &str| {
             p == path
@@ -433,19 +490,16 @@ impl Op {
                 || p.strip_prefix(path).is_some_and(|r| r.starts_with('/'))
         };
         match self {
-            Op::Write(p, _) | Op::Mkdir(p) | Op::Remove(p) => related(p),
+            Op::Write(p, _) | Op::Append(p, _) | Op::Mkdir(p) | Op::Remove(p) => related(p),
             Op::Rename(a, b) => related(a) || related(b),
         }
     }
+}
 
-    fn apply<D: BlockDevice>(&self, tx: &mut Transaction<'_, D>) -> carv_vstore_core::Result<()> {
-        match self {
-            Op::Write(p, data) => tx.write_file(p, data),
-            Op::Mkdir(p) => tx.mkdir(p),
-            Op::Remove(p) => tx.remove(p),
-            Op::Rename(a, b) => tx.rename(a, b),
-        }
-    }
+/// Whether `path` is `dir` or lies below it.
+fn at_or_below(path: &[String], dir: &str) -> bool {
+    let dir: Vec<&str> = dir.split('/').filter(|c| !c.is_empty()).collect();
+    path.len() >= dir.len() && path.iter().zip(&dir).all(|(a, b)| a == b)
 }
 
 #[derive(Default)]
@@ -482,15 +536,15 @@ pub struct Vstore<D: BlockDevice> {
     /// Bytes charged per principal.
     charged: BTreeMap<u64, u64>,
     commits_since_gc: u32,
-    /// The last file read whole: head commit, path and bytes, so reading a file in pieces
-    /// reads it from the disk once.
-    read_cache: Option<(Id, String, Vec<u8>)>,
 }
 
 impl<D: BlockDevice> Vstore<D> {
-    /// Serves `store`; `run` (the service's run number, from 1) goes into every minted badge so
-    /// a capability minted by an earlier run is never mistaken for a new one.
-    pub fn new(store: Store<D>, run: u64, now: i64) -> Self {
+    /// Serves `store`; `run` (the service's run number, from 1, never repeated while its
+    /// clients' capabilities live) goes into every minted badge so a capability minted by an
+    /// earlier run is never mistaken for a new one. Collects garbage at `now`, then counts
+    /// every principal's charge; fails if the charges cannot be counted, since serving with
+    /// them at zero would lift every storage limit.
+    pub fn new(store: Store<D>, run: u64, now: i64) -> Result<Self, Error> {
         let mut v = Self {
             store,
             run: run & 0x7fff_ffff,
@@ -499,13 +553,11 @@ impl<D: BlockDevice> Vstore<D> {
             staged: BTreeMap::new(),
             charged: BTreeMap::new(),
             commits_since_gc: 0,
-            read_cache: None,
         };
-        // Errors here only leave old commits in place or charges at zero; requests report
-        // device trouble themselves.
+        // A failed collection only keeps old commits a while longer.
         let _ = v.store.gc(now);
-        let _ = v.recount();
-        v
+        v.recount()?;
+        Ok(v)
     }
 
     /// The volume.
@@ -518,7 +570,8 @@ impl<D: BlockDevice> Vstore<D> {
         self.charged.get(&principal).copied().unwrap_or(0)
     }
 
-    /// Recomputes every principal's charge from the retained history.
+    /// Recomputes every principal's charge from the retained history: the bytes its retained
+    /// commits newly allocated. Only replaced if the whole history could be read.
     fn recount(&mut self) -> carv_vstore_core::Result<()> {
         let mut charged = BTreeMap::new();
         let mut ptr = self.store.head();
@@ -565,7 +618,7 @@ impl<D: BlockDevice> Vstore<D> {
         let Some(cap) = self.cap(badge, ids) else {
             return Outcome::Reply(error(Status::UnknownCapability));
         };
-        match self.dispatch(badge, &cap, request, buffer, now) {
+        match self.dispatch(badge, &cap, ids, request, buffer, now) {
             Ok(outcome) => outcome,
             Err(status) => Outcome::Reply(error(status)),
         }
@@ -575,6 +628,7 @@ impl<D: BlockDevice> Vstore<D> {
         &mut self,
         badge: u64,
         cap: &Cap,
+        ids: &impl Identities,
         request: &Message,
         buffer: &mut [u8; BUFFER_BYTES],
         now: i64,
@@ -605,22 +659,21 @@ impl<D: BlockDevice> Vstore<D> {
             }
             READ => {
                 let path = resolve(cap, text(buffer, 0, w(0)?)?)?;
-                let offset = w(1)?;
-                let (count, size) = self.read(&path, offset, buffer)?;
-                ok(&[count as u64, size])
+                let (data, size) = self.store.read_range(&path, w(1)?, BUFFER_BYTES)?;
+                buffer[..data.len()].copy_from_slice(&data);
+                ok(&[data.len() as u64, size])
             }
             WRITE => {
                 let path_len = w(0)?;
                 let data_len = w(1)?;
-                let mode = w(2)?;
-                let path = resolve(cap, text(buffer, 0, path_len)?)?;
+                let path = resolve_below(cap, text(buffer, 0, path_len)?)?;
                 let data = bytes(buffer, path_len, data_len)?.to_vec();
-                let append = match mode {
-                    REPLACE => false,
-                    APPEND => true,
+                let op = match w(2)? {
+                    REPLACE => Op::Write(path, data),
+                    APPEND => Op::Append(path, data),
                     _ => return Err(Status::BadRequest),
                 };
-                self.change(badge, cap, now, ChangeOp::Write(path, data, append))?;
+                self.change(badge, cap, now, op)?;
                 ok(&[])
             }
             MKDIR | REMOVE => {
@@ -630,14 +683,14 @@ impl<D: BlockDevice> Vstore<D> {
                 } else {
                     Op::Remove(path)
                 };
-                self.change(badge, cap, now, ChangeOp::Plain(op))?;
+                self.change(badge, cap, now, op)?;
                 ok(&[])
             }
             RENAME => {
                 let (a, b) = (w(0)?, w(1)?);
                 let from = resolve_below(cap, text(buffer, 0, a)?)?;
                 let to = resolve_below(cap, text(buffer, a, b)?)?;
-                self.change(badge, cap, now, ChangeOp::Plain(Op::Rename(from, to)))?;
+                self.change(badge, cap, now, Op::Rename(from, to))?;
                 ok(&[])
             }
             LIST => {
@@ -662,8 +715,24 @@ impl<D: BlockDevice> Vstore<D> {
                 ok(&[count, entries.len() as u64])
             }
             BEGIN => {
+                if !cap.writable {
+                    return Err(Status::ReadOnly);
+                }
                 if self.staged.contains_key(&badge) {
                     return Err(Status::TransactionOpen);
+                }
+                if self.staged.len() >= MAX_TRANSACTIONS {
+                    // Transactions of capabilities that no longer exist (a client run that
+                    // ended, a capability revoked by a rename) can never be committed.
+                    let dead: Vec<u64> = self
+                        .staged
+                        .keys()
+                        .copied()
+                        .filter(|b| self.cap(*b, ids).is_none())
+                        .collect();
+                    for b in dead {
+                        self.staged.remove(&b);
+                    }
                 }
                 if self.staged.len() >= MAX_TRANSACTIONS {
                     return Err(Status::Busy);
@@ -672,6 +741,9 @@ impl<D: BlockDevice> Vstore<D> {
                 ok(&[])
             }
             COMMIT => {
+                if !cap.writable {
+                    return Err(Status::ReadOnly);
+                }
                 let msg = text(buffer, 0, w(0)?)?;
                 if msg.len() > MAX_MESSAGE {
                     return Err(Status::TooLarge);
@@ -752,88 +824,19 @@ impl<D: BlockDevice> Vstore<D> {
         }
     }
 
-    /// Copies up to a buffer of `path` from `offset` into `buffer`; returns the count and the
-    /// file's size.
-    fn read(
-        &mut self,
-        path: &str,
-        offset: u64,
-        buffer: &mut [u8; BUFFER_BYTES],
-    ) -> Result<(usize, u64), Status> {
-        let head = self.store.head().id;
-        let cached = matches!(&self.read_cache, Some((h, p, _)) if *h == head && p == path);
-        if !cached {
-            self.read_cache = None;
-            let data = self.store.read_file(path)?;
-            self.read_cache = Some((head, String::from(path), data));
-        }
-        let data = &self.read_cache.as_ref().expect("filled above").2;
-        let start = usize::try_from(offset)
-            .unwrap_or(usize::MAX)
-            .min(data.len());
-        let count = (data.len() - start).min(BUFFER_BYTES);
-        buffer[..count].copy_from_slice(&data[start..start + count]);
-        Ok((count, data.len() as u64))
-    }
-
     /// Stages a change in the capability's transaction, or commits it at once if none is open.
-    fn change(&mut self, badge: u64, cap: &Cap, now: i64, op: ChangeOp) -> Result<(), Status> {
+    fn change(&mut self, badge: u64, cap: &Cap, now: i64, op: Op) -> Result<(), Status> {
         if !cap.writable {
             return Err(Status::ReadOnly);
         }
-        match self.staged.remove(&badge) {
-            Some(mut staged) => {
-                let result = self.stage(&mut staged, op);
-                self.staged.insert(badge, staged);
-                result
-            }
+        match self.staged.get_mut(&badge) {
+            Some(staged) => stage(staged, op),
             None => {
                 let mut staged = Staged::default();
-                self.stage(&mut staged, op)?;
+                stage(&mut staged, op)?;
                 self.commit(cap, &staged, String::new(), now).map(|_| ())
             }
         }
-    }
-
-    fn stage(&mut self, staged: &mut Staged, op: ChangeOp) -> Result<(), Status> {
-        let op = match op {
-            ChangeOp::Plain(op) => op,
-            ChangeOp::Write(path, data, false) => Op::Write(path, data),
-            ChangeOp::Write(path, data, true) => {
-                // Extend the file as the transaction left it: the last change if that wrote
-                // this file, else the last commit if nothing staged touched the path.
-                if let Some(Op::Write(p, staged_data)) = staged.ops.last_mut()
-                    && *p == path
-                {
-                    if staged.bytes + data.len() > MAX_STAGED_BYTES {
-                        return Err(Status::TooLarge);
-                    }
-                    staged_data.extend_from_slice(&data);
-                    staged.bytes += data.len();
-                    return Ok(());
-                }
-                if staged.ops.iter().any(|o| o.touches(&path)) {
-                    return Err(Status::Conflict);
-                }
-                let mut base = match self.store.read_file(&path) {
-                    Ok(b) => b,
-                    Err(Error::NotFound) => Vec::new(),
-                    Err(e) => return Err(e.into()),
-                };
-                base.extend_from_slice(&data);
-                Op::Write(path, base)
-            }
-        };
-        let add = match &op {
-            Op::Write(_, d) => d.len(),
-            _ => 0,
-        };
-        if staged.bytes + add > MAX_STAGED_BYTES {
-            return Err(Status::TooLarge);
-        }
-        staged.bytes += add;
-        staged.ops.push(op);
-        Ok(())
     }
 
     /// Applies `staged` as one commit made by `cap`; returns the bytes it newly allocated.
@@ -845,13 +848,24 @@ impl<D: BlockDevice> Vstore<D> {
         now: i64,
     ) -> Result<u64, Status> {
         let id = cap.identity;
-        if id.storage_bytes != 0
-            && self
-                .charged(id.principal)
-                .saturating_add(staged.bytes as u64)
-                > id.storage_bytes
-        {
-            return Err(Status::OverQuota);
+        if id.storage_bytes != 0 {
+            // The commit object and the root tree, then each change's bound.
+            let block = carv_vstore_core::BLOCK_SIZE as u64;
+            let chunk = carv_vstore_core::format::CHUNK_SIZE as u64;
+            let mut bound = 2 * block;
+            for (i, op) in staged.ops.iter().enumerate() {
+                // An append rewrites the file's last chunk: as large as the file now is, or a
+                // whole chunk if an earlier change in the transaction may have grown it.
+                let tail = match op {
+                    Op::Append(p, _) if staged.ops[..i].iter().any(|o| o.touches(p)) => chunk,
+                    Op::Append(p, _) => self.store.stat(p).map_or(0, |m| m.size.min(chunk)),
+                    _ => 0,
+                };
+                bound = bound.saturating_add(op.allocation_bound(tail));
+            }
+            if self.charged(id.principal).saturating_add(bound) > id.storage_bytes {
+                return Err(Status::OverQuota);
+            }
         }
         let meta = CommitMeta {
             principal: id.principal,
@@ -867,6 +881,7 @@ impl<D: BlockDevice> Vstore<D> {
         result?;
         let new_bytes = self.store.head_commit().new_bytes;
         *self.charged.entry(id.principal).or_insert(0) += new_bytes;
+        self.revoke_moved(staged);
         self.commits_since_gc += 1;
         if self.commits_since_gc >= GC_EVERY {
             self.commits_since_gc = 0;
@@ -875,6 +890,27 @@ impl<D: BlockDevice> Vstore<D> {
             }
         }
         Ok(new_bytes)
+    }
+
+    /// Forgets every minted capability whose directory a committed change removed or moved
+    /// away (or that lies below one), with its open transaction: a capability names a
+    /// directory, and whatever later takes that path is another directory it was never
+    /// granted. Their badges are refused from then on.
+    fn revoke_moved(&mut self, staged: &Staged) {
+        let moved: Vec<&String> = staged.ops.iter().flat_map(Op::moved).collect();
+        if moved.is_empty() {
+            return;
+        }
+        let gone: Vec<u64> = self
+            .minted
+            .iter()
+            .filter(|(_, c)| moved.iter().any(|p| at_or_below(&c.root, p)))
+            .map(|(b, _)| *b)
+            .collect();
+        for b in gone {
+            self.minted.remove(&b);
+            self.staged.remove(&b);
+        }
     }
 
     fn apply(
@@ -891,11 +927,16 @@ impl<D: BlockDevice> Vstore<D> {
     }
 }
 
-/// A change as a request asks for it, before staging.
-enum ChangeOp {
-    Plain(Op),
-    /// Path, data, append.
-    Write(String, Vec<u8>, bool),
+/// Adds `op` to a transaction, within [`MAX_STAGED_BYTES`] of paths and data and
+/// [`MAX_STAGED_OPS`] changes.
+fn stage(staged: &mut Staged, op: Op) -> Result<(), Status> {
+    let bytes = staged.bytes + op.staged_bytes();
+    if bytes > MAX_STAGED_BYTES || staged.ops.len() >= MAX_STAGED_OPS {
+        return Err(Status::TooLarge);
+    }
+    staged.bytes = bytes;
+    staged.ops.push(op);
+    Ok(())
 }
 
 /// `len` bytes of the buffer from `at`.

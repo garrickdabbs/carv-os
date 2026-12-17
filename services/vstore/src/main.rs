@@ -46,6 +46,9 @@ mod service {
     /// and the BLAKE3 hasher need more than 16 KiB.
     const EXTRA_STACK_PAGES: u64 = 60;
 
+    /// Blocks at each end of the disk that must be zero before it is formatted (1 MiB).
+    const BLANK_CHECK_BLOCKS: u64 = 256;
+
     /// Opens (or, on a blank disk, formats) the volume, reports ready and serves `vstore`.
     pub fn main() {
         let run = runtime::start_arg();
@@ -68,7 +71,10 @@ mod service {
                 return;
             }
         };
-        let now = clock();
+        let Some(now) = clock() else {
+            println!("vstore: timed cannot tell the time; not starting without it");
+            return;
+        };
         let store = match Store::open(dev) {
             Ok(s) => s,
             Err(Error::NotAVolume) => match format_blank(now, run) {
@@ -81,7 +87,13 @@ mod service {
             }
         };
         let blocks = store.superblock().total_blocks;
-        let mut v = Vstore::new(store, run, now);
+        let mut v = match Vstore::new(store, run, now) {
+            Ok(v) => v,
+            Err(e) => {
+                println!("vstore: cannot count what principals stored: {e:?}");
+                return;
+            }
+        };
         println!(
             "vstore: volume up (run {run}): {} of {blocks} blocks free{}",
             v.store().free_blocks(),
@@ -108,8 +120,12 @@ mod service {
         println!("vstore: endpoint failed: {e:?}");
     }
 
-    /// Formats the disk if it is blank (both superblock slots all zero); anything else that is
-    /// not a volume is left alone.
+    /// Formats the disk if it is blank; anything else that is not a volume is left alone.
+    ///
+    /// "Blank" means the first and the last [`BLANK_CHECK_BLOCKS`] blocks are all zero , and so are both superblock slots: every partition table (MBR, GPT and its backup
+    /// at the end) and the headers of the common filesystems and volume formats (ext, FAT,
+    /// NTFS, XFS, btrfs, ISO 9660, LVM, LUKS) live there, so a disk that holds one is never
+    /// formatted. Reading every block would take minutes on a large disk.
     fn format_blank(now: i64, run: u64) -> Option<Store<Disk>> {
         let mut dev = match Disk::attach() {
             Ok(d) => d,
@@ -119,7 +135,11 @@ mod service {
             }
         };
         let mut block: Block = [0; carv_vstore_core::BLOCK_SIZE];
-        for at in [0, 256] {
+        let n = dev.block_count();
+        // Through the second superblock slot as well.
+        let head = 0..n.min(BLANK_CHECK_BLOCKS.max(carv_vstore_core::format::SUPERBLOCK_B + 1));
+        let tail = n.saturating_sub(BLANK_CHECK_BLOCKS).max(head.end)..n;
+        for at in head.chain(tail) {
             if dev.read(at, &mut block).is_err() || block.iter().any(|&b| b != 0) {
                 println!("vstore: the disk holds something that is not a volume; leaving it");
                 return None;
@@ -146,13 +166,12 @@ mod service {
         }
     }
 
-    /// Unix seconds from `timed`; 0 if it cannot be asked.
-    fn clock() -> i64 {
+    /// Unix seconds from `timed`, or `None` if it cannot be asked: commits are never stamped
+    /// with a made-up time, because retention and `LOG` order by it.
+    fn clock() -> Option<i64> {
         let mut m = timed::request();
-        if sys::call(TIME, &mut m).is_err() {
-            return 0;
-        }
-        timed::decode_reply(&m).unwrap_or(0)
+        sys::call(TIME, &mut m).ok()?;
+        timed::decode_reply(&m).ok()
     }
 
     /// The disk, through `blkd`: one 4 KiB block per request through its buffer.
@@ -165,19 +184,41 @@ mod service {
     impl Disk {
         fn attach() -> Result<Self, blkd::Status> {
             let info = blkd::Info::decode(&blk_call(blkd::Request::Info)?)?;
+            Self::map_buffer()?;
+            Ok(Self {
+                blocks: info.capacity / SECTORS_PER_BLOCK,
+            })
+        }
+
+        /// Attaches to `blkd` and maps the buffer it returns, in place of any buffer mapped
+        /// before (attaching again, or after `blkd` took the buffer back).
+        fn map_buffer() -> Result<(), blkd::Status> {
             let attached = blk_call(blkd::Request::Attach)?;
             if attached.info.caps() != 1 {
                 return Err(blkd::Status::BadRequest);
             }
-            match sys::frame_map(attached.caps[0], BLK_BUFFER_VA, map::WRITE, Space::Own) {
-                Ok(()) => {}
-                // Attaching again (formatting a blank disk) returns the frame already mapped.
-                Err(e) if e.kind() == Some(carv_rt::carv_abi::Error::InvalidOperation) => {}
-                Err(_) => return Err(blkd::Status::NoBuffer),
+            // Nothing is mapped there the first time, so the error is expected then.
+            let _ = sys::unmap_page(init::ADDRESS_SPACE, BLK_BUFFER_VA);
+            sys::frame_map(attached.caps[0], BLK_BUFFER_VA, map::WRITE, Space::Own)
+                .map_err(|_| blkd::Status::NoBuffer)
+        }
+
+        /// Sends `request`, with `data` in the buffer first if given. If `blkd` has taken the
+        /// buffer back (`NotAttached`), attaches again and retries once.
+        fn transfer(request: blkd::Request, data: Option<&Block>) -> Result<(), DeviceError> {
+            for retry in [false, true] {
+                if let Some(d) = data {
+                    Self::buffer().copy_from_slice(d);
+                }
+                match blk_call(request) {
+                    Ok(_) => return Ok(()),
+                    Err(blkd::Status::NotAttached) if !retry => {
+                        Self::map_buffer().map_err(|_| DeviceError::Io)?;
+                    }
+                    Err(_) => return Err(DeviceError::Io),
+                }
             }
-            Ok(Self {
-                blocks: info.capacity / SECTORS_PER_BLOCK,
-            })
+            Err(DeviceError::Io)
         }
 
         fn buffer() -> &'static mut [u8; carv_vstore_core::BLOCK_SIZE] {
@@ -203,11 +244,13 @@ mod service {
             if index >= self.blocks {
                 return Err(DeviceError::OutOfRange);
             }
-            blk_call(blkd::Request::Read {
-                sector: index * SECTORS_PER_BLOCK,
-                count: SECTORS_PER_BLOCK,
-            })
-            .map_err(|_| DeviceError::Io)?;
+            Self::transfer(
+                blkd::Request::Read {
+                    sector: index * SECTORS_PER_BLOCK,
+                    count: SECTORS_PER_BLOCK,
+                },
+                None,
+            )?;
             buf.copy_from_slice(Self::buffer());
             Ok(())
         }
@@ -216,19 +259,17 @@ mod service {
             if index >= self.blocks {
                 return Err(DeviceError::OutOfRange);
             }
-            Self::buffer().copy_from_slice(buf);
-            blk_call(blkd::Request::Write {
-                sector: index * SECTORS_PER_BLOCK,
-                count: SECTORS_PER_BLOCK,
-            })
-            .map(|_| ())
-            .map_err(|_| DeviceError::Io)
+            Self::transfer(
+                blkd::Request::Write {
+                    sector: index * SECTORS_PER_BLOCK,
+                    count: SECTORS_PER_BLOCK,
+                },
+                Some(buf),
+            )
         }
 
         fn flush(&mut self) -> Result<(), DeviceError> {
-            blk_call(blkd::Request::Flush)
-                .map(|_| ())
-                .map_err(|_| DeviceError::Io)
+            Self::transfer(blkd::Request::Flush, None)
         }
     }
 
@@ -322,7 +363,11 @@ mod service {
                 }
             }
             let now = if needs_time(request.label) {
-                clock()
+                match clock() {
+                    Some(t) => t,
+                    // Refused before anything is staged or committed.
+                    None => return vstore::error(Status::IoError),
+                }
             } else {
                 0
             };

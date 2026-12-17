@@ -33,14 +33,31 @@ recorded). Three things in ABI v1 shape how that can be built without changing t
   access and the identity of its run. `DERIVE` narrows it to a subdirectory and/or read-only; a
   derived capability keeps the identity it came from. Paths are parsed by `carv-vstore-core`,
   which refuses `.` and `..`, so no path leaves a capability's directory; removing, renaming or
-  replacing the directory itself is refused too.
-- **Transactions** are staged in the service (at most 1 MiB of file data each, 8 open at once)
-  and applied to the newest head as one commit at `COMMIT`; a change outside a transaction commits
-  at once. Reads see the last commit.
-- **Storage** is charged per principal: each commit's `new_bytes` after it lands, checked
-  against the identity's limit (file data) before it does. Charges are recomputed from the
-  retained history whenever the volume is opened or collected, so nothing is persisted beside
-  the format.
+  replacing the directory itself is refused too. **Revocation:** once a commit removes a
+  directory or renames it away, every minted capability whose directory was at or below it
+  is forgotten (with its staged transaction), so its badge is refused from then on rather than
+  silently following whatever later takes that path.
+- **Transactions** are staged in the service (at most 1 MiB of paths and data and 1024 changes
+  each, 8 open at once; a transaction whose capability was revoked gives its place up) and
+  applied to the newest head as one commit at `COMMIT`; a change outside a transaction commits
+  at once. Only a writable capability may begin or commit one. Reads see the last commit and
+  read only the chunks a range covers. An append is staged as data and applied to the file as
+  it is at commit, so a concurrent append that committed first is kept.
+- **Storage** is charged per principal: each commit's `new_bytes` after it lands. Before it
+  lands, a conservative bound on what it can allocate (its data in blocks, a chunk list and one
+  tree per directory on each path, the rewritten last chunk of an append, the commit and root)
+  must fit under the identity's limit, so no commit overshoots it. Charges are recomputed from
+  the retained history whenever the volume is opened or collected, so nothing is persisted
+  beside the format; if that recount fails, `vstore` does not start. Format v1 records no
+  owner for a block, so once collection drops the commit that brought data in, that data is no
+  longer anyone's charge; attributing it to the principal of a later commit would charge one
+  user for another's data. The limit therefore bounds what a principal writes within the
+  retention window, not everything it ever stored; exact ownership needs a format v2 change.
+- **Startup and the disk.** `vstore` formats the disk only when its first and last MiB (and
+  both superblock slots) are all zero, where every partition table and common filesystem
+  header lives. It refuses to start, or to commit, without the time from `timed`, rather than
+  stamping commits with 0. If `blkd` takes its buffer back, it attaches again and retries
+  once.
 
 ## Alternatives considered
 
@@ -58,7 +75,11 @@ recorded). Three things in ABI v1 shape how that can be built without changing t
 - No kernel or `docs/abi.md` change; `svcmgr`, `carv-rt` and `vstore` carry the convention.
 - Every minted capability keeps a slot of `vstore`'s CSpace for good (point 3), so one run mints
   at most 768; minting the same directory, rights and identity again reuses the copy. A
-  capability-delete method would lift this (a future ABI ADR).
+  capability a client sends anyway also keeps the slot it lands in. A capability-delete method
+  (and a way to refuse incoming capabilities) would lift this (a future ABI ADR).
+- In ABI v1, `DESTROY` on an endpoint needs only `WRITE`, so any holder of a directory
+  capability could destroy `vstore`'s endpoint, as any client of any service can today. This
+  predates `vstore`; fixing it is a kernel and ABI change of its own.
 - Minted capabilities do not survive a `vstore` restart (the table of what they name lives in
   its memory); their badges are then refused, never mistaken for new ones. `svcmgr`-granted
   capabilities keep working across restarts.

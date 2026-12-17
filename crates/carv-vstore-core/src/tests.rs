@@ -949,3 +949,57 @@ fn depth_check_reads_shared_subtrees_once() {
     tx.commit(&meta("moved")).unwrap();
     assert_eq!(store.stat("e/s/a/b/a").unwrap().kind, EntryKind::Dir);
 }
+
+/// P5.5: appending gives the same file, layout and IDs included, as writing the whole contents
+/// at once, across the blob/chunk-list boundary and chunk boundaries; ranges read only what
+/// they cover.
+#[test]
+fn appends_match_whole_writes_and_ranges_read_slices() {
+    let mut s = fresh(4096);
+    let data: Vec<u8> = (0..(3 * CHUNK_SIZE + 123))
+        .map(|i| (i * 7 % 251) as u8)
+        .collect();
+    let cuts = [
+        0,
+        10,
+        CHUNK_SIZE - 5,
+        CHUNK_SIZE,
+        CHUNK_SIZE + 1,
+        2 * CHUNK_SIZE + 9,
+        data.len(),
+    ];
+    let mut tx = s.begin(T0 + 1).unwrap();
+    for w in cuts.windows(2) {
+        tx.append_file("a", &data[w[0]..w[1]]).unwrap();
+    }
+    tx.write_file("b", &data).unwrap();
+    assert_eq!(tx.read_file("a").unwrap(), data, "seen by the transaction");
+    tx.commit(&meta("append")).unwrap();
+    let (a, b) = (
+        s.entry("a").unwrap().unwrap(),
+        s.entry("b").unwrap().unwrap(),
+    );
+    assert_eq!(a.pointer.id, b.pointer.id);
+    assert_eq!((a.size, a.pointer.kind), (b.size, b.pointer.kind));
+    for (offset, len) in [
+        (0, 10),
+        (CHUNK_SIZE as u64 - 3, 6),
+        (5, 3 * CHUNK_SIZE),
+        (data.len() as u64 - 1, 9),
+        (data.len() as u64 + 5, 4),
+    ] {
+        let (got, size) = s.read_range("a", offset, len).unwrap();
+        assert_eq!(size, data.len() as u64);
+        let start = (offset as usize).min(data.len());
+        let end = (start + len).min(data.len());
+        assert_eq!(got, &data[start..end], "offset {offset} len {len}");
+    }
+    let mut tx = s.begin(T0 + 2).unwrap();
+    tx.append_file("new", b"x").unwrap();
+    tx.mkdir("d").unwrap();
+    assert_eq!(tx.append_file("d", b"x"), Err(Error::IsADirectory));
+    assert_eq!(tx.append_file("missing/f", b"x"), Err(Error::NotFound));
+    tx.commit(&meta("more")).unwrap();
+    assert_eq!(s.read_file("new").unwrap(), b"x");
+    assert_eq!(s.read_range("d", 0, 1), Err(Error::IsADirectory));
+}
