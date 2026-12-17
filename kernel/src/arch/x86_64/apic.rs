@@ -190,32 +190,55 @@ fn calibrate_hpet(clock: &Hpet) -> u32 {
         let pre = clock.now();
         write(REG_TIMER_INITIAL, u32::MAX);
         let start = clock.now();
-        if clock.elapsed_fs(pre, start) > HPET_READ_SLACK_FS {
-            write(REG_TIMER_INITIAL, 0);
-            continue;
-        }
         clock.busy_wait_ms(CALIBRATION_MS);
         let before = clock.now();
         let counted = u64::from(u32::MAX - read(REG_TIMER_CURRENT));
         let after = clock.now();
         write(REG_TIMER_INITIAL, 0);
-        if clock.elapsed_fs(before, after) > HPET_READ_SLACK_FS {
-            continue;
+        let sample = HpetSample {
+            counted,
+            start_gap_fs: clock.elapsed_fs(pre, start),
+            run_fs: clock.elapsed_fs(start, before),
+            end_gap_fs: clock.elapsed_fs(before, after),
+        };
+        if let Some(ticks_per_ms) = sample.ticks_per_ms() {
+            assert!(
+                ticks_per_ms > 0,
+                "APIC timer did not count during calibration"
+            );
+            return ticks_per_ms;
         }
-        let elapsed_fs = clock.elapsed_fs(start, before);
-        if elapsed_fs == 0 {
-            continue;
-        }
-        let ticks_per_ms =
-            u128::from(counted) * u128::from(Hpet::FS_PER_MS) / u128::from(elapsed_fs);
-        let ticks_per_ms = u32::try_from(ticks_per_ms).unwrap_or(u32::MAX);
-        assert!(
-            ticks_per_ms > 0,
-            "APIC timer did not count during calibration"
-        );
-        return ticks_per_ms;
     }
     panic!("no clean HPET calibration sample in {HPET_ROUNDS} tries");
+}
+
+/// One HPET calibration measurement: APIC ticks counted and the HPET times around it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HpetSample {
+    /// APIC timer ticks counted between the start write and the end read.
+    pub counted: u64,
+    /// HPET femtoseconds across the write that started the APIC count.
+    pub start_gap_fs: u64,
+    /// HPET femtoseconds from just after the start write to just before the end read.
+    pub run_fs: u64,
+    /// HPET femtoseconds across the read that ended the APIC count.
+    pub end_gap_fs: u64,
+}
+
+impl HpetSample {
+    /// APIC ticks per millisecond, divided by the time that actually passed (`run_fs`), not
+    /// the time asked for. `None` when either endpoint gap is over [`HPET_READ_SLACK_FS`] (the
+    /// CPU was away and the count cannot be placed in time) or no time passed.
+    pub(crate) fn ticks_per_ms(self) -> Option<u32> {
+        if self.start_gap_fs > HPET_READ_SLACK_FS
+            || self.end_gap_fs > HPET_READ_SLACK_FS
+            || self.run_fs == 0
+        {
+            return None;
+        }
+        let rate = u128::from(self.counted) * u128::from(Hpet::FS_PER_MS) / u128::from(self.run_fs);
+        Some(u32::try_from(rate).unwrap_or(u32::MAX))
+    }
 }
 
 /// Returns the HPET and PIT calibration measurements captured during [`init`].

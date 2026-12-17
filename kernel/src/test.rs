@@ -489,6 +489,67 @@ fn lapic_tick_count_rule_rejects_dead_and_fast_timers() {
 }
 
 #[test_case]
+fn lapic_hpet_sample_divides_by_real_time_and_rejects_late_reads() {
+    use crate::arch::x86_64::apic::HpetSample;
+    const MS: u64 = 1_000_000_000_000; // femtoseconds
+    const US: u64 = MS / 1000;
+    let on_time = HpetSample {
+        counted: 625_000,
+        start_gap_fs: US,
+        run_fs: 10 * MS,
+        end_gap_fs: US,
+    };
+    assert_eq!(on_time.ticks_per_ms(), Some(62_500));
+    // The 10 ms wait overshot to 20 ms and twice the ticks were counted: the rate holds.
+    let stretched = HpetSample {
+        counted: 1_250_000,
+        run_fs: 20 * MS,
+        ..on_time
+    };
+    assert_eq!(
+        stretched.ticks_per_ms(),
+        Some(62_500),
+        "a stretched wait is divided by the time that passed"
+    );
+    assert_eq!(
+        HpetSample {
+            start_gap_fs: 50 * US,
+            end_gap_fs: 50 * US,
+            ..on_time
+        }
+        .ticks_per_ms(),
+        Some(62_500),
+        "50 us gaps are still clean"
+    );
+    assert_eq!(
+        HpetSample {
+            start_gap_fs: 50 * US + 1,
+            ..on_time
+        }
+        .ticks_per_ms(),
+        None,
+        "a late start write is rejected"
+    );
+    assert_eq!(
+        HpetSample {
+            end_gap_fs: 50 * US + 1,
+            ..on_time
+        }
+        .ticks_per_ms(),
+        None,
+        "a late end read is rejected"
+    );
+    assert_eq!(
+        HpetSample {
+            run_fs: 0,
+            ..on_time
+        }
+        .ticks_per_ms(),
+        None
+    );
+}
+
+#[test_case]
 fn lapic_hpet_calibration_matches_pit() {
     use crate::arch::x86_64::apic;
     let (hpet, pit) = apic::calibration_ticks_per_ms();
