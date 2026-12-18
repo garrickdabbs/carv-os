@@ -245,6 +245,23 @@ impl From<Error> for Status {
     }
 }
 
+/// The names at the top of the volume for the startup line (`home, system`): sorted, at most
+/// eight, then `…`; `nothing` for an empty volume.
+pub fn describe_top(mut names: Vec<String>) -> String {
+    const SHOWN: usize = 8;
+    if names.is_empty() {
+        return String::from("nothing");
+    }
+    names.sort();
+    let more = names.len() > SHOWN;
+    names.truncate(SHOWN);
+    let mut text = names.join(", ");
+    if more {
+        text.push_str(", …");
+    }
+    text
+}
+
 /// A message with `label` and `words`.
 pub fn message(label: u64, words: &[u64]) -> Message {
     let mut m = Message {

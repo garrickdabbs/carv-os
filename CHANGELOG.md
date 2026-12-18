@@ -29,6 +29,16 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P5.6: `cargo xtask mkfs [--out PATH] [--size MIB] [--force]` (#89) formats a vstore volume
+  in a host file with `carv-vstore-core` built for std (its new `std` feature adds
+  `FileDevice`): mkfs, then one system commit creating `/system` and `/home`. It refuses to
+  replace an existing file without `--force`. `image` (and every QEMU launch) now creates a
+  missing `target/data.img` this way instead of blank, and leaves an existing one alone.
+  `vstore` joins the default `svcmgr.conf` (CPU 500 µs, so the services still add up to 5 ms)
+  and logs what `/` holds when it comes up; the `uefi` smoke scenario checks that it mounts the
+  volume (`/ holds home, system`) rather than formatting the disk. Every smoke scenario now
+  boots on a disk of its own in `target/smoke/` (a fresh volume, or blank for the rebooting
+  ones), never the developer's `target/data.img`. 3 new xtask tests and a `FileDevice` test.
 - P5.5: the `vstore` service (#88, ADR-0009). `services/vstore` keeps a format-v1 volume on the
   disk `blkd` serves (formatting a blank disk) and serves directory capabilities: badged copies
   of its endpoint, each naming a directory, whose paths only lead downwards. `DERIVE` mints a
