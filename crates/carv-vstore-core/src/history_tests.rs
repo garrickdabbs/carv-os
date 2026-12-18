@@ -167,6 +167,33 @@ fn log_lists_only_the_commits_that_changed_a_path() {
         assert_eq!(e.meta, Some(s.stat_at("/", &e.commit.id).unwrap()));
     }
     assert_eq!(root.last().unwrap().info.message, "mkfs");
+    // Pages skip without keeping what they skip and agree with the whole log, up to and
+    // past its oldest entry.
+    for skip in 0..=root.len() + 1 {
+        for limit in 1..=3 {
+            let page = s.log_page("/", skip, limit, None).unwrap();
+            let want: Vec<_> = root.iter().skip(skip).take(limit).cloned().collect();
+            assert_eq!(page, want, "skip {skip}, limit {limit}");
+        }
+    }
+    // With a floor, only changes after it: none at or before c2's time, and c2 itself is the
+    // state compared against.
+    let t2 = s.commit(&c2).unwrap().1.time;
+    let since: Vec<Id> = s
+        .log_page("etc/motd", 0, usize::MAX, Some(t2))
+        .unwrap()
+        .iter()
+        .map(|e| e.commit.id)
+        .collect();
+    assert_eq!(since, [c4.id, c3]);
+    let page = s.log_page("etc/motd", 1, 5, Some(t2)).unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].commit.id, c3);
+    assert!(
+        s.log_page("etc/motd", 0, 5, Some(T0 + 1_000_000))
+            .unwrap()
+            .is_empty()
+    );
     // A path that never existed has no history; a bad path is an error.
     assert!(s.log("nope", usize::MAX).unwrap().is_empty());
     assert_eq!(s.log("a/../b", 1), Err(Error::InvalidName));

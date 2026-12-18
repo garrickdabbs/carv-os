@@ -51,6 +51,10 @@ pub enum Error {
     TooManySnapshots,
     /// An earlier superblock write failed, so the on-disk state is unknown: reopen the volume.
     Poisoned,
+    /// The commit would allocate more than the limit given to
+    /// [`Transaction::commit_within`](crate::Transaction::commit_within); nothing was
+    /// published.
+    OverLimit,
 }
 
 impl From<DeviceError> for Error {
@@ -81,6 +85,7 @@ impl fmt::Display for Error {
             Error::NoSpace => f.write_str("no space"),
             Error::TooManySnapshots => f.write_str("too many snapshots"),
             Error::Poisoned => f.write_str("store poisoned by a failed commit; reopen it"),
+            Error::OverLimit => f.write_str("commit larger than its limit"),
         }
     }
 }

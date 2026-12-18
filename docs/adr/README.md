@@ -18,3 +18,4 @@ Format (Michael Nygard's): **Context** — what forces the decision; **Decision*
 | [0006](0006-abi-v1-addendum-pci-devices-dma-and-shared-frames.md) | ABI v1 addendum: PCI device capabilities (object type 12), DMA memory, shared frames and unmapping (invoke methods 18–25) | Proposed |
 | [0007](0007-vstore-on-disk-format-v1.md) | vstore on-disk format, version 1 (P5.1) | Accepted |
 | [0008](0008-vstore-v1-gc-and-allocation-rules.md) | vstore v1 writer rules for GC, snapshots and space (P5.4) | Proposed |
+| [0009](0009-vstore-service-capabilities-and-provenance.md) | vstore service: directory capabilities, provenance from `svcmgr`'s identity table, storage charges (P5.5) | Proposed |

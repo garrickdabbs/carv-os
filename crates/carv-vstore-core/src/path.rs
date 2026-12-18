@@ -11,8 +11,8 @@ use alloc::vec::Vec;
 use crate::device::BlockDevice;
 use crate::error::{Error, Result};
 use crate::format::{
-    ChunkList, Entry, EntryKind, Id, Kind, MAX_PATH_DEPTH, MAX_PAYLOAD, Pointer, Tree,
-    file_pointer_shape, valid_name,
+    CHUNK_SIZE, ChunkList, Entry, EntryKind, Id, Kind, MAX_FILE_SIZE, MAX_PATH_DEPTH, MAX_PAYLOAD,
+    Pointer, Tree, file_pointer_shape, valid_name,
 };
 use crate::store::{DirEntry, Metadata, Store, Transaction};
 
@@ -302,6 +302,77 @@ impl<D: BlockDevice> Transaction<'_, D> {
         let dir = descend(self.store, &mut self.root, parent)?;
         dir.insert(name, Child::Clean(entry), time);
         Ok(())
+    }
+
+    /// Adds `data` to the end of the file at `path` (created, like [`write_file`](Self::write_file),
+    /// if it does not exist). Only the last chunk is read and rewritten, so the file's layout is
+    /// the one writing the whole contents at once would give, without holding the file in memory.
+    pub fn append_file(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        let comps = parse(path)?;
+        let (parent, name) = split_last(&comps).map_err(|_| Error::IsADirectory)?;
+        let existing = match resolve(self.store, &self.root, &comps) {
+            Ok(Found::Open(_)) => return Err(Error::IsADirectory),
+            Ok(Found::Clean(e)) if e.kind == EntryKind::Dir => return Err(Error::IsADirectory),
+            Ok(Found::Clean(e)) => e,
+            Err(Error::NotFound) => return self.write_file(path, data),
+            Err(e) => return Err(e),
+        };
+        let size = existing
+            .size
+            .checked_add(data.len() as u64)
+            .filter(|s| *s <= MAX_FILE_SIZE)
+            .ok_or(Error::FileTooLarge)?;
+        let pointer = match self.appended(&existing, data) {
+            Err(Error::NoSpace) => {
+                self.reclaim()?;
+                self.appended(&existing, data)?
+            }
+            r => r?,
+        };
+        debug_assert_eq!(
+            file_pointer_shape(size),
+            (pointer.kind, u64::from(pointer.len))
+        );
+        let time = self.time;
+        let entry = Entry {
+            name: String::from(name),
+            kind: EntryKind::File,
+            mtime: time,
+            size,
+            pointer,
+        };
+        let dir = descend(self.store, &mut self.root, parent)?;
+        dir.insert(name, Child::Clean(entry), time);
+        Ok(())
+    }
+
+    /// Writes the data of `e`'s file with `data` added: its last chunk (or its only blob) plus
+    /// `data`, cut into chunks again, and a new chunk list sharing every other chunk.
+    fn appended(&mut self, e: &Entry, data: &[u8]) -> Result<Pointer> {
+        let mismatch = Error::Corrupt("file size does not match its data");
+        if e.pointer.kind == Kind::Blob {
+            let mut all = self.store.read_blob(&e.pointer)?;
+            if all.len() as u64 != e.size {
+                return Err(mismatch);
+            }
+            all.extend_from_slice(data);
+            return self.store.write_file_data(&all, &mut self.pending);
+        }
+        let list: ChunkList = self.store.read_object(&e.pointer)?;
+        if list.chunks.iter().map(|c| u64::from(c.len)).sum::<u64>() != e.size {
+            return Err(mismatch);
+        }
+        let Some((last, full)) = list.chunks.split_last() else {
+            return Err(mismatch);
+        };
+        let mut tail = self.store.read_blob(last)?;
+        tail.extend_from_slice(data);
+        let mut chunks = full.to_vec();
+        for c in tail.chunks(CHUNK_SIZE) {
+            chunks.push(self.store.write_blob(c, &mut self.pending)?);
+        }
+        self.store
+            .write_object(&ChunkList { chunks }, &mut self.pending)
     }
 
     /// Creates an empty directory at `path`. Its parent must exist.
