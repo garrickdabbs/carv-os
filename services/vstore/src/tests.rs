@@ -690,3 +690,12 @@ fn the_storage_limit_is_held_exactly() {
         "{charged}: refused with room left"
     );
 }
+
+#[test]
+fn the_startup_line_names_the_top_of_the_volume() {
+    let names = |n: &[&str]| n.iter().map(|s| String::from(*s)).collect::<Vec<_>>();
+    assert_eq!(describe_top(names(&[])), "nothing");
+    assert_eq!(describe_top(names(&["system", "home"])), "home, system");
+    let many: Vec<String> = (0..10).map(|i| std::format!("d{i}")).collect();
+    assert_eq!(describe_top(many), "d0, d1, d2, d3, d4, d5, d6, d7, …");
+}

@@ -101,6 +101,13 @@ mod service {
                 ""
             }
         );
+        match v.store().list("") {
+            Ok(top) => println!(
+                "vstore: / holds {}",
+                vstore::describe_top(top.into_iter().map(|e| e.name).collect())
+            ),
+            Err(e) => println!("vstore: cannot list /: {e:?}"),
+        }
         if let Err(e) = sys::signal(READY) {
             println!("vstore: cannot signal svcmgr: {e:?}");
         }

@@ -18,9 +18,11 @@
 //! ```
 //!
 //! The crate does not know about capabilities, budgets or IPC: the `vstore` service (P5.5)
-//! decides who may do what and passes provenance in [`CommitMeta`].
+//! decides who may do what and passes provenance in [`CommitMeta`]. With the `std` feature it
+//! also offers `FileDevice`, a volume in a host file, which `cargo xtask mkfs` uses to prepare
+//! `data.img` (P5.6).
 
-#![no_std]
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -30,6 +32,8 @@ extern crate alloc;
 pub mod crash;
 mod device;
 mod error;
+#[cfg(feature = "std")]
+mod file;
 pub mod format;
 mod history;
 mod path;
@@ -37,6 +41,8 @@ mod store;
 
 pub use device::{Block, BlockDevice, RamDevice};
 pub use error::{DeviceError, Error, Result};
+#[cfg(feature = "std")]
+pub use file::FileDevice;
 pub use format::{BLOCK_SIZE, EntryKind, Id, Kind, MAX_FILE_SIZE, MAX_PATH_DEPTH, Pointer};
 pub use history::{GcStats, LogEntry};
 pub use path::parse as parse_path;

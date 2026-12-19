@@ -4,7 +4,10 @@
 //! - `build [--release]`: build the kernel and root-task init, then check the kernel layout.
 //! - `limine`: fetch and verify the pinned Limine bootloader files (done automatically by `image`).
 //! - `image [--release]`: build a UEFI + BIOS bootable ISO (`target/carv-os.iso`) containing
-//!   the kernel and root-task init, plus a blank virtio data disk (`target/data.img`).
+//!   the kernel and root-task init, plus the virtio data disk (`target/data.img`), formatted as a
+//!   vstore volume with `/system` and `/home` if it is missing.
+//! - `mkfs [--out PATH] [--size MIB] [--force]`: format a vstore volume (format v1, with
+//!   `/system` and `/home`) in a host file, by default `target/data.img` (P5.6).
 //! - `run [--release] [--bios] [--debug] [--timeout SECS] [--cmdline STR]`: boot the image in QEMU
 //!   with serial on stdio. Uses KVM when `/dev/kvm` is usable, TCG otherwise.
 //!
@@ -69,14 +72,16 @@ const SERVICE_PACKAGES: &[&str] = &[
 /// The `svcmgr.conf` of every image except the smoke scenarios that need another: the console
 /// service on COM1 (ports 0x3f8-0x3ff, interrupt 4), the block device service on the
 /// virtio-blk data disk (P4.1), the network driver on virtio-net (P4.2) and the random number
-/// service on virtio-rng (P4.3) and the wall-clock time service on the CMOS RTC (ports
-/// 0x70-0x71, P4.4).
+/// service on virtio-rng (P4.3), the wall-clock time service on the CMOS RTC (ports
+/// 0x70-0x71, P4.4) and the versioned object store on the data disk (P5.5), which mounts the
+/// volume `mkfs` prepared (P5.6). Their CPU adds up to the 5 ms `svcmgr` can give.
 const DEFAULT_SERVICES: &str = "# name  settings (see services/svcmgr/src/lib.rs)\n\
      cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk console\n\
      netd    memory=8M cpu=1ms pci=1af4:1041 console\n\
      randd   memory=4M cpu=1ms pci=1af4:1044 serves=rand console\n\
-     timed   memory=2M cpu=500us ports=0x70:2 serves=time console\n";
+     timed   memory=2M cpu=500us ports=0x70:2 serves=time console\n\
+     vstore  memory=16M cpu=500us serves=vstore mint uses=blk,time console\n";
 /// The `blk` smoke scenario's `svcmgr.conf`: the default services and `blkcheck`.
 const BLK_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk console\n\
@@ -181,6 +186,7 @@ fn main() -> ExitCode {
         Some("build") => build(&args[1..]).map(|_| ()),
         Some("limine") => ensure_limine().map(|_| ()),
         Some("image") => image(&args[1..]).map(|_| ()),
+        Some("mkfs") => mkfs(&args[1..]),
         Some("run") => run(&args[1..]),
         Some("smoke") => smoke(&args[1..]),
         Some("docs-gate") => docs_gate(&args[1..]),
@@ -215,6 +221,12 @@ fn print_help() {
     println!(
         "  image [--release]                Build target/{ISO_NAME} (UEFI + BIOS) and target/{DATA_IMG_NAME}"
     );
+    println!("  mkfs [--out PATH] [--size MIB] [--force]");
+    println!(
+        "                                   Format a vstore volume with /system and /home (default: target/{DATA_IMG_NAME}, {} MiB)",
+        DATA_IMG_BYTES >> 20
+    );
+    println!("    --force     replace an existing file (it may hold data)");
     println!("  run [--release] [--bios] [--debug] [--timeout SECS] [--cmdline STR]");
     println!("                                   Boot the image in QEMU, serial on stdio");
     println!("    --bios      boot with SeaBIOS instead of OVMF (UEFI)");
@@ -394,8 +406,8 @@ fn sha256_hex(path: &Path) -> Result<String, String> {
 
 // ---------------------------------------------------------------- image
 
-/// Builds the kernel, assembles the ISO tree, and produces `target/carv-os.iso` plus a blank
-/// `target/data.img`. Returns the ISO path.
+/// Builds the kernel, assembles the ISO tree, and produces `target/carv-os.iso` plus
+/// `target/data.img` (formatted if missing). Returns the ISO path.
 fn image(args: &[String]) -> Result<PathBuf, String> {
     let release = match args {
         [] => false,
@@ -432,21 +444,137 @@ fn build_image_with(
     Ok(iso)
 }
 
-/// Creates the blank virtio data disk if it is missing. Called from every QEMU launch path, so a
+/// Creates the virtio data disk, formatted ([`mkfs_image`]), if it is missing; an existing one
+/// is left alone, since it holds the volume's data. Called from every QEMU launch path, so a
 /// fresh checkout that goes straight to `xtask test --kernel` still has the drive to attach.
 fn ensure_data_disk() -> Result<PathBuf, String> {
     let data = target_dir().join(DATA_IMG_NAME);
     if !data.is_file() {
-        let f = fs::File::create(&data).map_err(|e| format!("creating {}: {e}", data.display()))?;
-        f.set_len(DATA_IMG_BYTES)
-            .map_err(|e| format!("sizing {}: {e}", data.display()))?;
+        mkfs_image(&data, DATA_IMG_BYTES)?;
         println!(
-            "data disk: {} ({} MiB, blank)",
+            "data disk: {} ({} MiB, vstore volume with {})",
             data.display(),
-            DATA_IMG_BYTES >> 20
+            DATA_IMG_BYTES >> 20,
+            volume_dirs_list()
         );
     }
     Ok(data)
+}
+
+// ---------------------------------------------------------------- mkfs
+
+/// The directories every fresh volume holds (P5.6): `/system` for system state (user records
+/// from P7.1, the policy file from P7.4) and `/home` for users' directories.
+const VOLUME_DIRS: &[&str] = &["system", "home"];
+/// Smallest volume `mkfs` makes: the format's minimum, 512 blocks (2 MiB).
+const MKFS_MIN_BYTES: u64 =
+    carv_vstore_core::format::MIN_BLOCKS * carv_vstore_core::BLOCK_SIZE as u64;
+
+/// `cargo xtask mkfs [--out PATH] [--size MIB] [--force]`: formats a volume in a host file.
+fn mkfs(args: &[String]) -> Result<(), String> {
+    let mut out = target_dir().join(DATA_IMG_NAME);
+    let mut bytes = DATA_IMG_BYTES;
+    let mut force = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--out" => out = PathBuf::from(it.next().ok_or("--out needs a path")?),
+            "--size" => {
+                let mib: u64 = it
+                    .next()
+                    .ok_or("--size needs a value in MiB")?
+                    .parse()
+                    .map_err(|e| format!("bad --size value: {e}"))?;
+                bytes = mib
+                    .checked_mul(1 << 20)
+                    .filter(|&b| b >= MKFS_MIN_BYTES)
+                    .ok_or_else(|| {
+                        format!(
+                            "--size must be at least {} MiB and fit in 64 bits",
+                            MKFS_MIN_BYTES >> 20
+                        )
+                    })?;
+            }
+            "--force" => force = true,
+            other => return Err(format!("unknown mkfs option `{other}`")),
+        }
+    }
+    if out.exists() && !force {
+        return Err(format!(
+            "{} exists and may hold data; pass --force to replace it",
+            out.display()
+        ));
+    }
+    if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    }
+    mkfs_image(&out, bytes)?;
+    println!(
+        "mkfs: {} ({} MiB, vstore format v1 with {})",
+        out.display(),
+        bytes >> 20,
+        volume_dirs_list()
+    );
+    Ok(())
+}
+
+/// `/system, /home`, for messages.
+fn volume_dirs_list() -> String {
+    VOLUME_DIRS
+        .iter()
+        .map(|d| format!("/{d}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Writes a fresh volume of `bytes` (a whole number of 4 KiB blocks) to `path`, replacing
+/// whatever was there: `carv-vstore-core`'s mkfs, then one commit creating [`VOLUME_DIRS`],
+/// made by the system (principal 0). The `vstore` service opens it as it is.
+fn mkfs_image(path: &Path, bytes: u64) -> Result<(), String> {
+    use carv_vstore_core::{CommitMeta, FileDevice, MkfsOptions, Store};
+    use std::hash::{BuildHasher, Hasher};
+
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|e| format!("creating {}: {e}", path.display()))?;
+    file.set_len(bytes)
+        .map_err(|e| format!("sizing {}: {e}", path.display()))?;
+    let dev = FileDevice::new(file).map_err(|e| format!("{}: {e}", path.display()))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("the host clock is before 1970: {e}"))?
+        .as_secs() as i64;
+    // Only needs to differ between volumes: std's randomly keyed hasher gives 64 random bits.
+    let mut volume_id = [0u8; 16];
+    for half in volume_id.chunks_mut(8) {
+        let random = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        half.copy_from_slice(&random.to_le_bytes());
+    }
+    let fail = |e: carv_vstore_core::Error| format!("mkfs {}: {e}", path.display());
+    let mut store = Store::mkfs(
+        dev,
+        MkfsOptions {
+            volume_id,
+            time: now,
+        },
+    )
+    .map_err(fail)?;
+    let mut tx = store.begin(now).map_err(fail)?;
+    for dir in VOLUME_DIRS {
+        tx.mkdir(dir).map_err(fail)?;
+    }
+    tx.commit(&CommitMeta {
+        message: format!("mkfs: {}", volume_dirs_list()),
+        ..CommitMeta::default()
+    })
+    .map_err(fail)?;
+    Ok(())
 }
 
 /// Builds the initrd (`carv-initrd` format): every [`SERVICE_PACKAGES`] binary, with its
@@ -965,9 +1093,11 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "svcmgr: randd: pci 1af4:1044@0 at ",
             "randd: virtio-rng up (run 1)",
             "timed: rtc up (run 1): ",
+            "vstore: volume up (run 1): ",
+            "vstore: / holds home, system",
         ],
         input: None,
-        check: None,
+        check: Some(check_mounted),
         reboot: None,
     },
     Scenario {
@@ -1190,6 +1320,15 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
     },
 ];
 
+/// The `uefi` scenario's check (P5.6's acceptance criterion, with its expected lines): `vstore`
+/// mounted the volume `mkfs` made instead of formatting the disk itself.
+fn check_mounted(log: &str) -> Result<(), String> {
+    if log.contains("vstore: formatted a blank disk") {
+        return Err("vstore formatted the disk instead of mounting the mkfs volume".into());
+    }
+    Ok(())
+}
+
 /// Creates (or truncates to blank) a data disk at `path`.
 fn fresh_disk(path: &Path) -> Result<PathBuf, String> {
     let f = fs::File::create(path).map_err(|e| format!("creating {}: {e}", path.display()))?;
@@ -1347,7 +1486,6 @@ fn run_smoke(release: bool, timeout: Duration, iso: Option<&Path>) -> Result<(),
                     && sc.root_task == INIT_PACKAGE
                     && sc.services == DEFAULT_SERVICES =>
             {
-                ensure_data_disk()?;
                 p.to_path_buf()
             }
             Some(_) => {
@@ -1360,11 +1498,16 @@ fn run_smoke(release: bool, timeout: Duration, iso: Option<&Path>) -> Result<(),
             }
             None => build_image_with(release, sc.cmdline, sc.root_task, sc.services)?,
         };
-        // A rebooting scenario gets a blank disk of its own, so what the first boot writes is
-        // all the second can find.
+        // Every scenario gets a disk of its own, so no run sees another's writes (or the
+        // developer's target/data.img): a rebooting scenario a blank one, so what the first boot
+        // writes is all the second can find; the others a fresh volume, as `image` makes.
+        let disk = log_dir.join(format!("{}-data.img", sc.name));
         let disk = match sc.reboot {
-            Some(_) => Some(fresh_disk(&log_dir.join(format!("{}-data.img", sc.name)))?),
-            None => None,
+            Some(_) => Some(fresh_disk(&disk)?),
+            None => {
+                mkfs_image(&disk, DATA_IMG_BYTES)?;
+                Some(disk)
+            }
         };
         let opts = RunOpts {
             release,
@@ -2537,6 +2680,76 @@ fn elf64_entry(bytes: &[u8]) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mkfs_makes_a_volume_vstore_can_open_with_system_and_home() {
+        use carv_vstore_core::{EntryKind, FileDevice, Store};
+        let path = env::temp_dir().join(format!("carv-xtask-mkfs-{}.img", std::process::id()));
+        mkfs_image(&path, 4 << 20).unwrap();
+        let file = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 4 << 20);
+        let mut store = Store::open(FileDevice::new(file).unwrap()).unwrap();
+        let mut root = store.list("").unwrap();
+        root.sort_by(|a, b| a.name.cmp(&b.name));
+        let names: Vec<&str> = root.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["home", "system"]);
+        assert!(root.iter().all(|e| e.meta.kind == EntryKind::Dir));
+        let log = store.log("system", 10).unwrap();
+        assert_eq!(log[0].info.principal, 0);
+        assert_eq!(log[0].info.message, "mkfs: /system, /home");
+        // A second volume gets another ID.
+        let first = store.superblock().volume_id;
+        drop(store);
+        mkfs_image(&path, 4 << 20).unwrap();
+        let file = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let store = Store::open(FileDevice::new(file).unwrap()).unwrap();
+        assert_ne!(store.superblock().volume_id, first);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn mkfs_refuses_to_replace_a_file_without_force() {
+        let path = env::temp_dir().join(format!("carv-xtask-keep-{}.img", std::process::id()));
+        fs::write(&path, b"precious").unwrap();
+        let out = path.to_str().unwrap().to_string();
+        let err = mkfs(&["--out".into(), out.clone(), "--size".into(), "2".into()]).unwrap_err();
+        assert!(err.contains("--force"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), b"precious");
+        assert!(
+            mkfs(&[
+                "--out".into(),
+                out.clone(),
+                "--size".into(),
+                "1".into(),
+                "--force".into()
+            ])
+            .is_err()
+        );
+        mkfs(&[
+            "--out".into(),
+            out,
+            "--size".into(),
+            "2".into(),
+            "--force".into(),
+        ])
+        .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 2 << 20);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_mounted_check_refuses_a_disk_vstore_formatted() {
+        assert_eq!(check_mounted("vstore: volume up (run 1)"), Ok(()));
+        assert!(check_mounted("vstore: formatted a blank disk\n").is_err());
+    }
 
     #[test]
     fn vstore_check_compares_the_logged_program_with_svcmgrs_hash() {

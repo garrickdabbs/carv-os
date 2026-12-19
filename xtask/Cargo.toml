@@ -12,3 +12,5 @@ serde_json = "1"
 sha2 = "0.11"
 # Packs the initrd (P3.3) with the same code svcmgr reads it with.
 carv-initrd = { path = "../crates/carv-initrd" }
+# Formats data.img (`mkfs`, P5.6) with the same code the vstore service opens it with.
+carv-vstore-core = { path = "../crates/carv-vstore-core", features = ["std"] }

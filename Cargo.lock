@@ -948,6 +948,7 @@ name = "xtask"
 version = "0.1.1"
 dependencies = [
  "carv-initrd",
+ "carv-vstore-core",
  "serde_json",
  "sha2",
 ]

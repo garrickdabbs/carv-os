@@ -18,5 +18,10 @@ blake3 = { version = "1", default-features = false, features = [
     "no_avx512",
 ] }
 
+[features]
+# `FileDevice`: a volume in a host file (used by `cargo xtask mkfs`, P5.6). Off for the service,
+# which is no_std.
+std = []
+
 [dev-dependencies]
 proptest = "1.11.0"
