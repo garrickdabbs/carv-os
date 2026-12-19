@@ -6,6 +6,7 @@
 //!   per value, so `decode(encode(v)) == v` and `encode(decode(b)) == b` for every accepted `b`.
 //! - [`schema`]: types and command schemas (name, arguments, input and output types, required
 //!   capabilities), which the `.carv_schema` ELF section (P6.2) carries as an encoded value.
+//! - [`json`]: JSON for `--json` output and `describe --json` (P6.2).
 //! - [`render`]: how the shell shows a value at the end of a pipeline: tables, records as
 //!   key/value lists, lists, and scalars in human units.
 //!
@@ -39,6 +40,7 @@
 extern crate alloc;
 
 pub mod cbor;
+pub mod json;
 pub mod render;
 pub mod schema;
 

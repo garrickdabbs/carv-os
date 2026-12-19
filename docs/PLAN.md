@@ -190,7 +190,9 @@ with `E_BUDGET` when the budget is used up.
   Path, CapRef, List, Record, Table`.
 - **Schema:** every program embeds a schema section in its ELF (`.carv_schema`): name, args, input
   type, output type, required caps. `help <cmd>` and `describe <cmd> --json` read it. This also
-  gives AI agents a tool manifest for free.
+  gives AI agents a tool manifest for free. (P6.2: the section holds the `carv-value` CBOR encoding
+  of a `Schema`; each program's `build.rs` writes it, `carv_rt::entry!` embeds it in a non-loaded
+  section, `carv_elf::section` finds it, and `cargo xtask describe` prints it on the host.)
 - **Pipelines** pass CBOR-encoded Values over IPC channels, not bytes. The shell renders values at
   the end (table, tree, or `--json`). Byte streams still exist as `Bytes` for `cat` and friends.
 - **Syntax sketch:**
@@ -639,8 +641,8 @@ phase's interfaces are frozen.
 ### Phase 6 — Typed Shell & Core Commands
 | ID | Task | AC |
 |---|---|---|
-| P6.1 | `carv-value`: Value enum, CBOR codec, schema types, table renderer | Host round-trip proptests; golden-file render tests — **in review** (#91): `crates/carv-value` with the §3.3 C value kinds, a strict deterministic CBOR codec written in the crate (private tags for time, duration, size, path, capability and table; `minicbor`'s BlueOak-1.0.0 licence is not allowed by `deny.toml`), `Type`/`Arg`/`Schema` for command signatures and the table renderer; round-trip and damaged-input proptests and 11 golden render files |
-| P6.2 | ELF `.carv_schema` section: macro to embed, reader in the shell | `describe ls --json` prints the schema |
+| P6.1 | `carv-value`: Value enum, CBOR codec, schema types, table renderer | Host round-trip proptests; golden-file render tests — **done 2026-12-19** (#91, PR #188): `crates/carv-value` with the §3.3 C value kinds, a strict deterministic CBOR codec written in the crate (private tags for time, duration, size, path, capability and table; `minicbor`'s BlueOak-1.0.0 licence is not allowed by `deny.toml`), `Type`/`Arg`/`Schema` for command signatures and the table renderer; round-trip and damaged-input proptests and 11 golden render files |
+| P6.2 | ELF `.carv_schema` section: macro to embed, reader in the shell | `describe ls --json` prints the schema — **in review** (#92): every program's `build.rs` encodes its `Schema` and `carv_rt::entry!` embeds it in `.carv_schema` (a non-loaded `INFO` section in `carv-rt/linker.ld`); `carv_elf::section` reads it without allocating (the shell's reader in P6.3); `carv_value::json` and `render::help` print it; `cargo xtask describe PROGRAM [--json]` shows any program's schema and `build` refuses a missing or wrong one. `ls` itself arrives in P6.5, so the AC is shown with the existing programs (`describe date --json`) |
 | P6.3 | `sh`: line editing (history, backspace), parser (pipes, strings, flags, `--grant`), spawner, pipeline wiring with typed channels, render + `--json` | Integration: `echo 1 2 3 | count` → `3` |
 | P6.4 | Built-in operators: `where get select sort-by take first count each to-json from-json` | Golden tests per operator |
 | P6.5 | File coreutils: `ls cd pwd cat mkdir rm cp mv stat touch write` | Integration script: create tree, list with filters, copy, remove |
@@ -748,7 +750,7 @@ If blocked by a design question, write it up in the PR and stop rather than gues
 | P3 Runtime & svcmgr | **done** (4/4, 2026-12-16) | Epic #66; scheduled for Iteration 3 beginning 2026-10-24. **Done:** P3.3 `spawn` + `svcmgr` (#69, PR #175) and P3.4 `cons` (#70, PR #176), with ADR-0004 and ADR-0005 proposed; P3.2 IPC helpers (#68); P3.1 `carv-rt` (#67) — `_start` via `entry!`, a wrapper per syscall and `invoke` method, a heap growing page by page through `ADDRESS_SPACE_MAP` (charged to the program's budget), panic → print and exit the thread, `println!` over `debug_putc` or a console capability (provisional `WRITE` message encoding for P3.4); `userland/hello` is built separately and booted as the root task by the `hello` smoke scenario; `init` now uses `carv-rt` |
 | P4 Drivers | **done** 4/4 (2026-12-16) | Epic #78. P4.1 `blkd` (#79): ADR-0006 PCI/DMA/shared-frame methods, `carv-pci`, `carv-virtio`, `svcmgr` `pci=`/`serves=`/`uses=`, `blk` reboot smoke scenario. P4.2 `netd` driver half (#80): virtio-net RX/TX, ARP with QEMU's gateway. P4.3 `randd` (#81): virtio-rng `GET` service, `rand` two-boot smoke scenario. P4.4 `timed` + `date` (#82): `carv-rtc`, CMOS RTC over ports 0x70–0x71, `date` smoke scenario |
 | P5 Versioned Store | done (6/6) | Epic #83. **Done:** P5.1 (#84, PR #182): on-disk format v1 spec `docs/vstore-format.md` and ADR-0007; retention default set to 7 days of every commit, then daily commits until 90 days (maintainer, 2026-12-17). P5.2 `carv-vstore-core` (#85, PR #183): format v1 over a `BlockDevice` trait, mkfs/open with A/B fallback, transactions, dedup. P5.3 crash consistency (#86, PR #184): `CrashDevice` and the crash proptests. P5.4 history API and GC (#87, PR #185, ADR-0008). P5.5 `vstore` service (#88, PR #186, ADR-0009): directory capabilities, transactions, provenance, exact storage limits. P5.6 `cargo xtask mkfs` (#89, PR #187) |
-| P6 Shell & Coreutils | in progress (0/7) | Epic #90; no iteration assigned yet — only Iterations 1–5 exist. **In review:** P6.1 `carv-value` (#91) |
+| P6 Shell & Coreutils | in progress (1/7) | Epic #90; no iteration assigned yet — only Iterations 1–5 exist. **Done:** P6.1 `carv-value` (#91, PR #188). **In review:** P6.2 `.carv_schema` (#92) |
 | P7 Users & Auth | not started | Epic #104 (created 2026-09-29); no iteration assigned yet — only Iterations 1–5 exist |
 | P8 Networking | not started | Epic #110 (created 2026-09-29); no iteration assigned yet — only Iterations 1–5 exist |
 | P9 Hardening | partial | Epic #118 (created 2026-09-29); no iteration assigned yet — only Iterations 1–5 exist. Landed early: CodeQL + Scorecard workflows (P9.7, Phase 0), reproducible builds across machines (P9.6 part, #42, 2026-09-27). P9.8 agent credentials (#144) added 2026-10-01, moved from P0.7. Rest not started |

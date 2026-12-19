@@ -58,9 +58,22 @@ pub use error::{Result, SysError};
 /// Declares the program's entry point: `entry!(main)` defines `_start`, which records the word
 /// the program was started with (`rdi`, see `runtime::start_arg`), calls `fn main()` and then
 /// exits the thread. Use it once, in a `#![no_main]` binary.
+///
+/// It also embeds the program's command schema (P6.2): the bytes of
+/// `$OUT_DIR/carv_schema.cbor`, which the program's build script writes with
+/// `carv_value::schema::Schema::encode`, go into the `.carv_schema` section (kept by
+/// `linker.ld`, never loaded). The shell's `describe` and `cargo xtask describe` read it, and
+/// `cargo xtask build` refuses a program whose schema is missing or does not decode. A program
+/// without the file fails to compile.
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {
+        /// The program's command schema, in the `.carv_schema` section (P6.2).
+        #[used]
+        #[unsafe(link_section = ".carv_schema")]
+        static CARV_SCHEMA: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/carv_schema.cbor"))
+            .len()] = *include_bytes!(concat!(env!("OUT_DIR"), "/carv_schema.cbor"));
+
         /// The program's entry point, started by the kernel in ring 3.
         #[unsafe(no_mangle)]
         pub extern "C" fn _start(arg: u64) -> ! {

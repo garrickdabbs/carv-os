@@ -13,3 +13,7 @@ carv-abi = { path = "../../crates/carv-abi" }
 carv-rt = { path = "../../crates/carv-rt" }
 carv-initrd = { path = "../../crates/carv-initrd" }
 svcmgr = { path = "../../services/svcmgr" }
+
+[build-dependencies]
+# Encodes the program's command schema for `.carv_schema` (P6.2).
+carv-value = { path = "../../crates/carv-value" }

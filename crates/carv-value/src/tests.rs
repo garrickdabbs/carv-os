@@ -399,3 +399,127 @@ fn sizes_durations_and_times_read_like_a_person_would_write_them() {
     assert_eq!(time(-1), "1969-12-31 23:59:59");
     assert_eq!(time(i64::MAX), "2262-04-11 23:47:16");
 }
+
+// ---------------------------------------------------------------- JSON
+
+#[test]
+fn json_maps_every_kind() {
+    use crate::json::to_json;
+    let cases: &[(Value, &str)] = &[
+        (Value::Null, "null"),
+        (Value::Bool(true), "true"),
+        (Value::Int(-42), "-42"),
+        (Value::Float(1.5), "1.5"),
+        (Value::Float(f64::NAN), "null"),
+        (Value::Float(f64::NEG_INFINITY), "null"),
+        (Value::Str(s("a\"b\\c\n\u{1}é")), r#""a\"b\\c\n\u0001é""#),
+        (Value::Path(s("/home/alice")), r#""/home/alice""#),
+        (Value::Bytes(vec![0, 255]), "[0,255]"),
+        (
+            Value::Time(1_797_635_380_123_000_000),
+            r#""2026-12-18T23:09:40.123Z""#,
+        ),
+        (Value::Time(0), r#""1970-01-01T00:00:00Z""#),
+        (Value::Time(i64::MAX), r#""2262-04-11T23:47:16.854775807Z""#),
+        (Value::Time(-1), r#""1969-12-31T23:59:59.999999999Z""#),
+        (Value::Duration(1_500), "1500"),
+        (Value::Size(4096), "4096"),
+        (Value::CapRef(3), r#"{"cap":3}"#),
+        (Value::List(vec![]), "[]"),
+        (Value::Record(vec![]), "{}"),
+        (
+            Value::record([("a", Value::Int(1)), ("b", Value::List(vec![Value::Null]))]).unwrap(),
+            r#"{"a":1,"b":[null]}"#,
+        ),
+        (
+            Value::table(["n", "x"], [[Value::Int(1), Value::Bool(false)]]).unwrap(),
+            r#"[{"n":1,"x":false}]"#,
+        ),
+    ];
+    for (v, want) in cases {
+        assert_eq!(to_json(v), *want, "{v:?}");
+    }
+}
+
+#[test]
+fn json_pretty_indents_by_two() {
+    let v = Value::record([
+        ("name", Value::from("ls")),
+        (
+            "args",
+            Value::List(vec![Value::record([("a", Value::Int(1))]).unwrap()]),
+        ),
+        ("caps", Value::List(vec![])),
+        ("cap", Value::CapRef(0)),
+    ])
+    .unwrap();
+    assert_eq!(
+        crate::json::to_json_pretty(&v),
+        "{\n  \"name\": \"ls\",\n  \"args\": [\n    {\n      \"a\": 1\n    }\n  ],\n  \
+         \"caps\": [],\n  \"cap\": {\"cap\": 0}\n}\n"
+    );
+}
+
+proptest! {
+    #[test]
+    fn json_is_always_valid(v in arb_value()) {
+        for text in [crate::json::to_json(&v), crate::json::to_json_pretty(&v)] {
+            let parsed: Result<serde_json::Value, _> = serde_json::from_str(&text);
+            prop_assert!(parsed.is_ok(), "{text}");
+        }
+    }
+
+    #[test]
+    fn json_keeps_strings(text in any::<String>()) {
+        let json = crate::json::to_json(&Value::Str(text.clone()));
+        prop_assert_eq!(serde_json::from_str::<serde_json::Value>(&json).unwrap(), serde_json::Value::String(text));
+    }
+}
+
+#[test]
+fn schema_builders_fill_every_field() {
+    let schema = Schema::new("ls", "List a directory")
+        .with_arg(Arg::positional("path", Type::Path, "Directory").required())
+        .with_arg(Arg::switch("all", "Hidden too"))
+        .with_arg(Arg::named("depth", Type::Int, "Levels"))
+        .with_input(Type::Null)
+        .with_output(Type::List(Box::new(Type::Str)))
+        .with_cap("vstore:read");
+    assert_eq!(schema.args.len(), 3);
+    assert!(schema.args[0].required && !schema.args[1].required);
+    assert_eq!(schema.args[1].kind, ArgKind::Switch);
+    assert_eq!(schema.args[1].ty, Type::Bool);
+    assert_eq!(schema.args[2].kind, ArgKind::Named);
+    assert_eq!(schema.caps, vec![s("vstore:read")]);
+    assert_eq!(Schema::decode(&schema.encode()), Ok(schema));
+}
+
+#[test]
+fn help_shows_usage_arguments_and_types() {
+    let ls = Schema::new("ls", "List a directory")
+        .with_arg(Arg::positional("path", Type::Path, "Directory to list").required())
+        .with_arg(Arg::switch("all", "Include hidden entries"))
+        .with_arg(Arg::named("depth", Type::Int, "Levels"))
+        .with_output(Type::Table(vec![
+            (s("name"), Type::Str),
+            (s("size"), Type::Size),
+        ]))
+        .with_cap("vstore:read");
+    assert_eq!(
+        crate::render::help(&ls),
+        "ls: List a directory\n\n\
+         usage: ls <path> [--all] [--depth <int>]\n\n\
+         \x20 path     path  Directory to list\n\
+         \x20 --all          Include hidden entries\n\
+         \x20 --depth  int   Levels\n\n\
+         input   null\n\
+         output  table{name: str, size: size}\n\
+         caps    vstore:read\n"
+    );
+    let date = Schema::new("date", "Print the\x1b[2J time").with_cap("time");
+    assert_eq!(
+        crate::render::help(&date),
+        "date: Print the\\u{1b}[2J time\n\nusage: date\n\ninput   null\noutput  null\ncaps    time\n"
+    );
+    assert!(crate::render::help(&Schema::new("x", "y")).ends_with("caps    none\n"));
+}

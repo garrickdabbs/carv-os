@@ -5,6 +5,8 @@
 //! address space from user space, P3.3). [`validate`] checks an image against the root-task ELF
 //! contract in `docs/abi.md` without allocating; [`Image::map_into`] materializes it through a
 //! caller-supplied [`SegmentMapper`], so the parser itself never gains any authority.
+//! [`section`] finds a named section, such as the command schema every program embeds in
+//! [`SCHEMA_SECTION`] (P6.2), which the shell and `cargo xtask describe` read.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -27,6 +29,13 @@ const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PAGE_SIZE: u64 = 4096;
+const SHT_NOBITS: u32 = 8;
+const SHN_XINDEX: u16 = 0xffff;
+const SHENTSIZE: u64 = 64;
+
+/// The section in which a program embeds its command schema (P6.2): the CBOR encoding of a
+/// `carv_value::schema::Schema`, placed there by `carv_rt::embed_schema!`.
+pub const SCHEMA_SECTION: &str = ".carv_schema";
 
 /// A program image viewed as a bounded byte slice (a Limine module, or a file from the initrd).
 ///
@@ -97,6 +106,9 @@ pub enum Error {
     TooManySegments,
     /// The mapper rejected a segment.
     MappingFailed,
+    /// The section-header table, its string table or a section is malformed or outside the
+    /// image, uses extended section numbering, or names the wanted section twice.
+    InvalidSectionHeaders,
 }
 
 /// Scratch capacity used by [`validate`]. A normal root image should need only a handful.
@@ -208,6 +220,81 @@ pub fn validate<'a, 's>(
         entry,
         segments: &output[..count],
     })
+}
+
+/// Returns the contents of the section called `name`, or `None` if the image has no such
+/// section (or no section headers at all).
+///
+/// Only the ELF identification and the section headers are read; the program headers are not
+/// checked, so a caller that will run the image still uses [`validate`]. The wanted section must
+/// appear once and hold bytes in the file (not `SHT_NOBITS`). Nothing is allocated.
+pub fn section<'a>(bytes: &'a [u8], name: &str) -> Result<Option<&'a [u8]>, Error> {
+    if bytes.len() < 64 {
+        return Err(Error::TruncatedHeader);
+    }
+    if &bytes[0..4] != ELF_MAGIC || bytes[4] != ELFCLASS64 || bytes[5] != ELFDATA2LSB {
+        return Err(Error::BadIdentification);
+    }
+    let shoff = u64le(bytes, 40)?;
+    let shentsize = u16le(bytes, 58)? as u64;
+    let shnum = u16le(bytes, 60)? as u64;
+    let shstrndx = u16le(bytes, 62)?;
+    if shnum == 0 {
+        // Either no section headers, or extended numbering (count in section 0), which no
+        // CarvOS program needs.
+        return if shoff == 0 {
+            Ok(None)
+        } else {
+            Err(Error::InvalidSectionHeaders)
+        };
+    }
+    if shentsize != SHENTSIZE || shstrndx == SHN_XINDEX || u64::from(shstrndx) >= shnum {
+        return Err(Error::InvalidSectionHeaders);
+    }
+    let table_end = shnum
+        .checked_mul(SHENTSIZE)
+        .and_then(|len| shoff.checked_add(len))
+        .ok_or(Error::InvalidSectionHeaders)?;
+    if table_end > bytes.len() as u64 {
+        return Err(Error::InvalidSectionHeaders);
+    }
+    let header = |index: u64| shoff + index * SHENTSIZE;
+    let strings = contents(bytes, header(u64::from(shstrndx)))?;
+    let mut found = None;
+    for index in 0..shnum {
+        let at = header(index);
+        let offset = u32le(bytes, at)? as usize;
+        let rest = strings.get(offset..).ok_or(Error::InvalidSectionHeaders)?;
+        let len = rest
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or(Error::InvalidSectionHeaders)?;
+        if &rest[..len] != name.as_bytes() {
+            continue;
+        }
+        if found.is_some() {
+            return Err(Error::InvalidSectionHeaders);
+        }
+        found = Some(contents(bytes, at)?);
+    }
+    Ok(found)
+}
+
+/// The file bytes of the section whose header starts at `at`.
+fn contents(bytes: &[u8], at: u64) -> Result<&[u8], Error> {
+    if u32le(bytes, at + 4)? == SHT_NOBITS {
+        return Err(Error::InvalidSectionHeaders);
+    }
+    let offset = u64le(bytes, at + 24)?;
+    let size = u64le(bytes, at + 32)?;
+    let end = offset
+        .checked_add(size)
+        .ok_or(Error::InvalidSectionHeaders)?;
+    usize::try_from(offset)
+        .ok()
+        .zip(usize::try_from(end).ok())
+        .and_then(|(start, end)| bytes.get(start..end))
+        .ok_or(Error::InvalidSectionHeaders)
 }
 
 /// Operations supplied by the address-space implementation to materialize ELF segments.
@@ -511,5 +598,131 @@ mod test {
             ..Recorder::default()
         };
         assert_eq!(image.map_into(&mut failing), Err(Error::MappingFailed));
+    }
+
+    /// One section: (name, type, contents).
+    type Section<'a> = (&'a str, u32, &'a [u8]);
+
+    /// Appends `sections` (after a null section and a `.shstrtab`) to a valid image.
+    fn with_sections(sections: &[Section<'_>]) -> Vec<u8> {
+        let mut bytes = image(0x40_1004, &[TEXT], 0x1010);
+        let mut names = vec![0u8];
+        let mut name_at = Vec::new();
+        for (name, _, _) in sections.iter().chain([&(".shstrtab", 3, &[][..])]) {
+            name_at.push(names.len() as u32);
+            names.extend_from_slice(name.as_bytes());
+            names.push(0);
+        }
+        // (name offset, type, file offset, size) for every section after the null one.
+        let mut headers = Vec::new();
+        for (i, &(_, kind, data)) in sections.iter().enumerate() {
+            headers.push((name_at[i], kind, bytes.len() as u64, data.len() as u64));
+            bytes.extend_from_slice(data);
+        }
+        headers.push((
+            name_at[sections.len()],
+            3,
+            bytes.len() as u64,
+            names.len() as u64,
+        ));
+        bytes.extend_from_slice(&names);
+        let shoff = bytes.len();
+        bytes.extend_from_slice(&[0u8; 64]);
+        for (name, kind, offset, size) in headers {
+            let mut h = [0u8; 64];
+            put(&mut h, 0, &name.to_le_bytes());
+            put(&mut h, 4, &kind.to_le_bytes());
+            put(&mut h, 24, &offset.to_le_bytes());
+            put(&mut h, 32, &size.to_le_bytes());
+            bytes.extend_from_slice(&h);
+        }
+        let shnum = sections.len() as u16 + 2;
+        put(&mut bytes, 40, &(shoff as u64).to_le_bytes());
+        put(&mut bytes, 58, &64u16.to_le_bytes());
+        put(&mut bytes, 60, &shnum.to_le_bytes());
+        put(&mut bytes, 62, &(shnum - 1).to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn section_finds_a_named_section() {
+        let bytes = with_sections(&[
+            (".text", 1, b"code"),
+            (SCHEMA_SECTION, 1, b"schema bytes"),
+            (".bss", SHT_NOBITS, b""),
+        ]);
+        assert_eq!(
+            section(&bytes, SCHEMA_SECTION),
+            Ok(Some(&b"schema bytes"[..]))
+        );
+        assert_eq!(section(&bytes, ".text"), Ok(Some(&b"code"[..])));
+        assert_eq!(section(&bytes, ".carv"), Ok(None));
+        assert_eq!(section(&bytes, ".carv_schema2"), Ok(None));
+        // The image is still a valid program: sections do not affect validation.
+        assert!(check(&bytes).is_ok());
+    }
+
+    #[test]
+    fn section_is_none_without_section_headers() {
+        let bytes = image(0x40_1004, &[TEXT], 0x1010);
+        assert_eq!(section(&bytes, SCHEMA_SECTION), Ok(None));
+    }
+
+    #[test]
+    fn section_rejects_malformed_tables() {
+        let good = with_sections(&[(SCHEMA_SECTION, 1, b"x")]);
+        let shoff = u64le(&good, 40).unwrap() as usize;
+        let edit = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut bytes = good.clone();
+            f(&mut bytes);
+            section(&bytes, SCHEMA_SECTION).map(|found| found.map(<[u8]>::to_vec))
+        };
+        assert_eq!(
+            section(&good[..40], SCHEMA_SECTION),
+            Err(Error::TruncatedHeader)
+        );
+        assert_eq!(edit(&|b| b[0] = 0), Err(Error::BadIdentification));
+        assert_eq!(edit(&|_| ()), Ok(Some(b"x".to_vec())));
+        let bad = Err(Error::InvalidSectionHeaders);
+        // Wrong entry size, string table index out of range or extended, table past the end.
+        assert_eq!(edit(&|b| put(b, 58, &40u16.to_le_bytes())), bad);
+        assert_eq!(edit(&|b| put(b, 62, &3u16.to_le_bytes())), bad);
+        assert_eq!(edit(&|b| put(b, 62, &SHN_XINDEX.to_le_bytes())), bad);
+        assert_eq!(edit(&|b| put(b, 60, &200u16.to_le_bytes())), bad);
+        // Extended numbering: no count, but a table.
+        assert_eq!(edit(&|b| put(b, 60, &0u16.to_le_bytes())), bad);
+        // The wanted section's data runs past the end, or overflows.
+        let schema = shoff + 64;
+        assert_eq!(
+            edit(&|b| put(b, schema + 32, &0x10_0000u64.to_le_bytes())),
+            bad
+        );
+        assert_eq!(edit(&|b| put(b, schema + 24, &u64::MAX.to_le_bytes())), bad);
+        // It holds no file bytes.
+        assert_eq!(
+            edit(&|b| put(b, schema + 4, &SHT_NOBITS.to_le_bytes())),
+            bad
+        );
+        // A name offset outside the string table, or a name without its terminator.
+        assert_eq!(edit(&|b| put(b, schema, &0x1000u32.to_le_bytes())), bad);
+        let strtab = shoff + 128;
+        assert_eq!(
+            edit(&|b| {
+                let size = u64le(b, (strtab + 32) as u64).unwrap() - 1;
+                put(b, strtab + 32, &size.to_le_bytes());
+            }),
+            bad
+        );
+    }
+
+    #[test]
+    fn section_rejects_a_name_given_twice() {
+        let bytes = with_sections(&[(SCHEMA_SECTION, 1, b"a"), (SCHEMA_SECTION, 1, b"b")]);
+        assert_eq!(
+            section(&bytes, SCHEMA_SECTION),
+            Err(Error::InvalidSectionHeaders)
+        );
+        // Other sections can still be found.
+        assert_eq!(section(&bytes, ".shstrtab").map(|s| s.is_some()), Ok(true));
     }
 }

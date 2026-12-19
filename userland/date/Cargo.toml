@@ -12,3 +12,7 @@ build = "build.rs"
 carv-rt = { path = "../../crates/carv-rt" }
 carv-rtc = { path = "../../crates/carv-rtc" }
 timed = { path = "../../services/timed" }
+
+[build-dependencies]
+# Encodes the program's command schema for `.carv_schema` (P6.2).
+carv-value = { path = "../../crates/carv-value" }
