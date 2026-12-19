@@ -7,6 +7,8 @@
 //! - Any other list is one item per line.
 //! - [`Value::Bytes`] that are UTF-8 are written as they are (what `cat` gives); other bytes as
 //!   a count.
+//! - A string on its own is written as text over as many lines as it holds (what `help`
+//!   gives), ending in one newline; control characters other than newline and tab are escaped.
 //! - Scalars are shown in human units: sizes in B/KiB/MiB/GiB/TiB with one decimal, durations as
 //!   `1h 2m 3s` or `250ms`, times as `YYYY-MM-DD HH:MM:SS` UTC.
 //!
@@ -70,8 +72,27 @@ pub fn render(v: &Value) -> String {
             Ok(s) => String::from(s),
             Err(_) => format!("{}\n", cell(v)),
         },
+        Value::Str(s) => {
+            let mut out: String = s
+                .split('\n')
+                .map(one_line_keep_tabs)
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out
+        }
         scalar => format!("{}\n", cell(scalar)),
     }
+}
+
+/// One line of a string shown on its own: tabs kept, other control characters escaped.
+fn one_line_keep_tabs(line: &str) -> String {
+    line.split('\t')
+        .map(one_line)
+        .collect::<Vec<_>>()
+        .join("\t")
 }
 
 fn is_record(v: &Value) -> bool {

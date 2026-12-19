@@ -1,0 +1,25 @@
+[package]
+name = "sh"
+description = "CarvOS typed shell: line editing with history, a parser for pipelines, a spawner that wires stages with typed channels, and rendering or --json output (P6.3)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]
+# The values pipelines carry, their schemas, rendering and JSON.
+carv-value = { path = "../../crates/carv-value" }
+# Reads a program's `.carv_schema` section (P6.2).
+carv-elf = { path = "../../crates/carv-elf" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+carv-rt = { path = "../../crates/carv-rt" }
+# The program archive `svcmgr` maps in (`programs=`).
+carv-initrd = { path = "../../crates/carv-initrd" }
+svcmgr = { path = "../../services/svcmgr" }
+
+[build-dependencies]
+# Encodes the program's command schema for `.carv_schema` (P6.2).
+carv-value = { path = "../../crates/carv-value" }

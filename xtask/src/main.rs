@@ -11,7 +11,7 @@
 //! - `run [--release] [--bios] [--debug] [--timeout SECS] [--cmdline STR]`: boot the image in QEMU
 //!   with serial on stdio. Uses KVM when `/dev/kvm` is usable, TCG otherwise.
 //!
-//! - `smoke [--release] [--timeout SECS]`: boot the UEFI, BIOS, hello, restart, console, blk
+//! - `smoke [--release] [--timeout SECS]`: boot the UEFI, BIOS, hello, restart, console, shell, blk
 //!   (two boots on one fresh data disk), panic, double-fault, page-fault, stack-overflow and
 //!   out-of-memory scenarios in QEMU and check the serial output.
 //! - `docs-gate [--base REF] [--repo PATH]`: fail when code changed without matching documentation
@@ -53,7 +53,8 @@ const USERLAND_PACKAGES: &[&str] = &[INIT_PACKAGE, "hello"];
 /// `chatter` (console, `userland/chatter`, P3.4) and `blkcheck` (block device,
 /// `userland/blkcheck`, P4.1), `randcheck` (random numbers, `userland/randcheck`, P4.3) and
 /// `date` (wall-clock time, `userland/date`, P4.4), and the versioned object store `vstore`
-/// with its test client `vstorecheck` (`userland/vstorecheck`, P5.5).
+/// with its test client `vstorecheck` (`userland/vstorecheck`, P5.5), and the typed shell `sh`
+/// (`userland/sh`) with the first program it runs, `echo` (`userland/echo`, P6.3).
 /// `svcmgr` is started by `init` and starts the others as `svcmgr.conf` lists them.
 const SERVICE_PACKAGES: &[&str] = &[
     "svcmgr",
@@ -68,6 +69,8 @@ const SERVICE_PACKAGES: &[&str] = &[
     "date",
     "vstore",
     "vstorecheck",
+    "sh",
+    "echo",
 ];
 /// The `svcmgr.conf` of every image except the smoke scenarios that need another: the console
 /// service on COM1 (ports 0x3f8-0x3ff, interrupt 4), the block device service on the
@@ -106,6 +109,15 @@ const VSTORE_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x
 const CONSOLE_SERVICES: &str = "cons memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      chat1 binary=chatter arg=1 console restart=no\n\
      chat2 binary=chatter arg=2 console restart=no\n";
+/// The `shell` smoke scenario's (and `run --shell`'s) `svcmgr.conf`: the console and `sh`, which
+/// may start `echo` and pass its console on (P6.3).
+const SHELL_SERVICES: &str = "cons memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
+     sh   memory=8M cpu=2ms console delegate programs=echo\n";
+/// What the `shell` scenario types once `sh` is ready: a pipeline, the same line again from the
+/// history (up arrow), typed values, a schema as JSON, a command that does not exist, an
+/// edited line (backspace) and a program's help.
+const SHELL_INPUT: &[u8] = b"echo 1 2 3 | count\r\x1b[A\recho hi \"two words\" 4.5\r\
+    describe echo --json\rnosuch\recho 1 2 | count | countx\x7f\rhelp echo\r";
 /// What the `console` scenario types once `chatter 2` waits for a line.
 const CONSOLE_INPUT: &[u8] = b"hello cons\r";
 /// Start of the top 2 GiB of the address space, where `kernel/linker.ld` places the kernel.
@@ -233,10 +245,11 @@ fn print_help() {
         "                                   Build a ring-3 program and print the command schema it embeds"
     );
     println!("    --json      print the schema as JSON");
-    println!("  run [--release] [--bios] [--debug] [--timeout SECS] [--cmdline STR]");
+    println!("  run [--release] [--bios] [--debug] [--shell] [--timeout SECS] [--cmdline STR]");
     println!("                                   Boot the image in QEMU, serial on stdio");
     println!("    --bios      boot with SeaBIOS instead of OVMF (UEFI)");
     println!("    --debug     log interrupts and CPU resets to target/qemu.log");
+    println!("    --shell     boot the console and the typed shell `sh` instead of the services");
     println!("    --timeout   kill QEMU after SECS seconds and exit {EXIT_TIMEOUT}");
     println!("    --cmdline   kernel command line passed through Limine (e.g. panic-test)");
     println!("  smoke [--release] [--timeout SECS]");
@@ -948,6 +961,8 @@ struct RunOpts {
     iso: Option<PathBuf>,
     /// Attach this data disk instead of `target/data.img`.
     disk: Option<PathBuf>,
+    /// Boot with [`SHELL_SERVICES`]: the console and the shell.
+    shell: bool,
 }
 
 fn parse_run_opts(args: &[String]) -> Result<RunOpts, String> {
@@ -959,6 +974,7 @@ fn parse_run_opts(args: &[String]) -> Result<RunOpts, String> {
         cmdline: String::new(),
         iso: None,
         disk: None,
+        shell: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -966,6 +982,7 @@ fn parse_run_opts(args: &[String]) -> Result<RunOpts, String> {
             "--release" => opts.release = true,
             "--bios" => opts.bios = true,
             "--debug" => opts.debug = true,
+            "--shell" => opts.shell = true,
             "--iso" => opts.iso = Some(PathBuf::from(it.next().ok_or("--iso needs a path")?)),
             "--cmdline" => {
                 opts.cmdline = it.next().ok_or("--cmdline needs a value")?.clone();
@@ -988,11 +1005,20 @@ fn run(args: &[String]) -> Result<(), String> {
     let opts = parse_run_opts(args)?;
     let iso = match &opts.iso {
         Some(p) => {
+            if opts.shell {
+                return Err(
+                    "--shell cannot be combined with --iso (the services are baked into the image)"
+                        .into(),
+                );
+            }
             if !opts.cmdline.is_empty() {
                 return Err("--cmdline cannot be combined with --iso (the command line is baked into the image)".into());
             }
             ensure_data_disk()?;
             p.clone()
+        }
+        None if opts.shell => {
+            build_image_with(opts.release, &opts.cmdline, INIT_PACKAGE, SHELL_SERVICES)?
         }
         None => build_image(opts.release, &opts.cmdline)?,
     };
@@ -1162,7 +1188,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 13 files",
+            "svcmgr: initrd holds 15 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
             "cons: console up (run 1)",
@@ -1198,7 +1224,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 13 files",
+            "svcmgr: initrd holds 15 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
             "cons: console up (run 1)",
@@ -1258,6 +1284,24 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         ],
         input: Some(("chatter 2: waiting for a line", CONSOLE_INPUT)),
         check: Some(check_console_lines),
+        reboot: None,
+    },
+    Scenario {
+        name: "shell",
+        bios: false,
+        cmdline: "",
+        root_task: INIT_PACKAGE,
+        services: SHELL_SERVICES,
+        expect: &[
+            "sh: ready (1 programs",
+            "two words",
+            "\"summary\": \"Write each argument to the pipeline as a value\"",
+            "sh: nosuch: no such command",
+            "sh> echo 1 2 | count | countx\x08 \x08\r\n",
+            "usage: echo [<values>]",
+        ],
+        input: Some(("sh: ready (1 programs", SHELL_INPUT)),
+        check: Some(check_shell),
         reboot: None,
     },
     Scenario {
@@ -1500,6 +1544,25 @@ fn check_vstore_provenance(log: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The `shell` scenario's check (P6.3): `echo 1 2 3 | count` printed `3` twice (typed, then
+/// again from the history), the typed values came out one per line with their types kept,
+/// and the last pipeline (`… | count | count`, after a backspace) printed `1`.
+fn check_shell(log: &str) -> Result<(), String> {
+    let lines: Vec<&str> = log.lines().map(str::trim_end).collect();
+    let threes = lines.iter().filter(|l| **l == "3").count();
+    if threes < 2 {
+        return Err(format!(
+            "`echo 1 2 3 | count` should print 3 twice (typed and from history), saw {threes}"
+        ));
+    }
+    for want in [["hi", "two words", "4.5"].as_slice(), &["1"]] {
+        if !lines.windows(want.len()).any(|w| w == want) {
+            return Err(format!("expected the lines {want:?} in the shell's output"));
+        }
+    }
+    Ok(())
+}
+
 /// The `console` scenario's check: every line each `chatter` wrote arrived whole, although the
 /// two copies wrote them at the same time and in pieces (`userland/chatter`).
 fn check_console_lines(log: &str) -> Result<(), String> {
@@ -1598,6 +1661,7 @@ fn run_smoke(release: bool, timeout: Duration, iso: Option<&Path>) -> Result<(),
             cmdline: sc.cmdline.to_string(),
             iso: None,
             disk,
+            shell: false,
         };
         let started = Instant::now();
         let mut cmd = qemu_command(&iso, &opts)?;
@@ -2141,6 +2205,7 @@ fn perf(args: &[String]) -> Result<(), String> {
             cmdline: String::new(),
             iso: None,
             disk: None,
+            shell: false,
         };
         let mut cmd = qemu_command(&iso, &opts)?;
         let (out, timing) = boot_timing(
@@ -2369,7 +2434,7 @@ fn test(args: &[String]) -> Result<(), String> {
     }
     if opts.integration {
         results.push((
-            "boot smoke (UEFI, BIOS, hello, restart, console, blk, rand, date, vstore, panic, double fault, page fault, stack overflow, OOM)",
+            "boot smoke (UEFI, BIOS, hello, restart, console, shell, blk, rand, date, vstore, panic, double fault, page fault, stack overflow, OOM)",
             run_smoke(opts.release, opts.timeout, None)
                 .map(|()| format!("{} scenarios passed", SMOKE_SCENARIOS.len())),
         ));
@@ -2439,6 +2504,7 @@ fn kernel_tests(opts: &TestOpts) -> Result<String, String> {
         cmdline: String::new(),
         iso: None,
         disk: None,
+        shell: false,
     };
     let mut cmd = qemu_command(&iso, &run_opts)?;
     let (output, status) = run_qemu_until_exit(&mut cmd, opts.timeout)?;
