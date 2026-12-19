@@ -185,6 +185,14 @@ name = "carv-rtc"
 version = "0.1.1"
 
 [[package]]
+name = "carv-value"
+version = "0.1.1"
+dependencies = [
+ "carv-rtc",
+ "proptest",
+]
+
+[[package]]
 name = "carv-virtio"
 version = "0.1.1"
 dependencies = [

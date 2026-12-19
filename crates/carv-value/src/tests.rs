@@ -1,0 +1,401 @@
+extern crate std;
+
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use proptest::prelude::*;
+
+use crate::cbor::{self, DecodeError, ErrorKind, decode, encode};
+use crate::render::{duration, size, time};
+use crate::schema::{Arg, ArgKind, Schema, SchemaError, Type};
+use crate::{ShapeError, Table, Value};
+
+fn s(x: &str) -> String {
+    String::from(x)
+}
+
+// ---------------------------------------------------------------- CBOR
+
+#[test]
+fn scalars_encode_to_the_expected_bytes() {
+    let cases: Vec<(Value, Vec<u8>)> = vec![
+        (Value::Null, vec![0xf6]),
+        (Value::Bool(false), vec![0xf4]),
+        (Value::Bool(true), vec![0xf5]),
+        (Value::Int(0), vec![0x00]),
+        (Value::Int(23), vec![0x17]),
+        (Value::Int(24), vec![0x18, 24]),
+        (Value::Int(256), vec![0x19, 0x01, 0x00]),
+        (Value::Int(-1), vec![0x20]),
+        (Value::Int(-500), vec![0x39, 0x01, 0xf3]),
+        (
+            Value::Int(i64::MIN),
+            vec![0x3b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        ),
+        (Value::Float(1.5), vec![0xfb, 0x3f, 0xf8, 0, 0, 0, 0, 0, 0]),
+        (
+            Value::Float(f64::from_bits(0x7ff0_0000_0000_0001)),
+            vec![0xfb, 0x7f, 0xf8, 0, 0, 0, 0, 0, 0],
+        ),
+        (Value::from("hi"), vec![0x62, b'h', b'i']),
+        (Value::Bytes(vec![1, 2]), vec![0x42, 1, 2]),
+        (
+            Value::Size(1536),
+            vec![0xda, 0x43, 0x41, 0x52, 0x03, 0x19, 0x06, 0x00],
+        ),
+        (Value::CapRef(2), vec![0xda, 0x43, 0x41, 0x52, 0x05, 0x02]),
+        (
+            Value::Path(s("a")),
+            vec![0xda, 0x43, 0x41, 0x52, 0x04, 0x61, b'a'],
+        ),
+        (Value::Time(-1), vec![0xda, 0x43, 0x41, 0x52, 0x01, 0x20]),
+        (Value::Duration(5), vec![0xda, 0x43, 0x41, 0x52, 0x02, 0x05]),
+    ];
+    for (v, bytes) in cases {
+        assert_eq!(encode(&v), bytes, "{v:?}");
+        assert_eq!(decode(&bytes).unwrap(), v, "{bytes:02x?}");
+    }
+}
+
+#[test]
+fn containers_encode_in_order() {
+    let rec = Value::record([("b", Value::Int(1)), ("a", Value::Null)]).unwrap();
+    assert_eq!(encode(&rec), [0xa2, 0x61, b'b', 0x01, 0x61, b'a', 0xf6]);
+    let table = Value::table(["n"], [[Value::Int(7)]]).unwrap();
+    assert_eq!(
+        encode(&table),
+        [
+            0xda, 0x43, 0x41, 0x52, 0x06, 0x82, 0x81, 0x61, b'n', 0x81, 0x81, 0x07
+        ]
+    );
+    assert_eq!(decode(&encode(&table)).unwrap(), table);
+    let list = Value::List(vec![Value::Int(1), Value::List(vec![])]);
+    assert_eq!(encode(&list), [0x82, 0x01, 0x80]);
+}
+
+fn kind_of(bytes: &[u8]) -> ErrorKind {
+    decode(bytes).unwrap_err().kind
+}
+
+#[test]
+fn the_decoder_accepts_only_the_one_encoding() {
+    // Longer heads than needed.
+    assert_eq!(kind_of(&[0x18, 0x05]), ErrorKind::NotShortest);
+    assert_eq!(kind_of(&[0x19, 0x00, 0xff]), ErrorKind::NotShortest);
+    assert_eq!(
+        kind_of(&[0x61 + 0x1f - 0x1f, b'a', 0x00]),
+        ErrorKind::Trailing
+    );
+    assert_eq!(kind_of(&[0x78, 0x01, b'a']), ErrorKind::NotShortest);
+    // Indefinite lengths, other simple values and float widths, reserved information.
+    assert_eq!(kind_of(&[0x9f, 0xff]), ErrorKind::Unsupported);
+    assert_eq!(kind_of(&[0x5f, 0xff]), ErrorKind::Unsupported);
+    assert_eq!(kind_of(&[0xf7]), ErrorKind::Unsupported);
+    assert_eq!(kind_of(&[0xf8, 0x20]), ErrorKind::Unsupported);
+    assert_eq!(kind_of(&[0xf9, 0x3c, 0x00]), ErrorKind::Unsupported);
+    assert_eq!(kind_of(&[0xfa, 0x3f, 0xc0, 0, 0]), ErrorKind::Unsupported);
+    assert_eq!(kind_of(&[0x1c]), ErrorKind::Unsupported);
+    // A NaN other than the canonical one.
+    assert_eq!(
+        kind_of(&[0xfb, 0x7f, 0xf0, 0, 0, 0, 0, 0, 1]),
+        ErrorKind::OutOfRange
+    );
+    // Integers beyond i64, capability indexes beyond u32.
+    assert_eq!(
+        kind_of(&[0x1b, 0x80, 0, 0, 0, 0, 0, 0, 0]),
+        ErrorKind::OutOfRange
+    );
+    assert_eq!(
+        kind_of(&[0x3b, 0x80, 0, 0, 0, 0, 0, 0, 0]),
+        ErrorKind::OutOfRange
+    );
+    assert_eq!(
+        kind_of(&[0xda, 0x43, 0x41, 0x52, 0x05, 0x1b, 0, 0, 0, 1, 0, 0, 0, 0]),
+        ErrorKind::OutOfRange
+    );
+    // Unknown tags and tags around the wrong item.
+    assert_eq!(kind_of(&[0xc1, 0x00]), ErrorKind::BadTag);
+    assert_eq!(
+        kind_of(&[0xda, 0x43, 0x41, 0x52, 0x03, 0x20]),
+        ErrorKind::BadTag
+    );
+    assert_eq!(
+        kind_of(&[0xda, 0x43, 0x41, 0x52, 0x04, 0x01]),
+        ErrorKind::BadTag
+    );
+    // Text that is not UTF-8; keys that are not text or repeat.
+    assert_eq!(kind_of(&[0x61, 0xff]), ErrorKind::InvalidUtf8);
+    assert_eq!(kind_of(&[0xa1, 0x01, 0x01]), ErrorKind::KeyNotText);
+    assert_eq!(
+        kind_of(&[0xa2, 0x61, b'a', 0x01, 0x61, b'a', 0x02]),
+        ErrorKind::DuplicateName
+    );
+    // Ragged tables, repeated columns.
+    let tag = [0xda, 0x43, 0x41, 0x52, 0x06];
+    let with = |body: &[u8]| [&tag[..], body].concat();
+    assert_eq!(
+        kind_of(&with(&[0x82, 0x81, 0x61, b'n', 0x81, 0x82, 0x01, 0x02])),
+        ErrorKind::BadTable
+    );
+    assert_eq!(
+        kind_of(&with(&[0x82, 0x82, 0x61, b'n', 0x61, b'n', 0x80])),
+        ErrorKind::DuplicateName
+    );
+    assert_eq!(kind_of(&with(&[0x81, 0x80])), ErrorKind::BadTable);
+    // Truncation and trailing bytes.
+    assert_eq!(kind_of(&[]), ErrorKind::Truncated);
+    assert_eq!(kind_of(&[0x62, b'a']), ErrorKind::Truncated);
+    assert_eq!(kind_of(&[0x00, 0x00]), ErrorKind::Trailing);
+    // A huge claimed length costs nothing: it is refused before anything is allocated.
+    assert_eq!(
+        kind_of(&[0x9b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+        ErrorKind::Truncated
+    );
+}
+
+#[test]
+fn nesting_is_limited() {
+    let mut v = Value::Null;
+    for _ in 0..cbor::MAX_DEPTH {
+        v = Value::List(vec![v]);
+    }
+    assert_eq!(decode(&encode(&v)).unwrap(), v);
+    let deeper = Value::List(vec![v]);
+    assert_eq!(
+        decode(&encode(&deeper)),
+        Err(DecodeError {
+            at: cbor::MAX_DEPTH,
+            kind: ErrorKind::TooDeep
+        })
+    );
+}
+
+#[test]
+fn shapes_are_checked_when_built() {
+    assert_eq!(
+        Value::record([("a", Value::Null), ("a", Value::Null)]),
+        Err(ShapeError::DuplicateName(s("a")))
+    );
+    assert_eq!(
+        Table::new(vec![s("a"), s("b")], vec![vec![Value::Null]]),
+        Err(ShapeError::RowLength { row: 0, len: 1 })
+    );
+    assert_eq!(
+        Table::new(vec![s("a"), s("a")], vec![]),
+        Err(ShapeError::DuplicateName(s("a")))
+    );
+    let t = Table::new(vec![s("a")], vec![vec![Value::Int(1)]]).unwrap();
+    let rec: Vec<Vec<(&str, &Value)>> = t.records().collect();
+    assert_eq!(rec, [vec![("a", &Value::Int(1))]]);
+}
+
+#[test]
+fn nans_are_equal_and_signed_zeroes_are_not() {
+    assert_eq!(Value::Float(f64::NAN), Value::Float(-f64::NAN));
+    assert_ne!(Value::Float(0.0), Value::Float(-0.0));
+    assert_ne!(Value::Int(1), Value::Size(1));
+    assert_ne!(Value::Str(s("a")), Value::Path(s("a")));
+}
+
+fn arb_name() -> impl Strategy<Value = String> {
+    "[a-z]{1,6}"
+}
+
+fn arb_value() -> impl Strategy<Value = Value> {
+    let leaf = prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::Bool),
+        any::<i64>().prop_map(Value::Int),
+        any::<f64>().prop_map(Value::Float),
+        ".{0,12}".prop_map(Value::Str),
+        proptest::collection::vec(any::<u8>(), 0..16).prop_map(Value::Bytes),
+        any::<i64>().prop_map(Value::Time),
+        any::<i64>().prop_map(Value::Duration),
+        any::<u64>().prop_map(Value::Size),
+        "[a-z/]{0,12}".prop_map(Value::Path),
+        any::<u32>().prop_map(Value::CapRef),
+    ];
+    leaf.prop_recursive(4, 48, 6, |inner| {
+        prop_oneof![
+            proptest::collection::vec(inner.clone(), 0..6).prop_map(Value::List),
+            proptest::collection::btree_map(arb_name(), inner.clone(), 0..5)
+                .prop_map(|m| Value::Record(m.into_iter().collect())),
+            (1usize..4, 0usize..4).prop_flat_map(move |(cols, rows)| {
+                (
+                    proptest::collection::btree_set(arb_name(), cols),
+                    proptest::collection::vec(
+                        proptest::collection::vec(inner.clone(), cols..=cols),
+                        rows,
+                    ),
+                )
+                    .prop_map(|(names, rows)| {
+                        let names: Vec<String> = names.into_iter().collect();
+                        // The set may have fewer names than asked for: cut rows to fit.
+                        let rows = rows
+                            .into_iter()
+                            .map(|mut r| {
+                                r.truncate(names.len());
+                                r
+                            })
+                            .collect();
+                        Value::Table(Table::new(names, rows).unwrap())
+                    })
+            }),
+        ]
+    })
+}
+
+proptest! {
+    #[test]
+    fn every_value_round_trips(v in arb_value()) {
+        let bytes = encode(&v);
+        prop_assert_eq!(decode(&bytes).unwrap(), v.clone());
+        // And the encoding is the only one: re-encoding the decoded value gives the same bytes.
+        prop_assert_eq!(encode(&decode(&bytes).unwrap()), bytes);
+    }
+
+    #[test]
+    fn whatever_decodes_re_encodes_to_the_same_bytes(
+        bytes in proptest::collection::vec(any::<u8>(), 0..64),
+    ) {
+        if let Ok(v) = decode(&bytes) {
+            prop_assert_eq!(encode(&v), bytes);
+        }
+    }
+
+    #[test]
+    fn damaged_encodings_never_panic(v in arb_value(), at in any::<usize>(), byte in any::<u8>()) {
+        let mut bytes = encode(&v);
+        let i = at % bytes.len();
+        bytes[i] = byte;
+        let _ = decode(&bytes);
+        let _ = decode(&bytes[..i]);
+    }
+}
+
+// ---------------------------------------------------------------- schema
+
+fn ls_schema() -> Schema {
+    Schema {
+        name: s("ls"),
+        summary: s("List a directory"),
+        args: vec![
+            Arg {
+                name: s("path"),
+                kind: ArgKind::Positional,
+                ty: Type::Optional(Box::new(Type::Path)),
+                required: false,
+                doc: s("Directory to list (default: the current one)"),
+            },
+            Arg {
+                name: s("all"),
+                kind: ArgKind::Switch,
+                ty: Type::Bool,
+                required: false,
+                doc: s("Include names starting with a dot"),
+            },
+        ],
+        input: Type::Null,
+        output: Type::Table(vec![
+            (s("name"), Type::Str),
+            (s("kind"), Type::Str),
+            (s("size"), Type::Size),
+            (s("modified"), Type::Time),
+        ]),
+        caps: vec![s("vstore:read")],
+    }
+}
+
+#[test]
+fn schemas_round_trip_through_values_and_bytes() {
+    let schema = ls_schema();
+    assert_eq!(Schema::from_value(&schema.to_value()).unwrap(), schema);
+    assert_eq!(Schema::decode(&schema.encode()).unwrap(), schema);
+    assert_eq!(
+        schema.output.to_string(),
+        "table{name: str, kind: str, size: size, modified: time}"
+    );
+    assert_eq!(schema.args[0].ty.to_string(), "path?");
+    assert_eq!(
+        Type::List(Box::new(Type::Record(vec![(s("a"), Type::Int)]))).to_string(),
+        "list<record{a: int}>"
+    );
+}
+
+#[test]
+fn malformed_schemas_are_refused() {
+    let mut v = ls_schema().to_value();
+    if let Value::Record(fields) = &mut v {
+        fields.retain(|(n, _)| n != "caps");
+    }
+    assert_eq!(Schema::from_value(&v), Err(SchemaError::Field("caps")));
+    assert_eq!(
+        Type::from_value(&Value::from("integer")),
+        Err(SchemaError::UnknownType(s("integer")))
+    );
+    assert!(Type::from_value(&Value::Int(1)).is_err());
+    assert!(matches!(
+        Schema::decode(&[0xff]),
+        Err(SchemaError::Decode(_))
+    ));
+    assert!(Schema::from_value(&Value::Null).is_err());
+}
+
+#[test]
+fn types_accept_matching_values() {
+    let row = |n: &str, sz: u64| [Value::from(n), Value::Size(sz)];
+    let table = Value::table(["name", "size"], [row("a", 1), row("b", 2)]).unwrap();
+    let t = Type::Table(vec![(s("size"), Type::Size)]);
+    assert!(t.accepts(&table));
+    assert!(!Type::Table(vec![(s("size"), Type::Int)]).accepts(&table));
+    assert!(!Type::Table(vec![(s("owner"), Type::Str)]).accepts(&table));
+    let rec = Value::record([("a", Value::Int(1)), ("b", Value::Null)]).unwrap();
+    assert!(Type::Record(vec![(s("a"), Type::Int)]).accepts(&rec));
+    assert!(!Type::Record(vec![(s("c"), Type::Int)]).accepts(&rec));
+    assert!(Type::Optional(Box::new(Type::Int)).accepts(&Value::Null));
+    assert!(Type::Optional(Box::new(Type::Int)).accepts(&Value::Int(3)));
+    assert!(!Type::Int.accepts(&Value::Size(3)));
+    assert!(Type::List(Box::new(Type::Int)).accepts(&Value::List(vec![Value::Int(1)])));
+    assert!(!Type::List(Box::new(Type::Int)).accepts(&Value::List(vec![Value::Null])));
+    assert!(Type::Any.accepts(&table));
+    assert!(Type::Cap.accepts(&Value::CapRef(0)));
+}
+
+proptest! {
+    #[test]
+    fn every_value_has_the_type_of_its_kind(v in arb_value()) {
+        let t = Type::from_value(&Value::from(v.kind()));
+        // Containers have no plain-name type; scalars do, and accept their own values.
+        if let Ok(t) = t {
+            prop_assert!(t.accepts(&v));
+        }
+        prop_assert!(Type::Any.accepts(&v));
+    }
+}
+
+// ---------------------------------------------------------------- units
+
+#[test]
+fn sizes_durations_and_times_read_like_a_person_would_write_them() {
+    assert_eq!(size(0), "0 B");
+    assert_eq!(size(1023), "1023 B");
+    assert_eq!(size(1024), "1.0 KiB");
+    assert_eq!(size(1536), "1.5 KiB");
+    assert_eq!(size(1024 * 1024 - 1), "1.0 MiB");
+    assert_eq!(size(5 << 30), "5.0 GiB");
+    assert_eq!(size(u64::MAX), "16.0 EiB");
+    assert_eq!(duration(0), "0ns");
+    assert_eq!(duration(999), "999ns");
+    assert_eq!(duration(1_500), "1µs");
+    assert_eq!(duration(250_000_000), "250ms");
+    assert_eq!(duration(3_723_000_000_000), "1h 2m 3s");
+    assert_eq!(duration(86_400_000_000_000 + 5_000_000_000), "1d 5s");
+    assert_eq!(duration(-300_000_000_000), "-5m");
+    assert_eq!(duration(i64::MIN), "-106751d 23h 47m 16s");
+    assert_eq!(time(0), "1970-01-01 00:00:00");
+    assert_eq!(time(1_797_635_380_123_000_000), "2026-12-18 23:09:40");
+    assert_eq!(time(-1), "1969-12-31 23:59:59");
+    assert_eq!(time(i64::MAX), "2262-04-11 23:47:16");
+}
