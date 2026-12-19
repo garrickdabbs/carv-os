@@ -12,6 +12,8 @@
 //!   installed with `console::set_console_cap`, to a console server ([`console`]).
 //!
 //! - typed IPC request/response helpers and a server loop ([`ipc`], P3.2);
+//! - [`pipe`]: a pipeline stage's arguments, input and output values, served by the shell
+//!   (P6.3);
 //! - [`spawn`]: load an ELF image into a new process with its own budget, address space and
 //!   CSpace, holding only the capabilities the parent grants, and [`slots`] to hand out the
 //!   parent's own CSpace slots (P3.3).
@@ -35,6 +37,8 @@
 #![deny(missing_docs)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+extern crate alloc;
+
 #[cfg(test)]
 extern crate std;
 
@@ -44,6 +48,7 @@ pub mod console;
 pub mod error;
 pub mod heap;
 pub mod ipc;
+pub mod pipe;
 pub mod slots;
 pub mod spawn;
 pub mod sync;

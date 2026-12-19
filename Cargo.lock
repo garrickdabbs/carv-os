@@ -179,6 +179,7 @@ version = "0.1.1"
 dependencies = [
  "carv-abi",
  "carv-elf",
+ "carv-value",
  "linked_list_allocator",
 ]
 
@@ -343,6 +344,14 @@ dependencies = [
  "block-buffer",
  "const-oid",
  "crypto-common",
+]
+
+[[package]]
+name = "echo"
+version = "0.1.1"
+dependencies = [
+ "carv-rt",
+ "carv-value",
 ]
 
 [[package]]
@@ -727,6 +736,17 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "sh"
+version = "0.1.1"
+dependencies = [
+ "carv-elf",
+ "carv-initrd",
+ "carv-rt",
+ "carv-value",
+ "svcmgr",
 ]
 
 [[package]]

@@ -20,7 +20,8 @@ mod console {
 
     use carv_rt::carv_abi::{Message, ObjectType, init};
     use carv_rt::console::{
-        INPUT, LINE, LINE_PART, MAX_CHUNK, NOTHING, READ, WRITE, decode_payload, encode_labelled,
+        INPUT, LINE, LINE_PART, MAX_CHUNK, NOTHING, RAW, RAW_BYTES, READ, WRITE, WRITE_NOW,
+        decode_payload, encode_labelled,
     };
     use carv_rt::{println, runtime, sys};
     use cons::{LineDiscipline, Outputs};
@@ -167,6 +168,26 @@ mod console {
                     }
                 }
                 Message::default()
+            }
+            WRITE_NOW => {
+                if let Some(n) = decode_payload(message, &mut bytes) {
+                    outputs.write_now(badge, &bytes[..n], emit);
+                }
+                Message::default()
+            }
+            RAW => {
+                if let Some(1) = decode_payload(message, &mut bytes) {
+                    keyboard.set_raw(badge, bytes[0] == 1);
+                }
+                encode_labelled(NOTHING, &[]).unwrap_or_default()
+            }
+            READ if keyboard.raw_owner() == Some(badge) => {
+                match keyboard.read_raw(badge, MAX_CHUNK) {
+                    Some(chunk) if !chunk.is_empty() => {
+                        encode_labelled(RAW_BYTES, &chunk).unwrap_or_default()
+                    }
+                    _ => encode_labelled(NOTHING, &[]).unwrap_or_default(),
+                }
             }
             READ => match keyboard.read(badge, MAX_CHUNK) {
                 Some((chunk, end)) => {

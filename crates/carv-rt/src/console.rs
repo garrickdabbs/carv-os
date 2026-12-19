@@ -18,6 +18,12 @@
 //! | [`LINE_PART`] | reply | part of a longer line; `READ` again for more |
 //! | [`NOTHING`] | reply | no complete line yet |
 //! | [`INPUT`] | cons → cons | raw bytes from the UART (only from `cons`'s own unbadged capability) |
+//! | [`WRITE_NOW`] | client → cons (`send`) | output bytes printed at once, after what the client left unfinished (a prompt, a line editor's echo; P6.3) |
+//! | [`RAW`] | client → cons (`call`) | one byte, 1 or 0: take raw input for this client, or give it back (P6.3); replies [`NOTHING`] |
+//! | [`RAW_BYTES`] | reply to the raw client's `READ` | bytes as typed, not echoed or edited |
+//!
+//! While a client holds raw input, `cons` neither echoes nor edits what is typed and only that
+//! client's `READ` gets it ([`RAW_BYTES`]); a later `RAW` from any client takes raw input over.
 
 use carv_abi::{MESSAGE_WORDS, Message, MessageInfo};
 
@@ -33,6 +39,12 @@ pub const LINE_PART: u64 = 4;
 pub const NOTHING: u64 = 5;
 /// Message label of raw input bytes, sent inside the console service.
 pub const INPUT: u64 = 6;
+/// Message label of output to print at once (P6.3).
+pub const WRITE_NOW: u64 = 7;
+/// Message label of a request to take (payload byte 1) or give back (0) raw input (P6.3).
+pub const RAW: u64 = 8;
+/// Reply label: raw bytes typed on the console, for the client holding raw input (P6.3).
+pub const RAW_BYTES: u64 = 9;
 /// Most bytes one [`WRITE`] message carries (five payload words).
 pub const MAX_CHUNK: usize = 8 * (MESSAGE_WORDS - 1);
 
@@ -86,7 +98,10 @@ pub fn decode_payload(message: &Message, out: &mut [u8; MAX_CHUNK]) -> Option<us
 }
 
 #[cfg(target_os = "none")]
-pub use target::{Console, console_cap, read_line, set_console_cap, use_debug_console};
+pub use target::{
+    Console, console_cap, read_line, read_raw, set_console_cap, set_raw, use_debug_console,
+    write_now,
+};
 
 #[cfg(target_os = "none")]
 #[doc(hidden)]
@@ -97,7 +112,10 @@ mod target {
     use core::fmt;
     use core::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{LINE, LINE_PART, MAX_CHUNK, NOTHING, READ, decode_payload, encode};
+    use super::{
+        LINE, LINE_PART, MAX_CHUNK, NOTHING, RAW, RAW_BYTES, READ, WRITE_NOW, decode_payload,
+        encode, encode_labelled,
+    };
     use crate::error::{Result, SysError, check};
     use crate::sys;
 
@@ -203,6 +221,51 @@ mod target {
                         return Ok(len);
                     }
                 }
+                NOTHING => sys::yield_now(),
+                _ => return Err(no_console()),
+            }
+        }
+    }
+
+    /// Prints `bytes` on the console at once, after anything this program wrote since its last
+    /// newline ([`WRITE_NOW`](super::WRITE_NOW)); without a console capability, through
+    /// `debug_putc`.
+    pub fn write_now(bytes: &[u8]) -> Result<()> {
+        let Some(cap) = console_cap() else {
+            bytes.iter().copied().for_each(sys::debug_putc);
+            return Ok(());
+        };
+        for chunk in bytes.chunks(MAX_CHUNK) {
+            if let Some(message) = encode_labelled(WRITE_NOW, chunk) {
+                sys::send(cap, &message)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes raw console input for this program (`on`) or gives it back
+    /// ([`RAW`](super::RAW)).
+    pub fn set_raw(on: bool) -> Result<()> {
+        let Some(cap) = console_cap() else {
+            return Err(no_console());
+        };
+        let mut message = encode_labelled(RAW, &[u8::from(on)]).unwrap_or_default();
+        sys::call(cap, &mut message).map(|_| ())
+    }
+
+    /// Waits until raw input arrives (after [`set_raw`]) and copies up to [`MAX_CHUNK`] bytes of
+    /// it into `buf`, returning how many. Polls the console server, yielding between polls.
+    pub fn read_raw(buf: &mut [u8; MAX_CHUNK]) -> Result<usize> {
+        let Some(cap) = console_cap() else {
+            return Err(no_console());
+        };
+        loop {
+            let mut message = encode_labelled(READ, &[]).unwrap_or_default();
+            match sys::call(cap, &mut message)? {
+                RAW_BYTES => match decode_payload(&message, buf) {
+                    Some(n) if n > 0 => return Ok(n),
+                    _ => sys::yield_now(),
+                },
                 NOTHING => sys::yield_now(),
                 _ => return Err(no_console()),
             }

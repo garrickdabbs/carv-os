@@ -29,6 +29,8 @@
 //! | `principal=<uid>` | the user the service acts for, recorded in its [`identity`] (`vstore` writes it into every commit the service makes) | 0, the system |
 //! | `storage=<n>[K\|M]` | storage its principal may use in `vstore`, in bytes, KiB or MiB; 0 is no limit | 0 |
 //! | `mint` | for a `serves=` service that hands out capabilities of its own (`vstore`): its endpoint comes with `GRANT`, it gets a write-only capability to its own CSpace (slot [`OWN_CSPACE_SLOT`], [`MINT_CSPACE_SLOTS`] slots) to mint badged copies, and a read-only capability to the [`identity`] table (slot [`IDENTITY_SLOT`]) | off |
+//! | `programs=<file>[,<file>…]` | programs the service may start itself (the shell, P6.3): `svcmgr` packs those initrd files into an archive of their own (`carv-initrd`), adds [`USES_FILE`], maps it read-only at `carv_abi::init::INITRD_BASE` and passes its length as the start argument (not with `arg=`); the service gets [`PROGRAMS_CSPACE_SLOTS`] slots for its children's capabilities | none |
+//! | `delegate` | its console and `uses=` capabilities come with `GRANT`, so it can pass them on to programs it starts (the shell, P6.3) | off |
 //! | `restart=no` | leave the service stopped when it ends (for programs that finish) | restart |
 //! | `kill-once` | test hook: kill the service once after it reports ready, to exercise restarts | off |
 //!
@@ -101,6 +103,14 @@ pub const SERVES_SLOT: u64 = carv_abi::init::FIRST_FREE + 5;
 pub const USES_SLOT: u64 = carv_abi::init::FIRST_FREE + 6;
 /// Most endpoints one service may use.
 pub const MAX_USES: usize = 4;
+/// The file in a `programs=` archive that names the service's `uses=` endpoints, one per line
+/// in slot order (from [`USES_SLOT`]), so the service knows what each capability it may pass on
+/// is (the shell's `--grant <name>`, P6.3). Program names cannot contain a `.`, so it never
+/// collides with one.
+pub const USES_FILE: &str = ".uses";
+/// CSpace slots of a service with `programs=`: room for the capabilities of the programs it
+/// starts.
+pub const PROGRAMS_CSPACE_SLOTS: u64 = 256;
 /// The [`identity`] table frame of a `mint` service (read-only).
 pub const IDENTITY_SLOT: u64 = carv_abi::init::FIRST_FREE + 10;
 /// A `mint` service's write-only capability to its own CSpace.
@@ -160,6 +170,10 @@ pub struct Service<'a> {
     pub storage_bytes: u64,
     /// It mints badged copies of the endpoint it serves.
     pub mint: bool,
+    /// Initrd files it may start itself (`programs=`).
+    pub programs: Vec<&'a str>,
+    /// Its console and `uses=` capabilities carry `GRANT` (`delegate`).
+    pub delegate: bool,
 }
 
 /// Which PCI function a `pci=` setting names.
@@ -193,6 +207,8 @@ impl<'a> Service<'a> {
             principal: 0,
             storage_bytes: 0,
             mint: false,
+            programs: Vec::new(),
+            delegate: false,
         }
     }
 }
@@ -306,6 +322,18 @@ pub fn parse_config(text: &str) -> Result<Vec<Service<'_>>, ConfigError<'_>> {
                 }
                 None if word == "kill-once" => service.kill_once = true,
                 None if word == "mint" => service.mint = true,
+                None if word == "delegate" => service.delegate = true,
+                Some(("programs", v)) => {
+                    for file in v.split(',') {
+                        if !is_name(file) {
+                            return Err(bad("bad program name"));
+                        }
+                        if service.programs.contains(&file) {
+                            return Err(bad("program listed twice"));
+                        }
+                        service.programs.push(file);
+                    }
+                }
                 Some(("principal", v)) => {
                     service.principal = parse_number(v).ok_or(bad("bad uid"))?;
                 }
@@ -329,6 +357,14 @@ pub fn parse_config(text: &str) -> Result<Vec<Service<'_>>, ConfigError<'_>> {
                 line,
                 word: "mint",
                 reason: "a mint service needs the run number as its argument, not arg=",
+            });
+        }
+        if !service.programs.is_empty() && (service.arg.is_some() || service.mint) {
+            // Its start argument is the length of its program archive.
+            return Err(ConfigError {
+                line,
+                word: "programs",
+                reason: "a service with programs= gets its archive's length as its argument",
             });
         }
         reserved += service.cpu_ns;
@@ -797,6 +833,22 @@ mod tests {
         assert_eq!(
             exit_reason(carv_abi::thread_exit::DESTROYED),
             "was destroyed"
+        );
+    }
+
+    #[test]
+    fn programs_and_delegate_are_parsed_and_checked() {
+        let s = parse_config("sh console delegate programs=echo,ls\n").unwrap();
+        assert_eq!(s[0].programs, vec!["echo", "ls"]);
+        assert!(s[0].delegate);
+        assert!(!parse_config("x\n").unwrap()[0].delegate);
+        let err = |text| parse_config(text).unwrap_err().reason;
+        assert_eq!(err("sh programs=echo,echo\n"), "program listed twice");
+        assert_eq!(err("sh programs=a/b\n"), "bad program name");
+        assert_eq!(err("sh programs=\n"), "bad program name");
+        assert_eq!(
+            err("sh programs=echo arg=3\n"),
+            "a service with programs= gets its archive's length as its argument"
         );
     }
 }

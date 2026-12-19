@@ -15,6 +15,10 @@
 //!   (backspace, `^U`) and `Enter` (CR, LF or CR LF) completes a line; a client's `READ` takes
 //!   the oldest completed line. A line longer than one reply is read in pieces, and until its
 //!   last piece no other client can read: each line goes whole to one reader.
+//! - **Raw input** (P6.3): a client that asks for raw input (the shell, which edits lines and
+//!   keeps a history itself) gets every typed byte as it is, unechoed, until it gives raw input
+//!   back or another client takes it; its `WRITE_NOW` output (a prompt, its echo) is printed at
+//!   once instead of a line at a time ([`Outputs::write_now`]).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -36,6 +40,8 @@ pub const MAX_LINE: usize = 256;
 pub const MAX_CLIENTS: usize = 64;
 /// Most completed input lines kept for `READ`; older ones are dropped.
 pub const MAX_PENDING_LINES: usize = 16;
+/// Most raw input bytes kept for the raw client; bytes typed past that are dropped.
+pub const MAX_RAW_BYTES: usize = 1024;
 
 /// Per-client output buffers that release whole lines.
 #[derive(Debug, Default)]
@@ -75,6 +81,16 @@ impl Outputs {
         }
     }
 
+    /// Prints `bytes` from client `badge` at once: the client's unfinished line (if any), then
+    /// `bytes`, passed to `emit` together.
+    pub fn write_now(&mut self, badge: u64, bytes: &[u8], mut emit: impl FnMut(&[u8])) {
+        let mut out = self.partial.remove(&badge).unwrap_or_default();
+        out.extend_from_slice(bytes);
+        if !out.is_empty() {
+            emit(&out);
+        }
+    }
+
     /// Bytes client `badge` has written since its last complete line.
     pub fn pending(&self, badge: u64) -> &[u8] {
         self.partial.get(&badge).map_or(&[], Vec::as_slice)
@@ -92,6 +108,10 @@ pub struct LineDiscipline {
     reader: Option<u64>,
     /// The last byte fed was a CR: a LF right after it ends no second line.
     after_cr: bool,
+    /// The client holding raw input, if any.
+    raw_owner: Option<u64>,
+    /// Raw bytes typed for it and not read yet.
+    raw: VecDeque<u8>,
 }
 
 const BACKSPACE: u8 = 0x08;
@@ -108,11 +128,49 @@ impl LineDiscipline {
             offset: 0,
             reader: None,
             after_cr: false,
+            raw_owner: None,
+            raw: VecDeque::new(),
         }
     }
 
-    /// Takes one typed byte and passes what to echo to `echo`.
+    /// Gives raw input to client `owner` (`on`), or takes it back from it (`!on`; a client that
+    /// does not hold raw input changes nothing). Raw bytes not yet read are dropped when raw
+    /// input changes hands.
+    pub fn set_raw(&mut self, owner: u64, on: bool) {
+        if on {
+            if self.raw_owner != Some(owner) {
+                self.raw.clear();
+            }
+            self.raw_owner = Some(owner);
+        } else if self.raw_owner == Some(owner) {
+            self.raw_owner = None;
+            self.raw.clear();
+        }
+    }
+
+    /// The client holding raw input.
+    pub fn raw_owner(&self) -> Option<u64> {
+        self.raw_owner
+    }
+
+    /// Takes up to `max` raw bytes for client `reader`, or `None` if it does not hold raw input.
+    pub fn read_raw(&mut self, reader: u64, max: usize) -> Option<Vec<u8>> {
+        if self.raw_owner != Some(reader) {
+            return None;
+        }
+        let n = max.min(self.raw.len());
+        Some(self.raw.drain(..n).collect())
+    }
+
+    /// Takes one typed byte and passes what to echo to `echo`. While a client holds raw input
+    /// the byte is queued for it instead, unechoed.
     pub fn feed(&mut self, byte: u8, mut echo: impl FnMut(&[u8])) {
+        if self.raw_owner.is_some() {
+            if self.raw.len() < MAX_RAW_BYTES {
+                self.raw.push_back(byte);
+            }
+            return;
+        }
         let after_cr = core::mem::replace(&mut self.after_cr, byte == b'\r');
         match byte {
             // CR LF (what many terminals send for Enter) is one line end, not two.
@@ -347,5 +405,61 @@ mod tests {
             Some((b"1".to_vec(), true)),
             "line 0 was dropped"
         );
+    }
+
+    #[test]
+    fn write_now_prints_the_unfinished_line_and_the_bytes_at_once() {
+        let mut o = Outputs::new();
+        let mut out = Vec::new();
+        o.write(7, b"sh", collect(&mut out));
+        o.write_now(7, b"> ", collect(&mut out));
+        o.write_now(7, b"", collect(&mut out));
+        o.write(7, b"next\n", collect(&mut out));
+        assert_eq!(out, vec![b"sh> ".to_vec(), b"next\n".to_vec()]);
+        assert_eq!(o.pending(7), b"");
+    }
+
+    #[test]
+    fn raw_input_goes_unechoed_to_its_owner_only() {
+        let mut ld = LineDiscipline::new();
+        let mut echoed = Vec::new();
+        ld.feed(b'a', collect(&mut echoed));
+        ld.set_raw(5, true);
+        for &b in b"x\x1b[A\r" {
+            ld.feed(b, collect(&mut echoed));
+        }
+        assert_eq!(echoed, vec![b"a".to_vec()]);
+        assert_eq!(ld.completed(), 0);
+        assert_eq!(ld.read_raw(6, 64), None);
+        assert_eq!(ld.read_raw(5, 2), Some(b"x\x1b".to_vec()));
+        assert_eq!(ld.read_raw(5, 64), Some(b"[A\r".to_vec()));
+        assert_eq!(ld.read_raw(5, 64), Some(Vec::new()));
+        // Another client cannot give it back; the owner can, and cooked input resumes where
+        // it was.
+        ld.set_raw(6, false);
+        assert_eq!(ld.raw_owner(), Some(5));
+        ld.feed(b'q', collect(&mut echoed));
+        ld.set_raw(5, false);
+        assert_eq!(ld.raw_owner(), None);
+        assert_eq!(ld.read_raw(5, 64), None);
+        ld.feed(b'b', collect(&mut echoed));
+        ld.feed(b'\r', collect(&mut echoed));
+        assert_eq!(ld.read(1, 64), Some((b"ab".to_vec(), true)));
+    }
+
+    #[test]
+    fn raw_input_is_capped_and_cleared_when_it_changes_hands() {
+        let mut ld = LineDiscipline::new();
+        ld.set_raw(1, true);
+        for _ in 0..MAX_RAW_BYTES + 10 {
+            ld.feed(b'z', |_| {});
+        }
+        assert_eq!(
+            ld.read_raw(1, usize::MAX).map(|v| v.len()),
+            Some(MAX_RAW_BYTES)
+        );
+        ld.feed(b'y', |_| {});
+        ld.set_raw(2, true);
+        assert_eq!(ld.read_raw(2, 64), Some(Vec::new()));
     }
 }

@@ -1,0 +1,716 @@
+//! The pure parts of `sh`, the CarvOS typed shell (P6.3), unit-tested on the host. The program
+//! itself is `main.rs`.
+//!
+//! - [`LineEditor`]: turns raw console bytes into lines: echo, backspace, `^U`, `^C`, and a
+//!   history browsed with the up and down arrows.
+//! - [`parse`]: a line into a [`Pipeline`] of [`Stage`]s split by `|`: words, `"double"` (with
+//!   `\"`, `\\`, `\n`, `\t`) and `'single'` quoted strings, numbers, `--flags`, and
+//!   `--grant <name>`, which passes the shell's capability called `name` to that stage.
+//! - [`Builtin`]s that run inside the shell: `count`, `describe`, `help`, `history`.
+//! - [`output`]: what a pipeline's values look like at the end: rendered by
+//!   `carv_value::render`, or JSON with `--json`.
+//!
+//! A pipeline runs one stage at a time. An external stage is a program from the shell's archive,
+//! started with only a pipeline capability, the console and the capabilities its `--grant`s
+//! name; its arguments, input and output travel as `carv_value` values over the
+//! `carv_rt::pipe` protocol.
+
+#![no_std]
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+extern crate alloc;
+
+#[cfg(test)]
+extern crate std;
+
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
+
+use carv_value::schema::{Arg, Schema, Type};
+use carv_value::{Value, json, render};
+
+/// Longest line the editor takes.
+pub const MAX_LINE: usize = 256;
+/// Most lines the history keeps.
+pub const MAX_HISTORY: usize = 64;
+/// The prompt.
+pub const PROMPT: &str = "sh> ";
+
+const BELL: u8 = 0x07;
+const CTRL_C: u8 = 0x03;
+const BACKSPACE: u8 = 0x08;
+const DELETE: u8 = 0x7f;
+const KILL_LINE: u8 = 0x15;
+const ESC: u8 = 0x1b;
+
+/// Where the editor is in an escape sequence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Escape {
+    #[default]
+    None,
+    /// After `ESC`.
+    Esc,
+    /// After `ESC [` (a CSI sequence, ended by a byte in `@`..=`~`).
+    Csi,
+}
+
+/// A line editor over raw console input.
+#[derive(Debug, Default)]
+pub struct LineEditor {
+    line: String,
+    history: Vec<String>,
+    /// The history entry shown, while browsing.
+    browsing: Option<usize>,
+    /// The line being typed before browsing started.
+    draft: String,
+    escape: Escape,
+    after_cr: bool,
+}
+
+impl LineEditor {
+    /// An empty line and history.
+    pub const fn new() -> Self {
+        Self {
+            line: String::new(),
+            history: Vec::new(),
+            browsing: None,
+            draft: String::new(),
+            escape: Escape::None,
+            after_cr: false,
+        }
+    }
+
+    /// Takes one typed byte; appends what to echo to `echo` and returns a finished line.
+    /// `Enter` finishes the line (adding it to the history unless it is blank or repeats the
+    /// last entry); `^C` drops it and finishes an empty one.
+    pub fn feed(&mut self, byte: u8, echo: &mut Vec<u8>) -> Option<String> {
+        let after_cr = core::mem::replace(&mut self.after_cr, byte == b'\r');
+        match self.escape {
+            Escape::Esc => {
+                self.escape = if byte == b'[' {
+                    Escape::Csi
+                } else {
+                    Escape::None
+                };
+                return None;
+            }
+            Escape::Csi => {
+                if (0x40..=0x7e).contains(&byte) {
+                    self.escape = Escape::None;
+                    match byte {
+                        b'A' => self.browse_back(echo),
+                        b'B' => self.browse_forward(echo),
+                        _ => {}
+                    }
+                }
+                return None;
+            }
+            Escape::None => {}
+        }
+        match byte {
+            b'\n' if after_cr => None,
+            b'\r' | b'\n' => {
+                echo.extend_from_slice(b"\r\n");
+                let line = core::mem::take(&mut self.line);
+                self.browsing = None;
+                self.draft.clear();
+                if !line.trim().is_empty() && self.history.last() != Some(&line) {
+                    if self.history.len() == MAX_HISTORY {
+                        self.history.remove(0);
+                    }
+                    self.history.push(line.clone());
+                }
+                Some(line)
+            }
+            CTRL_C => {
+                echo.extend_from_slice(b"^C\r\n");
+                self.line.clear();
+                self.browsing = None;
+                self.draft.clear();
+                Some(String::new())
+            }
+            BACKSPACE | DELETE => {
+                if self.line.pop().is_some() {
+                    echo.extend_from_slice(b"\x08 \x08");
+                }
+                None
+            }
+            KILL_LINE => {
+                self.replace("", echo);
+                None
+            }
+            ESC => {
+                self.escape = Escape::Esc;
+                None
+            }
+            0x20..=0x7e => {
+                if self.line.len() < MAX_LINE {
+                    self.line.push(char::from(byte));
+                    echo.push(byte);
+                } else {
+                    echo.push(BELL);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The line being typed.
+    pub fn line(&self) -> &str {
+        &self.line
+    }
+
+    /// The history, oldest first.
+    pub fn history(&self) -> &[String] {
+        &self.history
+    }
+
+    fn browse_back(&mut self, echo: &mut Vec<u8>) {
+        let index = match self.browsing {
+            None if self.history.is_empty() => return echo.push(BELL),
+            None => {
+                self.draft = self.line.clone();
+                self.history.len() - 1
+            }
+            Some(0) => return echo.push(BELL),
+            Some(i) => i - 1,
+        };
+        self.browsing = Some(index);
+        let entry = self.history[index].clone();
+        self.replace(&entry, echo);
+    }
+
+    fn browse_forward(&mut self, echo: &mut Vec<u8>) {
+        let Some(i) = self.browsing else {
+            return echo.push(BELL);
+        };
+        if i + 1 < self.history.len() {
+            self.browsing = Some(i + 1);
+            let entry = self.history[i + 1].clone();
+            self.replace(&entry, echo);
+        } else {
+            self.browsing = None;
+            let draft = core::mem::take(&mut self.draft);
+            self.replace(&draft, echo);
+        }
+    }
+
+    /// Erases the typed line on screen and shows `text` instead.
+    fn replace(&mut self, text: &str, echo: &mut Vec<u8>) {
+        for _ in 0..self.line.len() {
+            echo.extend_from_slice(b"\x08 \x08");
+        }
+        self.line = text.to_owned();
+        echo.extend_from_slice(text.as_bytes());
+    }
+}
+
+/// One stage of a pipeline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stage {
+    /// The command: a built-in or a program.
+    pub name: String,
+    /// Its arguments, as values: quoted words are strings, bare ones numbers where they parse
+    /// as one, `--flags` and other words strings.
+    pub args: Vec<Value>,
+    /// The shell capabilities passed to it (`--grant <name>`), in order.
+    pub grants: Vec<String>,
+}
+
+/// A parsed line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pipeline {
+    /// The stages, in order; empty for a blank line.
+    pub stages: Vec<Stage>,
+    /// Print the result as JSON (`--json` among the last stage's words).
+    pub json: bool,
+}
+
+/// Why a line does not parse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParseError {
+    /// A quote is not closed.
+    UnclosedQuote,
+    /// A `|` with no command before or after it.
+    EmptyStage,
+    /// `--grant` is not followed by a name.
+    GrantWithoutName,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ParseError::UnclosedQuote => "a quote is not closed",
+            ParseError::EmptyStage => "a | has no command on one side",
+            ParseError::GrantWithoutName => "--grant needs the name of a capability",
+        })
+    }
+}
+
+/// A token of a line.
+#[derive(Clone, Debug, PartialEq)]
+enum Token {
+    /// A word, and whether any of it was quoted.
+    Word(String, bool),
+    Pipe,
+}
+
+fn tokenize(line: &str) -> Result<Vec<Token>, ParseError> {
+    let mut tokens = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if c == '|' {
+            chars.next();
+            tokens.push(Token::Pipe);
+            continue;
+        }
+        let mut word = String::new();
+        let mut quoted = false;
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() || c == '|' {
+                break;
+            }
+            chars.next();
+            match c {
+                '"' => {
+                    quoted = true;
+                    loop {
+                        match chars.next().ok_or(ParseError::UnclosedQuote)? {
+                            '"' => break,
+                            '\\' => match chars.next().ok_or(ParseError::UnclosedQuote)? {
+                                'n' => word.push('\n'),
+                                't' => word.push('\t'),
+                                other => word.push(other),
+                            },
+                            other => word.push(other),
+                        }
+                    }
+                }
+                '\'' => {
+                    quoted = true;
+                    loop {
+                        match chars.next().ok_or(ParseError::UnclosedQuote)? {
+                            '\'' => break,
+                            other => word.push(other),
+                        }
+                    }
+                }
+                other => word.push(other),
+            }
+        }
+        tokens.push(Token::Word(word, quoted));
+    }
+    Ok(tokens)
+}
+
+/// The value a bare (unquoted) word stands for: an integer or a decimal number where it parses
+/// as one, otherwise the word as a string.
+pub fn literal(word: &str) -> Value {
+    if let Ok(n) = word.parse::<i64>() {
+        return Value::Int(n);
+    }
+    if word.contains('.')
+        && word.bytes().any(|b| b.is_ascii_digit())
+        && let Ok(f) = word.parse::<f64>()
+        && f.is_finite()
+    {
+        return Value::Float(f);
+    }
+    Value::Str(word.to_string())
+}
+
+/// Parses a line.
+pub fn parse(line: &str) -> Result<Pipeline, ParseError> {
+    let tokens = tokenize(line)?;
+    if tokens.is_empty() {
+        return Ok(Pipeline::default());
+    }
+    let mut pipeline = Pipeline::default();
+    for (index, part) in tokens.split(|t| *t == Token::Pipe).enumerate() {
+        let last = index == tokens.iter().filter(|t| **t == Token::Pipe).count();
+        let mut words = part.iter().map(|t| match t {
+            Token::Word(w, q) => (w.as_str(), *q),
+            Token::Pipe => unreachable!("split on pipes"),
+        });
+        let (name, _) = words.next().ok_or(ParseError::EmptyStage)?;
+        let mut stage = Stage {
+            name: name.to_string(),
+            args: Vec::new(),
+            grants: Vec::new(),
+        };
+        while let Some((word, quoted)) = words.next() {
+            match (word, quoted) {
+                ("--grant", false) => {
+                    let (cap, _) = words.next().ok_or(ParseError::GrantWithoutName)?;
+                    stage.grants.push(cap.to_string());
+                }
+                ("--json", false) if last => pipeline.json = true,
+                (w, true) => stage.args.push(Value::Str(w.to_string())),
+                (w, false) => stage.args.push(literal(w)),
+            }
+        }
+        pipeline.stages.push(stage);
+    }
+    Ok(pipeline)
+}
+
+/// A command the shell runs itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Builtin {
+    /// `count`: how many values came in.
+    Count,
+    /// `describe <cmd>`: a command's schema, as a record.
+    Describe,
+    /// `help [<cmd>]`: a command's help text, or the list of commands.
+    Help,
+    /// `history`: the lines typed so far.
+    History,
+}
+
+impl Builtin {
+    /// Every built-in.
+    pub const ALL: [Builtin; 4] = [
+        Builtin::Count,
+        Builtin::Describe,
+        Builtin::Help,
+        Builtin::History,
+    ];
+
+    /// The built-in called `name`.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|b| b.name() == name)
+    }
+
+    /// Its name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Builtin::Count => "count",
+            Builtin::Describe => "describe",
+            Builtin::Help => "help",
+            Builtin::History => "history",
+        }
+    }
+
+    /// Its schema, as `describe` shows it.
+    pub fn schema(self) -> Schema {
+        match self {
+            Builtin::Count => Schema::new("count", "Count the values that come in")
+                .with_input(Type::Any)
+                .with_output(Type::Int),
+            Builtin::Describe => Schema::new("describe", "Show a command's schema")
+                .with_arg(Arg::positional("command", Type::Str, "The command").required())
+                .with_output(Type::Record(Vec::new())),
+            Builtin::Help => Schema::new("help", "Show a command's help, or list the commands")
+                .with_arg(Arg::positional("command", Type::Str, "The command"))
+                .with_output(Type::Str),
+            Builtin::History => Schema::new("history", "List the lines typed so far")
+                .with_output(Type::List(alloc::boxed::Box::new(Type::Str))),
+        }
+    }
+}
+
+/// What a built-in may ask the shell about.
+pub trait Context {
+    /// The schema of the program called `name` in the shell's archive.
+    fn program_schema(&self, name: &str) -> Option<Schema>;
+    /// The names of the programs in the shell's archive.
+    fn programs(&self) -> Vec<String>;
+    /// The history, oldest first.
+    fn history(&self) -> Vec<String>;
+}
+
+/// The schema of command `name`: a built-in's, or a program's from its `.carv_schema`.
+pub fn schema_of(name: &str, ctx: &dyn Context) -> Option<Schema> {
+    match Builtin::named(name) {
+        Some(b) => Some(b.schema()),
+        None => ctx.program_schema(name),
+    }
+}
+
+/// Runs a built-in on `input`; returns its output values or an error message.
+pub fn run_builtin(
+    builtin: Builtin,
+    args: &[Value],
+    input: Vec<Value>,
+    ctx: &dyn Context,
+) -> Result<Vec<Value>, String> {
+    let command = |args: &[Value]| match args {
+        [Value::Str(name)] => Ok(Some(name.clone())),
+        [] => Ok(None),
+        _ => Err(alloc::format!("{}: give one command name", builtin.name())),
+    };
+    match builtin {
+        Builtin::Count => {
+            if !args.is_empty() {
+                return Err("count: takes no arguments".to_string());
+            }
+            Ok(alloc::vec![Value::Int(input.len() as i64)])
+        }
+        Builtin::Describe => {
+            let name = command(args)?.ok_or("describe: which command?")?;
+            let schema = schema_of(&name, ctx)
+                .ok_or_else(|| alloc::format!("describe: no command called {name}"))?;
+            Ok(alloc::vec![schema.to_value()])
+        }
+        Builtin::Help => match command(args)? {
+            Some(name) => {
+                let schema = schema_of(&name, ctx)
+                    .ok_or_else(|| alloc::format!("help: no command called {name}"))?;
+                Ok(alloc::vec![Value::Str(render::help(&schema))])
+            }
+            None => {
+                let mut text = String::from("built-ins:");
+                for b in Builtin::ALL {
+                    text.push(' ');
+                    text.push_str(b.name());
+                }
+                text.push_str("\nprograms:");
+                for p in ctx.programs() {
+                    text.push(' ');
+                    text.push_str(&p);
+                }
+                text.push_str("\n`help <command>` shows one; `<pipeline> --json` prints JSON\n");
+                Ok(alloc::vec![Value::Str(text)])
+            }
+        },
+        Builtin::History => {
+            if !args.is_empty() {
+                return Err("history: takes no arguments".to_string());
+            }
+            Ok(ctx.history().into_iter().map(Value::Str).collect())
+        }
+    }
+}
+
+/// How a pipeline's result is shown: nothing for no values, one value as itself, several as a
+/// list (a list of records is a table); rendered, or as JSON.
+pub fn output(values: Vec<Value>, json: bool) -> String {
+    let value = match values.len() {
+        0 => return String::new(),
+        1 => values.into_iter().next().unwrap_or(Value::Null),
+        _ => Value::List(values),
+    };
+    if json {
+        json::to_json_pretty(&value)
+    } else {
+        render::render(&value)
+    }
+}
+
+/// Reads the schema a program embeds in its `.carv_schema` section.
+pub fn embedded_schema(elf: &[u8]) -> Option<Schema> {
+    let raw = carv_elf::section(elf, carv_elf::SCHEMA_SECTION).ok()??;
+    Schema::decode(raw).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::vec;
+
+    fn s(x: &str) -> Value {
+        Value::Str(x.to_string())
+    }
+
+    fn type_in(ed: &mut LineEditor, bytes: &[u8]) -> (Vec<u8>, Vec<String>) {
+        let mut echo = Vec::new();
+        let mut lines = Vec::new();
+        for &b in bytes {
+            if let Some(line) = ed.feed(b, &mut echo) {
+                lines.push(line);
+            }
+        }
+        (echo, lines)
+    }
+
+    #[test]
+    fn editor_echoes_edits_and_finishes_lines() {
+        let mut ed = LineEditor::new();
+        let (echo, lines) = type_in(&mut ed, b"ecx\x7fho 1\r\nnext\x15ok\n");
+        assert_eq!(lines, vec!["echo 1".to_string(), "ok".to_string()]);
+        assert_eq!(
+            echo,
+            b"ecx\x08 \x08ho 1\r\nnext\x08 \x08\x08 \x08\x08 \x08\x08 \x08ok\r\n".to_vec()
+        );
+        // CR LF is one Enter; a lone LF is another.
+        let (_, lines) = type_in(&mut ed, b"a\r\n\n");
+        assert_eq!(lines, vec!["a".to_string(), String::new()]);
+        assert_eq!(ed.history(), ["echo 1", "ok", "a"]);
+    }
+
+    #[test]
+    fn editor_browses_history_with_the_arrows() {
+        let mut ed = LineEditor::new();
+        type_in(&mut ed, b"one\rtwo\rtwo\r   \r");
+        assert_eq!(ed.history(), ["one", "two"]);
+        // Up twice shows "one", up again rings, down shows "two", down again restores the
+        // draft.
+        let (echo, lines) = type_in(&mut ed, b"dr\x1b[A\x1b[A\x1b[A");
+        assert!(lines.is_empty());
+        assert_eq!(ed.line(), "one");
+        assert_eq!(
+            echo,
+            b"dr\x08 \x08\x08 \x08two\x08 \x08\x08 \x08\x08 \x08one\x07".to_vec()
+        );
+        type_in(&mut ed, b"\x1b[B");
+        assert_eq!(ed.line(), "two");
+        type_in(&mut ed, b"\x1b[B");
+        assert_eq!(ed.line(), "dr");
+        let (echo, _) = type_in(&mut ed, b"\x1b[B");
+        assert_eq!(echo, vec![BELL]);
+        // Up then Enter runs the entry again; it is not added twice.
+        let (_, lines) = type_in(&mut ed, b"\x15\x1b[A\r");
+        assert_eq!(lines, vec!["two".to_string()]);
+        assert_eq!(ed.history(), ["one", "two"]);
+        // Other escape sequences (right arrow, F-keys) are ignored whole.
+        let (echo, _) = type_in(&mut ed, b"\x1b[C\x1b[15~\x1bOx");
+        assert_eq!(echo, b"x".to_vec());
+    }
+
+    #[test]
+    fn editor_caps_lines_and_history_and_cancels() {
+        let mut ed = LineEditor::new();
+        let long = vec![b'a'; MAX_LINE + 3];
+        let (echo, _) = type_in(&mut ed, &long);
+        assert_eq!(ed.line().len(), MAX_LINE);
+        assert_eq!(echo.iter().filter(|&&b| b == BELL).count(), 3);
+        let (echo, lines) = type_in(&mut ed, b"\x03");
+        assert_eq!(lines, vec![String::new()]);
+        assert_eq!(echo, b"^C\r\n".to_vec());
+        assert!(ed.history().is_empty());
+        for i in 0..MAX_HISTORY + 5 {
+            type_in(&mut ed, alloc::format!("cmd {i}\r").as_bytes());
+        }
+        assert_eq!(ed.history().len(), MAX_HISTORY);
+        assert_eq!(ed.history()[0], "cmd 5");
+    }
+
+    #[test]
+    fn parser_splits_stages_and_types_words() {
+        let p = parse(r#"echo 1 -2 3.5 x "4" 'a b' "q\"\\\n" --all | count"#).unwrap();
+        assert!(!p.json);
+        assert_eq!(p.stages.len(), 2);
+        assert_eq!(p.stages[0].name, "echo");
+        assert_eq!(
+            p.stages[0].args,
+            vec![
+                Value::Int(1),
+                Value::Int(-2),
+                Value::Float(3.5),
+                s("x"),
+                s("4"),
+                s("a b"),
+                s("q\"\\\n"),
+                s("--all"),
+            ]
+        );
+        assert_eq!(p.stages[1].name, "count");
+        assert!(p.stages[1].args.is_empty());
+        // No spaces needed around pipes; quotes join words.
+        let p = parse(r#"echo a"b c"d|count"#).unwrap();
+        assert_eq!(p.stages[0].args, vec![s("ab cd")]);
+        assert_eq!(p.stages.len(), 2);
+        assert_eq!(parse("   ").unwrap(), Pipeline::default());
+        assert_eq!(literal("."), s("."));
+        assert_eq!(literal("1.2.3"), s("1.2.3"));
+        assert_eq!(literal("inf"), s("inf"));
+    }
+
+    #[test]
+    fn parser_takes_grants_and_json() {
+        let p = parse("date --grant time --grant vstore x | count --json").unwrap();
+        assert_eq!(
+            p.stages[0].grants,
+            vec!["time".to_string(), "vstore".to_string()]
+        );
+        assert_eq!(p.stages[0].args, vec![s("x")]);
+        assert!(p.json);
+        assert!(p.stages[1].args.is_empty());
+        // --json before the last stage, or quoted, is an ordinary argument.
+        let p = parse("echo --json '--json' | count").unwrap();
+        assert!(!p.json);
+        assert_eq!(p.stages[0].args, vec![s("--json"), s("--json")]);
+    }
+
+    #[test]
+    fn parser_rejects_bad_lines() {
+        assert_eq!(parse("echo \"a"), Err(ParseError::UnclosedQuote));
+        assert_eq!(parse("echo 'a"), Err(ParseError::UnclosedQuote));
+        assert_eq!(parse("echo \"a\\"), Err(ParseError::UnclosedQuote));
+        assert_eq!(parse("| count"), Err(ParseError::EmptyStage));
+        assert_eq!(parse("echo 1 |"), Err(ParseError::EmptyStage));
+        assert_eq!(parse("echo || count"), Err(ParseError::EmptyStage));
+        assert_eq!(parse("date --grant"), Err(ParseError::GrantWithoutName));
+    }
+
+    struct Fake;
+
+    impl Context for Fake {
+        fn program_schema(&self, name: &str) -> Option<Schema> {
+            (name == "echo").then(|| Schema::new("echo", "Write values"))
+        }
+        fn programs(&self) -> Vec<String> {
+            vec!["echo".to_string()]
+        }
+        fn history(&self) -> Vec<String> {
+            vec!["echo 1".to_string()]
+        }
+    }
+
+    #[test]
+    fn builtins_count_describe_help_and_history() {
+        let three = vec![Value::Int(1), Value::Int(2), Value::Int(3)];
+        assert_eq!(
+            run_builtin(Builtin::Count, &[], three, &Fake),
+            Ok(vec![Value::Int(3)])
+        );
+        assert!(run_builtin(Builtin::Count, &[Value::Int(1)], vec![], &Fake).is_err());
+        let echo = run_builtin(Builtin::Describe, &[s("echo")], vec![], &Fake).unwrap();
+        assert_eq!(echo, vec![Schema::new("echo", "Write values").to_value()]);
+        let count = run_builtin(Builtin::Describe, &[s("count")], vec![], &Fake).unwrap();
+        assert_eq!(count, vec![Builtin::Count.schema().to_value()]);
+        assert!(run_builtin(Builtin::Describe, &[s("nope")], vec![], &Fake).is_err());
+        assert!(run_builtin(Builtin::Describe, &[], vec![], &Fake).is_err());
+        let Ok(help) = run_builtin(Builtin::Help, &[], vec![], &Fake) else {
+            panic!("help failed");
+        };
+        assert_eq!(
+            help,
+            vec![s(
+                "built-ins: count describe help history\nprograms: echo\n\
+                    `help <command>` shows one; `<pipeline> --json` prints JSON\n"
+            )]
+        );
+        let help = run_builtin(Builtin::Help, &[s("count")], vec![], &Fake).unwrap();
+        assert_eq!(help, vec![s(&render::help(&Builtin::Count.schema()))]);
+        assert_eq!(
+            run_builtin(Builtin::History, &[], vec![], &Fake),
+            Ok(vec![s("echo 1")])
+        );
+        for b in Builtin::ALL {
+            assert_eq!(Builtin::named(b.name()), Some(b));
+            assert_eq!(b.schema().name, b.name());
+        }
+    }
+
+    #[test]
+    fn output_renders_or_prints_json() {
+        assert_eq!(output(vec![], false), "");
+        assert_eq!(output(vec![Value::Int(3)], false), "3\n");
+        assert_eq!(output(vec![Value::Int(3)], true), "3\n");
+        assert_eq!(output(vec![Value::Int(1), Value::Int(2)], false), "1\n2\n");
+        assert_eq!(
+            output(vec![s("a"), Value::Int(2)], true),
+            "[\n  \"a\",\n  2\n]\n"
+        );
+    }
+}
