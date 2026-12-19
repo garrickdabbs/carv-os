@@ -10,3 +10,7 @@ build = "build.rs"
 
 [target.'cfg(target_os = "none")'.dependencies]
 carv-rt = { path = "../../crates/carv-rt" }
+
+[build-dependencies]
+# Encodes the program's command schema for `.carv_schema` (P6.2).
+carv-value = { path = "../../crates/carv-value" }

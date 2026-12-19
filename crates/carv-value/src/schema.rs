@@ -253,7 +253,91 @@ impl fmt::Display for SchemaError {
     }
 }
 
+impl Arg {
+    /// An argument given by position, optional until [`Arg::required`].
+    pub fn positional(name: &str, ty: Type, doc: &str) -> Self {
+        Self::new(name, ArgKind::Positional, ty, doc)
+    }
+
+    /// A switch (`--name`), present or not.
+    pub fn switch(name: &str, doc: &str) -> Self {
+        Self::new(name, ArgKind::Switch, Type::Bool, doc)
+    }
+
+    /// A named option (`--name VALUE`), optional until [`Arg::required`].
+    pub fn named(name: &str, ty: Type, doc: &str) -> Self {
+        Self::new(name, ArgKind::Named, ty, doc)
+    }
+
+    /// The same argument, which must be given.
+    pub fn required(mut self) -> Self {
+        self.required = true;
+        self
+    }
+
+    fn new(name: &str, kind: ArgKind, ty: Type, doc: &str) -> Self {
+        Arg {
+            name: String::from(name),
+            kind,
+            ty,
+            required: false,
+            doc: String::from(doc),
+        }
+    }
+}
+
 impl Schema {
+    /// A command that takes no arguments, reads nothing, writes nothing and needs no
+    /// capabilities; the `with_*` methods add to it.
+    ///
+    /// ```
+    /// use carv_value::schema::{Arg, Schema, Type};
+    ///
+    /// let ls = Schema::new("ls", "List a directory")
+    ///     .with_arg(Arg::positional("path", Type::Path, "Directory to list"))
+    ///     .with_arg(Arg::switch("all", "Include hidden entries"))
+    ///     .with_output(Type::Table(vec![
+    ///         ("name".into(), Type::Str),
+    ///         ("size".into(), Type::Size),
+    ///     ]))
+    ///     .with_cap("vstore:read");
+    /// assert_eq!(Schema::decode(&ls.encode()), Ok(ls));
+    /// ```
+    pub fn new(name: &str, summary: &str) -> Self {
+        Schema {
+            name: String::from(name),
+            summary: String::from(summary),
+            args: Vec::new(),
+            input: Type::Null,
+            output: Type::Null,
+            caps: Vec::new(),
+        }
+    }
+
+    /// The same schema with `arg` after its other arguments.
+    pub fn with_arg(mut self, arg: Arg) -> Self {
+        self.args.push(arg);
+        self
+    }
+
+    /// The same schema reading `ty` from the pipeline.
+    pub fn with_input(mut self, ty: Type) -> Self {
+        self.input = ty;
+        self
+    }
+
+    /// The same schema writing `ty` to the pipeline.
+    pub fn with_output(mut self, ty: Type) -> Self {
+        self.output = ty;
+        self
+    }
+
+    /// The same schema also needing the capability `cap` (`vstore:read`, `net:tcp`, …).
+    pub fn with_cap(mut self, cap: &str) -> Self {
+        self.caps.push(String::from(cap));
+        self
+    }
+
     /// The schema as a record: `{name, summary, args: [{name, kind, type, required, doc}],
     /// input, output, caps}`.
     pub fn to_value(&self) -> Value {

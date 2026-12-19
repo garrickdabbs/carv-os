@@ -10,6 +10,10 @@ publish = false
 serde_json = "1"
 # Verifies the SHA-256 of every pinned Limine file before it is used.
 sha2 = "0.11"
+# Reads (`carv-elf`) and decodes (`carv-value`) the command schema every program embeds in
+# `.carv_schema` (P6.2): `build` checks it, `describe` prints it.
+carv-elf = { path = "../crates/carv-elf" }
+carv-value = { path = "../crates/carv-value" }
 # Packs the initrd (P3.3) with the same code svcmgr reads it with.
 carv-initrd = { path = "../crates/carv-initrd" }
 # Formats data.img (`mkfs`, P5.6) with the same code the vstore service opens it with.

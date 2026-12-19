@@ -29,6 +29,15 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P6.2: every ring-3 program embeds its command schema in an ELF `.carv_schema` section (#92).
+  Each program's `build.rs` builds a `carv_value::schema::Schema` (new builders `Schema::new`,
+  `with_arg`, `with_input`, `with_output`, `with_cap`, and `Arg::positional`, `switch`, `named`)
+  and writes its CBOR encoding to `$OUT_DIR/carv_schema.cbor`; `carv_rt::entry!` embeds it, and
+  `carv-rt/linker.ld` keeps it as a non-loaded section. `carv_elf::section` finds a named section
+  without allocating. `carv_value::json` (`to_json`, `to_json_pretty`) writes any value as JSON
+  and `carv_value::render::help` writes a command's help text. New `cargo xtask describe PROGRAM
+  [--json] [--release]` prints a program's schema; `cargo xtask build` (and the initrd, after
+  stripping) refuses a program whose schema is missing, does not decode or is not named after it.
 - P6.1: `crates/carv-value` (#91), the shell's typed data model: a `Value` enum (null, bool,
   int, float, str, bytes, time, duration, size, path, capability reference, list, record,
   table), a strict deterministic CBOR codec (shortest heads, definite lengths, f64 floats

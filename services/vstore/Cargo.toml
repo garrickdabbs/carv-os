@@ -17,3 +17,7 @@ svcmgr = { path = "../svcmgr" }
 blkd = { path = "../blkd" }
 carv-rt = { path = "../../crates/carv-rt" }
 timed = { path = "../timed" }
+
+[build-dependencies]
+# Encodes the program's command schema for `.carv_schema` (P6.2).
+carv-value = { path = "../../crates/carv-value" }

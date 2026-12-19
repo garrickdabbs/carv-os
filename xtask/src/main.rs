@@ -187,6 +187,7 @@ fn main() -> ExitCode {
         Some("limine") => ensure_limine().map(|_| ()),
         Some("image") => image(&args[1..]).map(|_| ()),
         Some("mkfs") => mkfs(&args[1..]),
+        Some("describe") => describe(&args[1..]),
         Some("run") => run(&args[1..]),
         Some("smoke") => smoke(&args[1..]),
         Some("docs-gate") => docs_gate(&args[1..]),
@@ -227,6 +228,11 @@ fn print_help() {
         DATA_IMG_BYTES >> 20
     );
     println!("    --force     replace an existing file (it may hold data)");
+    println!("  describe PROGRAM [--json] [--release]");
+    println!(
+        "                                   Build a ring-3 program and print the command schema it embeds"
+    );
+    println!("    --json      print the schema as JSON");
     println!("  run [--release] [--bios] [--debug] [--timeout SECS] [--cmdline STR]");
     println!("                                   Boot the image in QEMU, serial on stdio");
     println!("    --bios      boot with SeaBIOS instead of OVMF (UEFI)");
@@ -306,8 +312,16 @@ fn build_kernel(release: bool) -> Result<PathBuf, String> {
     Ok(kernel)
 }
 
-/// Builds the ring-3 program `package` for the kernel target into `target/userland`.
+/// Builds the ring-3 program `package` for the kernel target into `target/userland`, checks the
+/// command schema it embeds ([`program_schema`]) and prints its path.
 fn build_userland(package: &str, release: bool) -> Result<PathBuf, String> {
+    let program = compile_userland(package, release)?;
+    println!("{package}: {}", program.display());
+    Ok(program)
+}
+
+/// [`build_userland`] without printing anything on stdout (cargo's own output goes to stderr).
+fn compile_userland(package: &str, release: bool) -> Result<PathBuf, String> {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let userland_target = target_dir().join("userland");
     let mut cmd = Command::new(cargo);
@@ -338,8 +352,73 @@ fn build_userland(package: &str, release: bool) -> Result<PathBuf, String> {
         .join(KERNEL_TARGET)
         .join(profile)
         .join(package);
-    println!("{package}: {}", program.display());
+    let bytes = fs::read(&program).map_err(|e| format!("reading {}: {e}", program.display()))?;
+    program_schema(package, &bytes)?;
     Ok(program)
+}
+
+/// The command schema the program `package` embeds in its `.carv_schema` section (P6.2,
+/// `carv_rt::entry!`): present, decodable and naming the program itself.
+fn program_schema(package: &str, bytes: &[u8]) -> Result<carv_value::schema::Schema, String> {
+    let section = carv_elf::SCHEMA_SECTION;
+    let raw = carv_elf::section(bytes, section)
+        .map_err(|e| format!("{package}: cannot read its section headers: {e:?}"))?
+        .ok_or_else(|| {
+            format!("{package} has no {section} section (programs start with carv_rt::entry!)")
+        })?;
+    let schema = carv_value::schema::Schema::decode(raw)
+        .map_err(|e| format!("{package}: its {section} section is not a schema: {e}"))?;
+    if schema.name != package {
+        return Err(format!(
+            "{package}: its schema is named `{}`; it must be named after the program",
+            schema.name
+        ));
+    }
+    Ok(schema)
+}
+
+// ---------------------------------------------------------------- describe
+
+/// `cargo xtask describe PROGRAM [--json] [--release]`: builds a ring-3 program (a
+/// [`USERLAND_PACKAGES`] or [`SERVICE_PACKAGES`] entry) and prints its embedded schema, as help
+/// text or, with `--json`, as JSON (P6.2; the shell's `describe` reads the same section).
+fn describe(args: &[String]) -> Result<(), String> {
+    let mut program = None;
+    let mut json = false;
+    let mut release = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => json = true,
+            "--release" => release = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown describe option `{flag}`"));
+            }
+            name if program.is_none() => program = Some(name),
+            extra => return Err(format!("describe takes one program, not also `{extra}`")),
+        }
+    }
+    let program = program.ok_or("describe needs a program name, e.g. `describe date`")?;
+    if !USERLAND_PACKAGES.contains(&program) && !SERVICE_PACKAGES.contains(&program) {
+        let mut known: Vec<&str> = USERLAND_PACKAGES
+            .iter()
+            .chain(SERVICE_PACKAGES)
+            .copied()
+            .collect();
+        known.sort_unstable();
+        return Err(format!(
+            "unknown program `{program}` (one of: {})",
+            known.join(", ")
+        ));
+    }
+    let path = compile_userland(program, release)?;
+    let bytes = fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let schema = program_schema(program, &bytes)?;
+    if json {
+        print!("{}", carv_value::json::to_json_pretty(&schema.to_value()));
+    } else {
+        print!("{}", carv_value::render::help(&schema));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- limine
@@ -593,6 +672,8 @@ fn build_initrd(release: bool, services: &str, out_dir: &Path) -> Result<PathBuf
         strip.arg("--strip-debug").arg(&staged);
         run_tool(&mut strip, &format!("llvm-objcopy --strip-debug {package}"))?;
         let bytes = fs::read(&staged).map_err(|e| format!("reading {}: {e}", staged.display()))?;
+        // Stripping keeps the schema; check the copy that ships.
+        program_schema(package, &bytes)?;
         files.push(((*package).to_string(), bytes));
     }
     files.push(("svcmgr.conf".to_string(), services.as_bytes().to_vec()));

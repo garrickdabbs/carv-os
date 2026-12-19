@@ -254,3 +254,76 @@ pub fn time(ns: i64) -> String {
         None => format!("@{ns}ns"),
     }
 }
+
+/// A command's help text from its schema, as `help <cmd>` and `describe <cmd>` print it:
+///
+/// ```text
+/// ls: List a directory
+///
+/// usage: ls <path> [--all] [--depth <int>]
+///
+///   path     path  Directory to list
+///   --all          Include hidden entries
+///   --depth  int   Levels
+///
+/// input   null
+/// output  table{name: str, size: size}
+/// caps    vstore:read
+/// ```
+///
+/// Required arguments are shown bare in the usage line, optional ones in brackets; a command
+/// without arguments has no argument list. A schema comes from a program's file, so control
+/// characters in its text are escaped as in [`cell`].
+pub fn help(schema: &crate::schema::Schema) -> String {
+    use crate::schema::ArgKind;
+
+    let name = one_line(&schema.name);
+    let mut out = format!("{name}: {}\n\nusage: {name}", one_line(&schema.summary));
+    let mut rows = Vec::new();
+    for arg in &schema.args {
+        let arg_name = one_line(&arg.name);
+        let ty = arg.ty.to_string();
+        let (usage, label, ty) = match arg.kind {
+            ArgKind::Positional => (format!("<{arg_name}>"), arg_name, ty),
+            ArgKind::Switch => (
+                format!("--{arg_name}"),
+                format!("--{arg_name}"),
+                String::new(),
+            ),
+            ArgKind::Named => (format!("--{arg_name} <{ty}>"), format!("--{arg_name}"), ty),
+        };
+        if arg.required {
+            let _ = write!(out, " {usage}");
+        } else {
+            let _ = write!(out, " [{usage}]");
+        }
+        rows.push((label, ty, one_line(&arg.doc)));
+    }
+    out.push('\n');
+    if !rows.is_empty() {
+        let label_width = rows.iter().map(|r| chars(&r.0)).max().unwrap_or(0);
+        let type_width = rows.iter().map(|r| chars(&r.1)).max().unwrap_or(0);
+        out.push('\n');
+        for (label, ty, doc) in rows {
+            let line = format!(
+                "  {label}{}  {ty}{}  {doc}",
+                pad(label_width - chars(&label)),
+                pad(type_width - chars(&ty))
+            );
+            out.push_str(line.trim_end());
+            out.push('\n');
+        }
+    }
+    let caps = if schema.caps.is_empty() {
+        String::from("none")
+    } else {
+        let caps: Vec<String> = schema.caps.iter().map(|c| one_line(c)).collect();
+        caps.join(", ")
+    };
+    let _ = write!(
+        out,
+        "\ninput   {}\noutput  {}\ncaps    {caps}\n",
+        schema.input, schema.output
+    );
+    out
+}

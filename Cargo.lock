@@ -78,6 +78,7 @@ version = "0.1.1"
 dependencies = [
  "blkd",
  "carv-rt",
+ "carv-value",
 ]
 
 [[package]]
@@ -86,6 +87,7 @@ version = "0.1.1"
 dependencies = [
  "carv-abi",
  "carv-rt",
+ "carv-value",
  "carv-virtio",
 ]
 
@@ -190,6 +192,7 @@ version = "0.1.1"
 dependencies = [
  "carv-rtc",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]
@@ -249,6 +252,7 @@ name = "chatter"
 version = "0.1.1"
 dependencies = [
  "carv-rt",
+ "carv-value",
 ]
 
 [[package]]
@@ -272,6 +276,7 @@ name = "cons"
 version = "0.1.1"
 dependencies = [
  "carv-rt",
+ "carv-value",
 ]
 
 [[package]]
@@ -325,6 +330,7 @@ version = "0.1.1"
 dependencies = [
  "carv-rt",
  "carv-rtc",
+ "carv-value",
  "timed",
 ]
 
@@ -407,6 +413,7 @@ name = "hello"
 version = "0.1.1"
 dependencies = [
  "carv-rt",
+ "carv-value",
 ]
 
 [[package]]
@@ -435,6 +442,7 @@ dependencies = [
  "carv-abi",
  "carv-initrd",
  "carv-rt",
+ "carv-value",
  "svcmgr",
 ]
 
@@ -494,6 +502,7 @@ name = "netd"
 version = "0.1.1"
 dependencies = [
  "carv-rt",
+ "carv-value",
  "carv-virtio",
 ]
 
@@ -611,6 +620,7 @@ name = "randcheck"
 version = "0.1.1"
 dependencies = [
  "carv-rt",
+ "carv-value",
  "randd",
 ]
 
@@ -620,6 +630,7 @@ version = "0.1.1"
 dependencies = [
  "carv-abi",
  "carv-rt",
+ "carv-value",
  "carv-virtio",
 ]
 
@@ -751,6 +762,7 @@ dependencies = [
  "carv-abi",
  "carv-initrd",
  "carv-rt",
+ "carv-value",
 ]
 
 [[package]]
@@ -815,6 +827,7 @@ dependencies = [
  "carv-abi",
  "carv-rt",
  "carv-rtc",
+ "carv-value",
 ]
 
 [[package]]
@@ -892,6 +905,7 @@ dependencies = [
  "blkd",
  "carv-abi",
  "carv-rt",
+ "carv-value",
  "carv-vstore-core",
  "svcmgr",
  "timed",
@@ -902,6 +916,7 @@ name = "vstorecheck"
 version = "0.1.1"
 dependencies = [
  "carv-rt",
+ "carv-value",
  "vstore",
 ]
 
@@ -955,7 +970,9 @@ dependencies = [
 name = "xtask"
 version = "0.1.1"
 dependencies = [
+ "carv-elf",
  "carv-initrd",
+ "carv-value",
  "carv-vstore-core",
  "serde_json",
  "sha2",

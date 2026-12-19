@@ -36,6 +36,12 @@ SECTIONS
         *(.bss .bss.*)
     } :data
 
+    /* The command schema (P6.2, `carv_rt::entry!`): kept in the file for `describe`, never loaded. */
+    .carv_schema 0 (INFO) :
+    {
+        KEEP(*(.carv_schema))
+    }
+
     /DISCARD/ :
     {
         *(.eh_frame .eh_frame.*)
