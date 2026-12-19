@@ -1,0 +1,15 @@
+[package]
+name = "carv-value"
+description = "CarvOS typed values: the Value model, its strict CBOR encoding, schema types and the table renderer (pure, no_std, host-testable)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# Calendar arithmetic for rendering `Time` values.
+carv-rtc = { path = "../carv-rtc" }
+
+[dev-dependencies]
+proptest = "1.11.0"

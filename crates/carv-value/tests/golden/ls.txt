@@ -1,0 +1,6 @@
+name        kind       size  modified
+──────────  ────  ─────────  ───────────────────
+notes.txt   file    1.5 KiB  2026-12-18 18:18:05
+photos      dir              2026-12-17 18:23:05
+kernel.elf  file  265.0 KiB  2026-12-18 18:23:05
+big.iso     file    5.5 GiB  2026-11-08 18:23:05

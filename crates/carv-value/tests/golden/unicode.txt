@@ -1,0 +1,4 @@
+name                size
+───────────────  ───────
+café.txt            10 B
+naïve résumé.md  2.0 KiB

@@ -29,6 +29,16 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P6.1: `crates/carv-value` (#91), the shell's typed data model: a `Value` enum (null, bool,
+  int, float, str, bytes, time, duration, size, path, capability reference, list, record,
+  table), a strict deterministic CBOR codec (shortest heads, definite lengths, f64 floats
+  with one canonical NaN, private tags `0x43415201`–`0x43415206` for the CARV kinds; the
+  decoder rejects anything non-canonical, checks lengths before allocating and limits
+  nesting to 64), schema types for command signatures (`Type`, `Arg`, `Schema`, encoded as
+  values) and a plain-text table renderer with human units for sizes, durations and times.
+  The codec is hand-written instead of `minicbor`, whose BlueOak-1.0.0 licence is not on
+  the `cargo deny` allow list. Proptests round-trip every value and feed damaged input to
+  the decoder; golden files pin the renderer's output.
 - P5.6: `cargo xtask mkfs [--out PATH] [--size MIB] [--force]` (#89) formats a vstore volume
   in a host file with `carv-vstore-core` built for std (its new `std` feature adds
   `FileDevice`): mkfs, then one system commit creating `/system` and `/home`. It refuses to

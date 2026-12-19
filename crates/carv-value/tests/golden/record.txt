@@ -1,0 +1,13 @@
+path      /home/alice/notes.txt
+size      1.5 KiB
+modified  2026-12-18 18:23:05
+age       3h 2m
+tags      [2 items]
+owner     {1 field}
+history   [table 1×1]
+bytes     <42 bytes>
+cap       cap#3
+note      line one\nline two\ttabbed\u{1b}[0m
+pinned    true
+ratio     -0.125
+parent
