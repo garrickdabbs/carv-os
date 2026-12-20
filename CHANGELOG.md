@@ -29,6 +29,16 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P6.4: the shell's pipeline operators (#94), in `userland/sh/src/ops.rs`: `where <field> <op>
+  <value>` (`== != < <= > >= =~`; sizes compare with `1.5MB`/`2KiB`, durations with `250ms`,
+  times with `2026-12-18[T10:30:00]`), `get` (one field's values, or records of several),
+  `select`, `sort-by <field> [-r]` (stable, a total order across kinds), `take`, `first`,
+  `count`, `each <built-in> …`, `to-json [--compact]` and `from-json [<text>]`. Fields may be
+  dotted paths (`owner.uid`) and `it` is the value itself; a table in the stream counts as its
+  rows. `carv_value::json::from_json` reads strict RFC 8259 JSON (depth-limited, duplicate
+  keys refused), and `to_json` writes whole floats with `.0` so they read back as floats.
+  Golden files per operator in `userland/sh/tests/golden/`; the `shell` smoke scenario also
+  runs `echo 5 3 9 | sort-by it -r | take 2 | to-json -c`.
 - P6.3: `userland/sh`, the typed shell (#93), and `userland/echo`. `sh` takes raw console input
   and edits lines itself (backspace, `^U`, `^C`, up/down history); parses pipelines with quoted
   strings, numbers, flags, `--grant <name>` and a trailing `--json`; runs the built-ins `count`,

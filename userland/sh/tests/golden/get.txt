@@ -1,0 +1,48 @@
+# get: Take fields out: one field's values, or records of several
+
+> get name
+notes.txt
+photos
+todo
+big.iso
+readme.md
+
+> get name,size
+name          size
+─────────  ───────
+notes.txt  1.5 KiB
+photos     4.0 KiB
+todo          12 B
+big.iso    4.8 MiB
+readme.md    900 B
+
+> get name kind
+name       kind
+─────────  ────
+notes.txt  file
+photos     dir
+todo       file
+big.iso    file
+readme.md  file
+
+> get owner.name
+alice
+alice
+alice
+root
+bob
+
+> get size --json
+[
+  1536,
+  4096,
+  12,
+  5000000,
+  900
+]
+
+> get nosuch
+get: a value has no field `nosuch`
+
+> get
+get: which fields?

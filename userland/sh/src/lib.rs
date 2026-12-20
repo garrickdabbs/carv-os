@@ -6,7 +6,9 @@
 //! - [`parse`]: a line into a [`Pipeline`] of [`Stage`]s split by `|`: words, `"double"` (with
 //!   `\"`, `\\`, `\n`, `\t`) and `'single'` quoted strings, numbers, `--flags`, and
 //!   `--grant <name>`, which passes the shell's capability called `name` to that stage.
-//! - [`Builtin`]s that run inside the shell: `count`, `describe`, `help`, `history`.
+//! - [`Builtin`]s that run inside the shell: the pipeline operators of [`ops`] (`where get
+//!   select sort-by take first count each to-json from-json`, P6.4) and `describe`, `help`,
+//!   `history`.
 //! - [`output`]: what a pipeline's values look like at the end: rendered by
 //!   `carv_value::render`, or JSON with `--json`.
 //!
@@ -32,6 +34,8 @@ use core::fmt;
 
 use carv_value::schema::{Arg, Schema, Type};
 use carv_value::{Value, json, render};
+
+pub mod ops;
 
 /// Longest line the editor takes.
 pub const MAX_LINE: usize = 256;
@@ -366,8 +370,26 @@ pub fn parse(line: &str) -> Result<Pipeline, ParseError> {
 /// A command the shell runs itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Builtin {
+    /// `where <field> <op> <value>` ([`ops::where_`]).
+    Where,
+    /// `get <fields>` ([`ops::get`]).
+    Get,
+    /// `select <fields>` ([`ops::select`]).
+    Select,
+    /// `sort-by <field> [-r]` ([`ops::sort_by`]).
+    SortBy,
+    /// `take <n>` ([`ops::take`]).
+    Take,
+    /// `first [<n>]` ([`ops::first`]).
+    First,
     /// `count`: how many values came in.
     Count,
+    /// `each <built-in> <args>`: the built-in run on each value by itself.
+    Each,
+    /// `to-json [--compact]` ([`ops::to_json`]).
+    ToJson,
+    /// `from-json [<text>]` ([`ops::from_json`]).
+    FromJson,
     /// `describe <cmd>`: a command's schema, as a record.
     Describe,
     /// `help [<cmd>]`: a command's help text, or the list of commands.
@@ -378,8 +400,17 @@ pub enum Builtin {
 
 impl Builtin {
     /// Every built-in.
-    pub const ALL: [Builtin; 4] = [
+    pub const ALL: [Builtin; 13] = [
+        Builtin::Where,
+        Builtin::Get,
+        Builtin::Select,
+        Builtin::SortBy,
+        Builtin::Take,
+        Builtin::First,
         Builtin::Count,
+        Builtin::Each,
+        Builtin::ToJson,
+        Builtin::FromJson,
         Builtin::Describe,
         Builtin::Help,
         Builtin::History,
@@ -393,7 +424,16 @@ impl Builtin {
     /// Its name.
     pub const fn name(self) -> &'static str {
         match self {
+            Builtin::Where => "where",
+            Builtin::Get => "get",
+            Builtin::Select => "select",
+            Builtin::SortBy => "sort-by",
+            Builtin::Take => "take",
+            Builtin::First => "first",
             Builtin::Count => "count",
+            Builtin::Each => "each",
+            Builtin::ToJson => "to-json",
+            Builtin::FromJson => "from-json",
             Builtin::Describe => "describe",
             Builtin::Help => "help",
             Builtin::History => "history",
@@ -403,9 +443,6 @@ impl Builtin {
     /// Its schema, as `describe` shows it.
     pub fn schema(self) -> Schema {
         match self {
-            Builtin::Count => Schema::new("count", "Count the values that come in")
-                .with_input(Type::Any)
-                .with_output(Type::Int),
             Builtin::Describe => Schema::new("describe", "Show a command's schema")
                 .with_arg(Arg::positional("command", Type::Str, "The command").required())
                 .with_output(Type::Record(Vec::new())),
@@ -414,6 +451,7 @@ impl Builtin {
                 .with_output(Type::Str),
             Builtin::History => Schema::new("history", "List the lines typed so far")
                 .with_output(Type::List(alloc::boxed::Box::new(Type::Str))),
+            op => ops::schema(op.name()).unwrap_or_else(|| Schema::new(op.name(), "")),
         }
     }
 }
@@ -449,11 +487,26 @@ pub fn run_builtin(
         _ => Err(alloc::format!("{}: give one command name", builtin.name())),
     };
     match builtin {
-        Builtin::Count => {
-            if !args.is_empty() {
-                return Err("count: takes no arguments".to_string());
+        Builtin::Where => ops::where_(args, input),
+        Builtin::Get => ops::get(args, input),
+        Builtin::Select => ops::select(args, input),
+        Builtin::SortBy => ops::sort_by(args, input),
+        Builtin::Take => ops::take(args, input),
+        Builtin::First => ops::first(args, input),
+        Builtin::Count => ops::count(args, input),
+        Builtin::ToJson => ops::to_json(args, input),
+        Builtin::FromJson => ops::from_json(args, input),
+        Builtin::Each => {
+            let Some((Value::Str(name), rest)) = args.split_first() else {
+                return Err("each: give a built-in to run, e.g. `each get name`".to_string());
+            };
+            let inner = Builtin::named(name)
+                .ok_or_else(|| alloc::format!("each: {name} is not a built-in"))?;
+            let mut out = Vec::new();
+            for v in ops::rows(input) {
+                out.extend(run_builtin(inner, rest, alloc::vec![v], ctx)?);
             }
-            Ok(alloc::vec![Value::Int(input.len() as i64)])
+            Ok(out)
         }
         Builtin::Describe => {
             let name = command(args)?.ok_or("describe: which command?")?;
@@ -686,8 +739,9 @@ mod tests {
         assert_eq!(
             help,
             vec![s(
-                "built-ins: count describe help history\nprograms: echo\n\
-                    `help <command>` shows one; `<pipeline> --json` prints JSON\n"
+                "built-ins: where get select sort-by take first count each to-json from-json \
+                 describe help history\nprograms: echo\n\
+                 `help <command>` shows one; `<pipeline> --json` prints JSON\n"
             )]
         );
         let help = run_builtin(Builtin::Help, &[s("count")], vec![], &Fake).unwrap();

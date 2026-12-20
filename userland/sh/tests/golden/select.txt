@@ -1,0 +1,26 @@
+# select: Keep only some fields of each record
+
+> select name size
+name          size
+─────────  ───────
+notes.txt  1.5 KiB
+photos     4.0 KiB
+todo          12 B
+big.iso    4.8 MiB
+readme.md    900 B
+
+> select name,owner.uid
+name       owner.uid
+─────────  ─────────
+notes.txt       1000
+photos          1000
+todo            1000
+big.iso            0
+readme.md       1001
+
+> select name nosuch | first
+name    notes.txt
+nosuch
+
+> select
+select: which fields?

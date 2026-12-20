@@ -1,0 +1,25 @@
+# to-json: Turn the values into JSON text
+
+> first | to-json
+{
+  "name": "notes.txt",
+  "kind": "file",
+  "size": 1536,
+  "modified": "2026-12-18T10:00:00Z",
+  "owner": {
+    "name": "alice",
+    "uid": 1000
+  }
+}
+
+> take 2 | get name | to-json --compact
+["notes.txt","photos"]
+
+> get size | to-json -c
+[1536,4096,12,5000000,900]
+
+> from-json '[]' | to-json
+[]
+
+> to-json --pretty
+to-json: takes only --compact

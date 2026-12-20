@@ -115,9 +115,10 @@ const SHELL_SERVICES: &str = "cons memory=4M cpu=1ms console-server ports=0x3f8:
      sh   memory=8M cpu=2ms console delegate programs=echo\n";
 /// What the `shell` scenario types once `sh` is ready: a pipeline, the same line again from the
 /// history (up arrow), typed values, a schema as JSON, a command that does not exist, an
-/// edited line (backspace) and a program's help.
+/// edited line (backspace), a program's help and a pipeline of operators (P6.4).
 const SHELL_INPUT: &[u8] = b"echo 1 2 3 | count\r\x1b[A\recho hi \"two words\" 4.5\r\
-    describe echo --json\rnosuch\recho 1 2 | count | countx\x7f\rhelp echo\r";
+    describe echo --json\rnosuch\recho 1 2 | count | countx\x7f\rhelp echo\r\
+    echo 5 3 9 | sort-by it -r | take 2 | to-json -c\r";
 /// What the `console` scenario types once `chatter 2` waits for a line.
 const CONSOLE_INPUT: &[u8] = b"hello cons\r";
 /// Start of the top 2 GiB of the address space, where `kernel/linker.ld` places the kernel.
@@ -1299,6 +1300,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "sh: nosuch: no such command",
             "sh> echo 1 2 | count | countx\x08 \x08\r\n",
             "usage: echo [<values>]",
+            "[9,5]",
         ],
         input: Some(("sh: ready (1 programs", SHELL_INPUT)),
         check: Some(check_shell),

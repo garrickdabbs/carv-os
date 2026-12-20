@@ -1,0 +1,48 @@
+# where: Keep the values whose field compares true
+
+> where size > 1KB | get name
+notes.txt
+photos
+big.iso
+
+> where size <= 1.5KiB | get name
+notes.txt
+todo
+readme.md
+
+> where kind == dir | get name
+photos
+
+> where kind != file | count
+1
+
+> where name =~ .txt | get name
+notes.txt
+
+> where owner.uid >= 1000 | get name,owner.name
+name       owner.name
+─────────  ──────────
+notes.txt  alice
+photos     alice
+todo       alice
+readme.md  bob
+
+> where modified > 2026-12-18T06:00:00 | get name
+notes.txt
+todo
+readme.md
+
+> where modified < 2026-12-17 | get name
+big.iso
+
+> where nosuch == 1 | count
+0
+
+> where size > lots | count
+0
+
+> where size ~ 1
+where: `~` is not one of == != < <= > >= =~
+
+> where size >
+where: give <field> <op> <value>, e.g. `where size > 1MB`

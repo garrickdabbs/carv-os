@@ -1,0 +1,22 @@
+# first: Keep the first value, or the first n
+
+> first
+name      notes.txt
+kind      file
+size      1.5 KiB
+modified  2026-12-18 10:00:00
+owner     {2 fields}
+
+> first | get name
+notes.txt
+
+> first 3 | get name
+notes.txt
+photos
+todo
+
+> first 0 | count
+0
+
+> first x
+first: give how many, e.g. `first 3`
