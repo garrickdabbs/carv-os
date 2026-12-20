@@ -1,0 +1,18 @@
+[package]
+name = "carv-fs"
+description = "CarvOS file coreutils support: path and flag handling, entry records, and a vstore directory-capability client for programs and the shell (P6.5)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+carv-abi = { path = "../carv-abi" }
+carv-value = { path = "../carv-value" }
+carv-vstore-core = { path = "../carv-vstore-core" }
+# The vstore protocol: labels, statuses and record layouts.
+vstore = { path = "../../services/vstore" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+carv-rt = { path = "../carv-rt" }

@@ -19,10 +19,12 @@ mod shell {
     extern crate alloc;
 
     use alloc::boxed::Box;
-    use alloc::collections::VecDeque;
+    use alloc::collections::{BTreeMap, VecDeque};
     use alloc::string::{String, ToString};
     use alloc::vec::Vec;
 
+    use carv_fs::client::{self, Dir};
+    use carv_fs::{CAP_READ, CAP_WRITE, CWD_SLOT, EntryKind};
     use carv_initrd::Initrd;
     use carv_rt::carv_abi::{Message, ObjectType, Rights, init, thread_state};
     use carv_rt::pipe::{self, Assembler, Request};
@@ -68,6 +70,14 @@ mod shell {
         next_badge: u64,
         /// A reply owed to the watcher, sent with the next receive.
         owed: Option<Message>,
+        /// The `vstore` root capability `svcmgr` gave (`uses=vstore`), if any.
+        root: Option<Dir>,
+        /// The working directory, absolute (`/home`).
+        cwd: String,
+        /// Capabilities derived for directories programs worked in, by path below the root
+        /// and whether they may write; kept because ABI v1 cannot delete a capability, so
+        /// each new one holds a slot for good.
+        dir_caps: BTreeMap<(String, bool), u64>,
     }
 
     impl Context for Shell {
@@ -86,6 +96,33 @@ mod shell {
         fn history(&self) -> Vec<String> {
             self.editor.history().to_vec()
         }
+
+        fn cwd(&self) -> String {
+            self.cwd.clone()
+        }
+
+        fn change_dir(&mut self, dir: &str) -> Result<(), String> {
+            let root = self.root.as_mut().ok_or_else(|| {
+                String::from("cd: the shell holds no vstore capability (start it with uses=vstore)")
+            })?;
+            let rel = dir.trim_start_matches('/');
+            if !rel.is_empty() {
+                match root.stat(rel) {
+                    Ok(s) if s.kind == EntryKind::Dir => {}
+                    Ok(_) => return Err(alloc::format!("cd: {dir}: not a directory")),
+                    Err(e) => return Err(carv_fs::failure("cd", dir, e)),
+                }
+            }
+            self.cwd = dir.to_string();
+            Ok(())
+        }
+    }
+
+    /// The capabilities a program's schema asks for (none if it has no schema).
+    fn program_caps(image: &[u8]) -> Vec<String> {
+        sh::embedded_schema(image)
+            .map(|s| s.caps)
+            .unwrap_or_default()
     }
 
     /// A program image from the archive (not the `.uses` manifest).
@@ -121,7 +158,7 @@ mod shell {
             println!("sh: {} fails its BLAKE3 check; stopping", f.name);
             return;
         }
-        let uses = archive
+        let uses: Vec<String> = archive
             .find(svcmgr::USES_FILE)
             .and_then(|f| core::str::from_utf8(f.data).ok())
             .map(|t| t.lines().map(ToString::to_string).collect())
@@ -142,9 +179,16 @@ mod shell {
             println!("sh: cannot take console input: {e:?}");
             return;
         }
+        let root = uses
+            .iter()
+            .position(|u| u == "vstore")
+            .map(|i| Dir::new(svcmgr::USES_SLOT + i as u64, client::CWD_BUFFER));
         let shell = Shell {
             archive,
             uses,
+            root,
+            cwd: String::from("/"),
+            dir_caps: BTreeMap::new(),
             editor: LineEditor::new(),
             slots,
             endpoint,
@@ -332,6 +376,16 @@ mod shell {
                     badge: 0,
                 },
             ];
+            let caps = program_caps(image);
+            let write = caps.iter().any(|c| c == CAP_WRITE);
+            if write || caps.iter().any(|c| c == CAP_READ) {
+                grants.push(Grant {
+                    slot: self.cwd_cap(name, write)?,
+                    to: CWD_SLOT,
+                    rights: Rights::WRITE,
+                    badge: 0,
+                });
+            }
             for (j, cap) in stage.grants.iter().enumerate() {
                 let i = self.uses.iter().position(|u| u == cap).ok_or_else(|| {
                     alloc::format!("sh: {name}: the shell holds no {cap} to grant")
@@ -360,6 +414,41 @@ mod shell {
                 println!("sh: {name}: could not reclaim it");
             }
             result
+        }
+
+        /// A capability for the working directory, writable or read-only: the root itself for
+        /// `/` with `write`, otherwise derived from the root (once per directory and right,
+        /// and again if `vstore` forgot it because the directory was removed or moved).
+        fn cwd_cap(&mut self, name: &str, write: bool) -> Result<u64, String> {
+            let Shell {
+                root,
+                cwd,
+                dir_caps,
+                slots,
+                ..
+            } = self;
+            let root = root.as_mut().ok_or_else(|| {
+                alloc::format!("sh: {name}: needs files, but the shell holds no vstore capability")
+            })?;
+            let rel = cwd.trim_start_matches('/').to_string();
+            if rel.is_empty() && write {
+                return Ok(root.cap());
+            }
+            let key = (rel, write);
+            if let Some(&cap) = dir_caps.get(&key) {
+                // INFO needs no buffer; it fails once vstore has forgotten the capability.
+                if Dir::new(cap, 0).info().is_ok() {
+                    return Ok(cap);
+                }
+                dir_caps.remove(&key);
+            }
+            let cap = root
+                .derive(&key.0, write)
+                .map_err(|e| carv_fs::failure(&alloc::format!("sh: {name}"), cwd, e))?;
+            // It landed in our first empty slot; keep the allocator from handing that out.
+            slots.reserve(cap);
+            dir_caps.insert(key, cap);
+            Ok(cap)
         }
 
         /// Serves a running stage's pipeline calls until its thread ends.

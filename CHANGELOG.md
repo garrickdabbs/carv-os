@@ -29,6 +29,19 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P6.5: the file coreutils (#95) `ls cat mkdir rm cp mv stat touch write` (`userland/<name>`)
+  and the shell built-ins `cd` and `pwd`. The working directory is a capability: the shell
+  holds the `vstore` root (`uses=vstore`), keeps an absolute working directory, and grants a
+  program whose schema asks for `vstore:read` (`ls cat stat`) a read-only capability for it, or
+  for `vstore:write` a writable one, at `carv_fs::CWD_SLOT`; other programs get none. Program
+  paths lead only downwards. `ls` and `stat` write `{name, kind, size, modified}` records for
+  `where`/`sort-by`/`get`; `cat` writes text or bytes; `write [-a]` stores its input; `cp -r`
+  and `rm -r` change a tree in one transaction; `mv` is one atomic rename; `mkdir -p`;
+  `touch`. The new `crates/carv-fs` holds the shared path and flag handling and a `vstore`
+  directory-capability client. `run --shell` and the shell smoke scenarios now boot `blkd`,
+  `timed` and `vstore` too, and a new `files` smoke scenario builds a tree under `/home`, lists
+  it with filters, copies, moves and removes. `svcmgr` gets 160 MiB (was 96 MiB) for the larger
+  initrd, and `carv_initrd::build` allocates the archive once instead of growing it.
 - P6.4: the shell's pipeline operators (#94), in `userland/sh/src/ops.rs`: `where <field> <op>
   <value>` (`== != < <= > >= =~`; sizes compare with `1.5MB`/`2KiB`, durations with `250ms`,
   times with `2026-12-18[T10:30:00]`), `get` (one field's values, or records of several),

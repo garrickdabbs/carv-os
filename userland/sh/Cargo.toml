@@ -18,6 +18,8 @@ carv-rtc = { path = "../../crates/carv-rtc" }
 
 [target.'cfg(target_os = "none")'.dependencies]
 carv-rt = { path = "../../crates/carv-rt" }
+# The working directory: `vstore` directory capabilities for `cd` and the programs (P6.5).
+carv-fs = { path = "../../crates/carv-fs" }
 # The program archive `svcmgr` maps in (`programs=`).
 carv-initrd = { path = "../../crates/carv-initrd" }
 svcmgr = { path = "../../services/svcmgr" }
