@@ -44,6 +44,10 @@ members = [
     "userland/stat",
     "userland/touch",
     "userland/write",
+    "userland/log",
+    "userland/undo",
+    "userland/snapshot",
+    "userland/diff",
 ]
 # The kernel only builds for x86_64-unknown-none, so plain `cargo build`/`cargo test`
 # at the root skip it. Use `cargo xtask build` to build everything.
@@ -94,6 +98,16 @@ opt-level = 2
 # randd (P4.3) too: its virtio-rng driver is generic in the same way, so it gets the same headroom.
 [profile.dev.package.randd]
 opt-level = 2
+
+# The shell's programs (P6.5, P6.6): `svcmgr` packs every one into the shell's archive, and each
+# mapped page of it costs `svcmgr` and the shell 16 KiB of budget (`objects::PAGE_BYTES`), so
+# unoptimized copies (~600 KiB each, mostly `carv-value`) would cost them ~30 MiB apiece.
+[profile.dev.package.carv-value]
+opt-level = "s"
+[profile.dev.package.carv-fs]
+opt-level = "s"
+[profile.dev.package.carv-rt]
+opt-level = "s"
 
 [profile.release]
 panic = "abort"

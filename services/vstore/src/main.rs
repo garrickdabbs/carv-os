@@ -313,7 +313,18 @@ mod service {
     fn needs_time(label: u64) -> bool {
         matches!(
             label,
-            vstore::WRITE | vstore::MKDIR | vstore::REMOVE | vstore::RENAME | vstore::COMMIT
+            vstore::WRITE
+                | vstore::MKDIR
+                | vstore::REMOVE
+                | vstore::RENAME
+                | vstore::COMMIT
+                | vstore::RESTORE
+                | vstore::UNDO
+                | vstore::SNAPSHOT
+                // `At::Ago` counts back from now.
+                | vstore::READ_AT
+                | vstore::STAT_AT
+                | vstore::LIST_AT
         )
     }
 

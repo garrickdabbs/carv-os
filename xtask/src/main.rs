@@ -11,7 +11,7 @@
 //! - `run [--release] [--bios] [--debug] [--timeout SECS] [--cmdline STR]`: boot the image in QEMU
 //!   with serial on stdio. Uses KVM when `/dev/kvm` is usable, TCG otherwise.
 //!
-//! - `smoke [--release] [--timeout SECS]`: boot the UEFI, BIOS, hello, restart, console, shell, files, blk
+//! - `smoke [--release] [--timeout SECS]`: boot the UEFI, BIOS, hello, restart, console, shell, files, history, blk
 //!   (two boots on one fresh data disk), panic, double-fault, page-fault, stack-overflow and
 //!   out-of-memory scenarios in QEMU and check the serial output.
 //! - `docs-gate [--base REF] [--repo PATH]`: fail when code changed without matching documentation
@@ -55,7 +55,7 @@ const USERLAND_PACKAGES: &[&str] = &[INIT_PACKAGE, "hello"];
 /// `date` (wall-clock time, `userland/date`, P4.4), and the versioned object store `vstore`
 /// with its test client `vstorecheck` (`userland/vstorecheck`, P5.5), and the typed shell `sh`
 /// (`userland/sh`) with the programs it runs: `echo` (`userland/echo`, P6.3) and the file
-/// coreutils [`FILE_PROGRAMS`] (P6.5).
+/// coreutils [`FILE_PROGRAMS`] (P6.5) and the history coreutils `log undo snapshot diff` (P6.6).
 /// `svcmgr` is started by `init` and starts the others as `svcmgr.conf` lists them.
 const SERVICE_PACKAGES: &[&str] = &[
     "svcmgr",
@@ -81,11 +81,17 @@ const SERVICE_PACKAGES: &[&str] = &[
     "stat",
     "touch",
     "write",
+    "log",
+    "undo",
+    "snapshot",
+    "diff",
 ];
 /// The file coreutils (`userland/<name>`, P6.5), which work below the shell's working directory.
 const FILE_PROGRAMS: &[&str] = &[
     "ls", "cat", "mkdir", "rm", "cp", "mv", "stat", "touch", "write",
 ];
+/// The history coreutils (`userland/<name>`, P6.6).
+const HISTORY_PROGRAMS: &[&str] = &["log", "undo", "snapshot", "diff"];
 /// The `svcmgr.conf` of every image except the smoke scenarios that need another: the console
 /// service on COM1 (ports 0x3f8-0x3ff, interrupt 4), the block device service on the
 /// virtio-blk data disk (P4.1), the network driver on virtio-net (P4.2) and the random number
@@ -125,14 +131,14 @@ const CONSOLE_SERVICES: &str = "cons memory=4M cpu=1ms console-server ports=0x3f
      chat2 binary=chatter arg=2 console restart=no\n";
 /// The `shell` and `files` smoke scenarios' (and `run --shell`'s) `svcmgr.conf`: the console,
 /// the object store `vstore` with `blkd` and `timed` under it, and `sh`, which may start `echo`
-/// (P6.3) and the file coreutils (P6.5) and pass on its console and capabilities derived from
+/// (P6.3), the file coreutils (P6.5) and the history coreutils (P6.6) and pass on its console and capabilities derived from
 /// its `vstore` root. Their CPU adds up to the 5 ms `svcmgr` can give.
 const SHELL_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk console\n\
      timed   memory=2M cpu=500us ports=0x70:2 serves=time console\n\
      vstore  memory=16M cpu=500us serves=vstore mint uses=blk,time console\n\
-     sh      memory=32M cpu=2ms console delegate uses=vstore \
-     programs=echo,ls,cat,mkdir,rm,cp,mv,stat,touch,write\n";
+     sh      memory=48M cpu=2ms console delegate uses=vstore \
+     programs=echo,ls,cat,mkdir,rm,cp,mv,stat,touch,write,log,undo,snapshot,diff\n";
 /// What the `shell` scenario types once `sh` is ready: a pipeline, the same line again from the
 /// history (up arrow), typed values, a schema as JSON, a command that does not exist, an
 /// edited line (backspace), a program's help and a pipeline of operators (P6.4).
@@ -149,6 +155,28 @@ const FILES_INPUT: &[u8] = b"cd home\rmkdir -p proj/src proj/docs\r\
     cp -r proj/src proj/backup\rcat proj/backup/main.rs\rcd proj\rpwd\rmv docs notes\r\
     rm -r backup\rrm empty\rls | get name | to-json -c\r\
     stat notes/notes.md | get kind | to-json -c\rcat ../x\rcd /\rls | get name | to-json -c\r";
+/// What the `history` scenario types (P6.6's acceptance criterion): a file written under
+/// `/home`; then, 12 s later so the two versions lie seconds apart, an overwrite, `undo
+/// --before 6s` (the newest commit at least 6 s old is the first version's), the content read
+/// back, `log` counting 3 commits, `diff` showing the undo, a snapshot taken from `/`, and an
+/// undo of the undo.
+const HISTORY_INPUT: &[Typing] = &[
+    Typing {
+        after: "sh: ready (14 programs",
+        pause_secs: 0,
+        bytes: b"cd home\recho \"first draft\" | write notes.txt\r\
+            echo \"step\" \"one\" | to-json -c\r",
+    },
+    Typing {
+        after: "[\"step\",\"one\"]",
+        pause_secs: 12,
+        bytes: b"echo \"second draft\" | write notes.txt\rundo notes.txt --before 6s\r\
+            cat notes.txt\rlog notes.txt | count\rdiff notes.txt | to-json -c\r\
+            log notes.txt | first | get principal\rcd /\rsnapshot keep\r\
+            snapshot | get name | to-json -c\rundo home/notes.txt\rcat home/notes.txt\r\
+            echo \"history\" \"done\" | to-json -c\r",
+    },
+];
 /// What the `console` scenario types once `chatter 2` waits for a line.
 const CONSOLE_INPUT: &[u8] = b"hello cons\r";
 /// Start of the top 2 GiB of the address space, where `kernel/linker.ld` places the kernel.
@@ -378,7 +406,9 @@ fn compile_userland(package: &str, release: bool) -> Result<PathBuf, String> {
         )
         .arg("build")
         .arg("--package")
-        .arg(package)
+        // Named with the version: crates.io's `log` (under virtio-drivers) shares a name
+        // with the `log` coreutil, and every workspace package has the workspace version.
+        .arg(format!("{package}@{}", env!("CARGO_PKG_VERSION")))
         .arg("--target")
         .arg(KERNEL_TARGET)
         .arg("--target-dir")
@@ -1191,13 +1221,30 @@ struct Scenario {
     services: &'static str,
     /// Every entry must appear on the serial console for the scenario to pass.
     expect: &'static [&'static str],
-    /// Bytes typed on the serial console once the first string has appeared.
-    input: Option<(&'static str, &'static [u8])>,
+    /// What to type on the serial console, step by step.
+    input: &'static [Typing],
     /// A further check of the whole serial log, once every `expect` entry has appeared.
     check: Option<LogCheck>,
     /// Boot a second time, on the same fresh data disk, and expect these there. The log of a
     /// rebooting scenario is both boots' output, separated by [`REBOOT_MARK`].
     reboot: Option<&'static [&'static str]>,
+}
+
+/// One step of what a scenario types: `bytes`, once `after` has appeared on the console since
+/// the previous step was typed and `pause_secs` more have passed (a gap a test of times needs).
+struct Typing {
+    after: &'static str,
+    pause_secs: u64,
+    bytes: &'static [u8],
+}
+
+/// Types `bytes` as soon as `after` appears.
+const fn type_after(after: &'static str, bytes: &'static [u8]) -> [Typing; 1] {
+    [Typing {
+        after,
+        pause_secs: 0,
+        bytes,
+    }]
 }
 
 /// Separates the two boots in the log of a rebooting scenario.
@@ -1221,7 +1268,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 24 files",
+            "svcmgr: initrd holds 28 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
             "cons: console up (run 1)",
@@ -1236,7 +1283,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "vstore: volume up (run 1): ",
             "vstore: / holds home, system",
         ],
-        input: None,
+        input: &[],
         check: Some(check_mounted),
         reboot: None,
     },
@@ -1257,12 +1304,12 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 24 files",
+            "svcmgr: initrd holds 28 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
             "cons: console up (run 1)",
         ],
-        input: None,
+        input: &[],
         check: None,
         reboot: None,
     },
@@ -1278,7 +1325,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "hello: grew the heap, 1 MiB checksum 179306496",
             "hello: done",
         ],
-        input: None,
+        input: &[],
         check: None,
         reboot: None,
     },
@@ -1297,7 +1344,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "svcmgr: starting cons (run 2, blake3 ",
             "cons: console up (run 2)",
         ],
-        input: None,
+        input: &[],
         check: None,
         reboot: None,
     },
@@ -1315,7 +1362,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "the lazy dog (2/30)",
             "chatter 2: read \"hello cons\"",
         ],
-        input: Some(("chatter 2: waiting for a line", CONSOLE_INPUT)),
+        input: &type_after("chatter 2: waiting for a line", CONSOLE_INPUT),
         check: Some(check_console_lines),
         reboot: None,
     },
@@ -1326,7 +1373,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         root_task: INIT_PACKAGE,
         services: SHELL_SERVICES,
         expect: &[
-            "sh: ready (10 programs",
+            "sh: ready (14 programs",
             "two words",
             "\"summary\": \"Write each argument to the pipeline as a value\"",
             "sh: nosuch: no such command",
@@ -1334,7 +1381,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "usage: echo [<values>]",
             "[9,5]",
         ],
-        input: Some(("sh: ready (10 programs", SHELL_INPUT)),
+        input: &type_after("sh: ready (14 programs", SHELL_INPUT),
         check: Some(check_shell),
         reboot: None,
     },
@@ -1345,7 +1392,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         root_task: INIT_PACKAGE,
         services: SHELL_SERVICES,
         expect: &[
-            "sh: ready (10 programs",
+            "sh: ready (14 programs",
             "[\"docs\",\"src\"]",
             "\"proj/src/main.rs\"",
             "fn main() {}",
@@ -1355,8 +1402,24 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "cat: ../x: a path cannot lead upwards (cd .. first)",
             "[\"home\",\"system\"]",
         ],
-        input: Some(("sh: ready (10 programs", FILES_INPUT)),
+        input: &type_after("sh: ready (14 programs", FILES_INPUT),
         check: Some(check_files),
+        reboot: None,
+    },
+    Scenario {
+        name: "history",
+        bios: false,
+        cmdline: "",
+        root_task: INIT_PACKAGE,
+        services: SHELL_SERVICES,
+        expect: &[
+            "sh: ready (14 programs",
+            "[{\"op\":\"-\",\"line\":1,\"text\":\"second draft\"},{\"op\":\"+\",\"line\":1,\"text\":\"first draft\"}]",
+            "\"keep\"",
+            "[\"history\",\"done\"]",
+        ],
+        input: HISTORY_INPUT,
+        check: Some(check_history),
         reboot: None,
     },
     Scenario {
@@ -1371,7 +1434,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "blkcheck: sector 2048 holds no pattern",
             "blkcheck: wrote pattern 1 to sector 2048",
         ],
-        input: None,
+        input: &[],
         check: None,
         reboot: Some(&[
             "blkcheck: read back pattern 1 from sector 2048",
@@ -1389,7 +1452,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "randcheck: 1024 bytes from rand: ",
             "randcheck: sample looks random",
         ],
-        input: None,
+        input: &[],
         check: Some(check_rand_samples),
         reboot: Some(&[
             "randcheck: 1024 bytes from rand: ",
@@ -1404,7 +1467,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         services: DATE_SERVICES,
         // `date: done` follows the time line, so the whole line is in the log once it appears.
         expect: &["timed: rtc up (run 1): ", " UTC (unix ", "date: done"],
-        input: None,
+        input: &[],
         check: Some(check_date),
         reboot: None,
     },
@@ -1426,7 +1489,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "vstorecheck: storage limit refused ",
             "vstorecheck: done",
         ],
-        input: None,
+        input: &[],
         check: Some(check_vstore_provenance),
         reboot: Some(&[
             "vstore: volume up (run 1)",
@@ -1443,7 +1506,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         root_task: INIT_PACKAGE,
         services: DEFAULT_SERVICES,
         expect: &["CarvOS chisel v", "chisel: PANIC at "],
-        input: None,
+        input: &[],
         check: None,
         reboot: None,
     },
@@ -1454,7 +1517,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         root_task: INIT_PACKAGE,
         services: DEFAULT_SERVICES,
         expect: &["CarvOS chisel v", "chisel: DOUBLE FAULT"],
-        input: None,
+        input: &[],
         check: None,
         reboot: None,
     },
@@ -1468,7 +1531,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "touching unmapped page",
             "PAGE FAULT accessing 0xffff900000100000",
         ],
-        input: None,
+        input: &[],
         check: None,
         reboot: None,
     },
@@ -1479,7 +1542,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         root_task: INIT_PACKAGE,
         services: DEFAULT_SERVICES,
         expect: &["recursing on a 16 KiB stack", "chisel: DOUBLE FAULT"],
-        input: None,
+        input: &[],
         check: None,
         reboot: None,
     },
@@ -1494,7 +1557,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "kernel heap exhausted: allocation of 2097152 bytes",
             "chisel: PANIC at ",
         ],
-        input: None,
+        input: &[],
         check: None,
         reboot: None,
     },
@@ -1638,6 +1701,41 @@ fn check_files(log: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The `history` scenario's check (P6.6): after `undo --before` the file reads `first draft`
+/// again, `log` counts 3 commits, the undo of the undo brings `second draft` back, and no
+/// command reported a failure.
+fn check_history(log: &str) -> Result<(), String> {
+    let lines: Vec<&str> = log.lines().map(str::trim_end).collect();
+    let after = |typed: &str| {
+        lines
+            .iter()
+            .position(|l| *l == format!("sh> {typed}"))
+            .and_then(|i| lines.get(i + 1).copied())
+            .ok_or(format!("`{typed}` was not run"))
+    };
+    for (typed, want) in [
+        ("cat notes.txt", "first draft"),
+        ("log notes.txt | count", "3"),
+        ("cat home/notes.txt", "second draft"),
+    ] {
+        let got = after(typed)?;
+        if got != want {
+            return Err(format!("`{typed}` printed {got:?}, expected {want:?}"));
+        }
+    }
+    for line in &lines {
+        let failed = HISTORY_PROGRAMS
+            .iter()
+            .chain(FILE_PROGRAMS)
+            .chain(&["cd", "sh"])
+            .any(|p| line.starts_with(&format!("{p}: ")) && !line.starts_with("sh: ready"));
+        if failed {
+            return Err(format!("unexpected failure: {line}"));
+        }
+    }
+    Ok(())
+}
+
 /// The `console` scenario's check: every line each `chatter` wrote arrived whole, although the
 /// two copies wrote them at the same time and in pieces (`userland/chatter`).
 fn check_console_lines(log: &str) -> Result<(), String> {
@@ -1749,7 +1847,7 @@ fn run_smoke(release: bool, timeout: Duration, iso: Option<&Path>) -> Result<(),
             .collect();
         if let (true, Some(again)) = (satisfied, sc.reboot) {
             let mut cmd = qemu_command(&iso, &opts)?;
-            let (second, ok) = run_qemu_capture(&mut cmd, timeout, again, None)?;
+            let (second, ok) = run_qemu_capture(&mut cmd, timeout, again, &[])?;
             missing = again
                 .iter()
                 .copied()
@@ -1812,12 +1910,12 @@ fn run_qemu_capture(
     cmd: &mut Command,
     timeout: Duration,
     expect: &[&str],
-    input: Option<(&str, &[u8])>,
+    input: &[Typing],
 ) -> Result<(String, bool), String> {
     use std::io::{Read, Write};
     use std::sync::mpsc;
 
-    let stdin = if input.is_some() {
+    let stdin = if !input.is_empty() {
         Stdio::piped()
     } else {
         Stdio::null()
@@ -1828,7 +1926,10 @@ fn run_qemu_capture(
         .map_err(|e| format!("failed to start qemu-system-x86_64 (is it installed?): {e}"))?;
     let mut stdout = child.stdout.take().expect("stdout was requested as piped");
     let mut keyboard = child.stdin.take();
-    let mut typed = false;
+    // The step to type next, when its trigger appeared, and where in `out` to look for it.
+    let mut step = 0;
+    let mut seen_at: Option<Instant> = None;
+    let mut from = 0;
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
@@ -1856,22 +1957,31 @@ fn run_qemu_capture(
         if remaining.is_zero() {
             break;
         }
-        match rx.recv_timeout(remaining.min(Duration::from_millis(200))) {
-            Ok(chunk) => {
-                out.extend_from_slice(&chunk);
-                if let Some((trigger, bytes)) = input
-                    && !typed
-                    && String::from_utf8_lossy(&out).contains(trigger)
-                    && let Some(stdin) = keyboard.as_mut()
-                {
-                    // The pipe stays open until QEMU is killed: QEMU may treat end of input
-                    // as a hangup.
-                    stdin
-                        .write_all(bytes)
-                        .and_then(|()| stdin.flush())
-                        .map_err(|e| format!("typing on the serial console: {e}"))?;
-                    typed = true;
-                }
+        let received = rx.recv_timeout(remaining.min(Duration::from_millis(200)));
+        if let Ok(chunk) = &received {
+            out.extend_from_slice(chunk);
+        }
+        if let Some(t) = input.get(step) {
+            if seen_at.is_none() && String::from_utf8_lossy(&out[from..]).contains(t.after) {
+                seen_at = Some(Instant::now());
+            }
+            if let Some(at) = seen_at
+                && at.elapsed() >= Duration::from_secs(t.pause_secs)
+                && let Some(stdin) = keyboard.as_mut()
+            {
+                // The pipe stays open until QEMU is killed: QEMU may treat end of input as a
+                // hangup.
+                stdin
+                    .write_all(t.bytes)
+                    .and_then(|()| stdin.flush())
+                    .map_err(|e| format!("typing on the serial console: {e}"))?;
+                step += 1;
+                seen_at = None;
+                from = out.len();
+            }
+        }
+        match received {
+            Ok(_) => {
                 if all_seen(&out) {
                     break;
                 }
@@ -2509,7 +2619,7 @@ fn test(args: &[String]) -> Result<(), String> {
     }
     if opts.integration {
         results.push((
-            "boot smoke (UEFI, BIOS, hello, restart, console, shell, files, blk, rand, date, vstore, panic, double fault, page fault, stack overflow, OOM)",
+            "boot smoke (UEFI, BIOS, hello, restart, console, shell, files, history, blk, rand, date, vstore, panic, double fault, page fault, stack overflow, OOM)",
             run_smoke(opts.release, opts.timeout, None)
                 .map(|()| format!("{} scenarios passed", SMOKE_SCENARIOS.len())),
         ));

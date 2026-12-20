@@ -29,6 +29,17 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P6.6: the history coreutils (#96) `log undo snapshot diff` (`userland/<name>`).
+  - `log [path]` writes one `{commit, time, principal, program, kind, size, new_bytes}` record per commit that changed a path.
+  - `undo <path> [--to <commit>|--before <time|10m>]` undoes the newest change, or puts the path back to a commit or time, as a new commit.
+  - `snapshot [name] [-d]` lists, takes or deletes volume snapshots, from `/`.
+  - `diff <path> [--to …|--before …]` writes `{op, line, text}` line changes (Myers, in `carv_fs::history`) or `{op, name, kind, size}` entry changes.
+  - `vstore` gains the requests `READ_AT`, `STAT_AT`, `LIST_AT` (by commit ID, a time, or seconds ago), `RESTORE`, `UNDO` (staged like other changes; they revoke capabilities for directories they replace), `SNAPSHOT` and `SNAPSHOTS` (root capabilities with the whole history only, `Status::NotPermitted` otherwise).
+  - A capability reaches only commits from the one newest when it was granted. The new `DERIVE` right `RIGHT_HISTORY` keeps the parent's reach, and the shell derives working-directory capabilities with it.
+  - Snapshot-limit errors are now `TooLarge`, not `IoError`.
+  - The `history` smoke scenario writes, overwrites 12 s later, runs `undo --before 6s`, reads the first version back and checks `log` shows 3 commits. Smoke input can now come in steps with pauses.
+  - xtask builds programs as `name@version`, because crates.io's `log` shares the coreutil's name.
+  - `carv-value`, `carv-fs` and `carv-rt` build at `opt-level = "s"` in dev, which roughly halves the shell's program archive. Every mapped page costs 16 KiB of budget. The shell's `memory=` is now 48M.
 - P6.5: the file coreutils (#95) `ls cat mkdir rm cp mv stat touch write` (`userland/<name>`)
   and the shell built-ins `cd` and `pwd`. The working directory is a capability: the shell
   holds the `vstore` root (`uses=vstore`), keeps an absolute working directory, and grants a

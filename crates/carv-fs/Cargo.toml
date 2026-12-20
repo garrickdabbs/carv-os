@@ -10,6 +10,8 @@ publish = false
 [dependencies]
 carv-abi = { path = "../carv-abi" }
 carv-value = { path = "../carv-value" }
+# Dates for `--before 2026-12-20T10:30:00`.
+carv-rtc = { path = "../carv-rtc" }
 carv-vstore-core = { path = "../carv-vstore-core" }
 # The vstore protocol: labels, statuses and record layouts.
 vstore = { path = "../../services/vstore" }
