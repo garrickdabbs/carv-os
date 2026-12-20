@@ -418,7 +418,9 @@ mod shell {
 
         /// A capability for the working directory, writable or read-only: the root itself for
         /// `/` with `write`, otherwise derived from the root (once per directory and right,
-        /// and again if `vstore` forgot it because the directory was removed or moved).
+        /// and again if `vstore` forgot it because the directory was removed or moved). It
+        /// keeps the root's reach into history (`RIGHT_HISTORY`), so `log`, `undo` and `diff`
+        /// see the working directory's whole history, as the shell itself can (P6.6).
         fn cwd_cap(&mut self, name: &str, write: bool) -> Result<u64, String> {
             let Shell {
                 root,
@@ -443,7 +445,7 @@ mod shell {
                 dir_caps.remove(&key);
             }
             let cap = root
-                .derive(&key.0, write)
+                .derive(&key.0, write, true)
                 .map_err(|e| carv_fs::failure(&alloc::format!("sh: {name}"), cwd, e))?;
             // It landed in our first empty slot; keep the allocator from handing that out.
             slots.reserve(cap);

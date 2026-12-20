@@ -10,7 +10,9 @@ use carv_rt::sys::{self, Space};
 use carv_rt::{pipe, println};
 use carv_value::Value;
 use carv_vstore_core::EntryKind;
-use vstore::{BUFFER_BYTES, ListRecord, Status};
+use vstore::{BUFFER_BYTES, ListRecord, LogRecord, SnapshotRecord, Status};
+
+use crate::history::When;
 
 /// Where [`working_dir`] maps its capability's buffer.
 pub const CWD_BUFFER: u64 = 0x30_0000_0000;
@@ -271,10 +273,14 @@ impl Dir {
         self.call(vstore::ABORT, &[], &[]).map(|_| ())
     }
 
-    /// A new capability for the directory `path` (read-only unless `write`); returns the slot
-    /// it landed in.
-    pub fn derive(&mut self, path: &str, write: bool) -> Result<u64, Status> {
-        let rights = if write { vstore::RIGHT_WRITE } else { 0 };
+    /// A new capability for the directory `path` (read-only unless `write`; reaching this
+    /// capability's history with `history`, otherwise only from now on); returns the slot it
+    /// landed in.
+    pub fn derive(&mut self, path: &str, write: bool, history: bool) -> Result<u64, Status> {
+        let mut rights = if write { vstore::RIGHT_WRITE } else { 0 };
+        if history {
+            rights |= vstore::RIGHT_HISTORY;
+        }
         let m = self.call(
             vstore::DERIVE,
             &[path.as_bytes()],
@@ -284,6 +290,172 @@ impl Dir {
             return Err(Status::BadRequest);
         }
         Ok(m.caps[0])
+    }
+}
+
+/// An older commit, as `vstore` takes it (`vstore::At`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Older {
+    /// The commit with this ID.
+    Commit([u8; 32]),
+    /// The newest commit at or before this time, Unix seconds.
+    Before(i64),
+    /// The newest commit at or before this many seconds ago.
+    Ago(u64),
+}
+
+impl Older {
+    /// The request's "how" and time words and the bytes after the path.
+    fn words(&self) -> (u64, u64, &[u8]) {
+        match self {
+            Older::Commit(id) => (vstore::At::Commit as u64, 0, &id[..]),
+            Older::Before(t) => (vstore::At::Before as u64, *t as u64, &[]),
+            Older::Ago(s) => (vstore::At::Ago as u64, *s, &[]),
+        }
+    }
+}
+
+impl Dir {
+    /// A whole file as of an older commit, at most [`crate::MAX_FILE_BYTES`].
+    pub fn read_at(&mut self, path: &str, at: &Older) -> Result<Vec<u8>, Status> {
+        let (how, time, id) = at.words();
+        let mut out = Vec::new();
+        loop {
+            let words = [path.len() as u64, out.len() as u64, how, time];
+            let m = self.call(vstore::READ_AT, &[path.as_bytes(), id], &words)?;
+            let (n, size) = (m.words[0] as usize, m.words[1] as usize);
+            if size > crate::MAX_FILE_BYTES {
+                return Err(Status::TooLarge);
+            }
+            let n = n.min(BUFFER_BYTES);
+            out.extend_from_slice(&self.buf()[..n]);
+            if n == 0 || out.len() >= size {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// `path`'s metadata as of an older commit.
+    pub fn stat_at(&mut self, path: &str, at: &Older) -> Result<Stat, Status> {
+        let (how, time, id) = at.words();
+        let words = [path.len() as u64, how, time];
+        let m = self.call(vstore::STAT_AT, &[path.as_bytes(), id], &words)?;
+        let kind = match m.words[0] {
+            1 => EntryKind::File,
+            2 => EntryKind::Dir,
+            _ => return Err(Status::BadRequest),
+        };
+        Ok(Stat {
+            kind,
+            size: m.words[1],
+            mtime: m.words[2] as i64,
+        })
+    }
+
+    /// Every entry of the directory `path` as of an older commit.
+    pub fn list_at(&mut self, path: &str, at: &Older) -> Result<Vec<ListRecord>, Status> {
+        let (how, time, id) = at.words();
+        let mut out = Vec::new();
+        loop {
+            let words = [path.len() as u64, out.len() as u64, how, time];
+            let m = self.call(vstore::LIST_AT, &[path.as_bytes(), id], &words)?;
+            let (n, total) = (m.words[0] as usize, m.words[1] as usize);
+            let records = ListRecord::decode_all(&self.buf()[..], n).ok_or(Status::BadRequest)?;
+            out.extend(records);
+            if n == 0 || out.len() >= total {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// Puts `path` back to what it was at an older commit (a new commit, or staged in the
+    /// open transaction).
+    pub fn restore(&mut self, path: &str, at: &Older) -> Result<(), Status> {
+        let (how, time, id) = at.words();
+        let words = [path.len() as u64, how, time];
+        self.call(vstore::RESTORE, &[path.as_bytes(), id], &words)
+            .map(|_| ())
+    }
+
+    /// Undoes the newest change to `path`.
+    pub fn undo(&mut self, path: &str) -> Result<(), Status> {
+        self.path(vstore::UNDO, path).map(|_| ())
+    }
+
+    /// The commits that changed `path`, newest first.
+    pub fn log(&mut self, path: &str) -> Result<Vec<LogRecord>, Status> {
+        let mut out = Vec::new();
+        loop {
+            let words = [path.len() as u64, out.len() as u64];
+            let m = self.call(vstore::LOG, &[path.as_bytes()], &words)?;
+            let (n, more) = (m.words[0] as usize, m.words[1] != 0);
+            for i in 0..n.min(BUFFER_BYTES / vstore::LOG_RECORD_BYTES) {
+                let at = i * vstore::LOG_RECORD_BYTES;
+                let bytes: &[u8; vstore::LOG_RECORD_BYTES] = self.buf()
+                    [at..at + vstore::LOG_RECORD_BYTES]
+                    .try_into()
+                    .map_err(|_| Status::BadRequest)?;
+                out.push(LogRecord::decode(bytes));
+            }
+            if n == 0 || !more {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// Takes a snapshot of the head named `name`, or deletes it.
+    pub fn snapshot(&mut self, name: &str, delete: bool) -> Result<(), Status> {
+        let op = if delete {
+            vstore::SNAPSHOT_DELETE
+        } else {
+            vstore::SNAPSHOT_TAKE
+        };
+        self.call(
+            vstore::SNAPSHOT,
+            &[name.as_bytes()],
+            &[name.len() as u64, op],
+        )
+        .map(|_| ())
+    }
+
+    /// The volume's snapshots, by name.
+    pub fn snapshots(&mut self) -> Result<Vec<SnapshotRecord>, Status> {
+        let mut out = Vec::new();
+        loop {
+            let m = self.call(vstore::SNAPSHOTS, &[], &[out.len() as u64])?;
+            let (n, total) = (m.words[0] as usize, m.words[1] as usize);
+            let records =
+                SnapshotRecord::decode_all(&self.buf()[..], n).ok_or(Status::BadRequest)?;
+            out.extend(records);
+            if n == 0 || out.len() >= total {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// The commit `when` names for `path`: a `--to` prefix is looked up among the commits that
+    /// changed `path` (and the snapshots, where this capability may list them).
+    pub fn older(&mut self, command: &str, path: &str, when: &When) -> Result<Older, String> {
+        match when {
+            When::Before(t) => Ok(Older::Before(*t)),
+            When::Ago(s) => Ok(Older::Ago(*s)),
+            When::Commit(prefix) => {
+                let mut ids: Vec<[u8; 32]> = self
+                    .log(path)
+                    .map_err(|e| crate::failure(command, path, e))?
+                    .iter()
+                    .map(|r| r.commit)
+                    .collect();
+                if let Ok(snaps) = self.snapshots() {
+                    ids.extend(snaps.iter().map(|s| s.commit));
+                }
+                ids.sort_unstable();
+                ids.dedup();
+                crate::history::find_commit(prefix, &ids)
+                    .map(Older::Commit)
+                    .map_err(|e| alloc::format!("{command}: {e}"))
+            }
+        }
     }
 }
 

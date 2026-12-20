@@ -11,7 +11,7 @@ dependencies = [
  "bit_field",
  "bitflags",
  "byteorder",
- "log",
+ "log 0.4.34",
  "pci_types",
  "spinning_top",
 ]
@@ -165,6 +165,7 @@ version = "0.1.1"
 dependencies = [
  "carv-abi",
  "carv-rt",
+ "carv-rtc",
  "carv-value",
  "carv-vstore-core",
  "vstore",
@@ -367,6 +368,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "diff"
+version = "0.1.1"
+dependencies = [
+ "carv-fs",
+ "carv-rt",
+ "carv-value",
+]
+
+[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -523,6 +533,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
  "scopeguard",
+]
+
+[[package]]
+name = "log"
+version = "0.1.1"
+dependencies = [
+ "carv-fs",
+ "carv-rt",
+ "carv-value",
 ]
 
 [[package]]
@@ -840,6 +859,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "snapshot"
+version = "0.1.1"
+dependencies = [
+ "carv-fs",
+ "carv-rt",
+ "carv-value",
+]
+
+[[package]]
 name = "spinning_top"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -984,6 +1012,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
+name = "undo"
+version = "0.1.1"
+dependencies = [
+ "carv-fs",
+ "carv-rt",
+ "carv-value",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -997,7 +1034,7 @@ checksum = "cfdc1c628cdd8ce7c3b9e65a8ed550d0338e9ef9f911e729666f1cce097de2f7"
 dependencies = [
  "bitflags",
  "enumn",
- "log",
+ "log 0.4.34",
  "safe-mmio",
  "thiserror",
  "zerocopy",

@@ -120,6 +120,32 @@ impl Harness {
             .collect()
     }
 
+    /// A small file's bytes as of an older commit.
+    fn read_at(
+        &mut self,
+        badge: u64,
+        path: &str,
+        at: At,
+        id: &[u8],
+        time: u64,
+    ) -> Result<Vec<u8>, Status> {
+        let words = [path.len() as u64, 0, at as u64, time];
+        match self.call(badge, READ_AT, &[path.as_bytes(), id], &words) {
+            Outcome::Reply(m) => {
+                reply(&m)?;
+                Ok(self.buf[..m.words[0] as usize].to_vec())
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn undo(&mut self, badge: u64, path: &str) -> Result<(), Status> {
+        match self.call(badge, UNDO, &[path.as_bytes()], &[path.len() as u64]) {
+            Outcome::Reply(m) => reply(&m),
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// Derives a capability; returns its badge.
     fn derive(&mut self, badge: u64, path: &str, rights: u64) -> Result<u64, Status> {
         match self.call(
@@ -244,7 +270,7 @@ fn unknown_badges_and_bad_requests_are_refused() {
         "mode"
     );
     assert_eq!(
-        h.status(ALICE, DERIVE, &[], &[0, 2]),
+        h.status(ALICE, DERIVE, &[], &[0, 4]),
         Status::BadRequest,
         "rights"
     );
@@ -698,4 +724,186 @@ fn the_startup_line_names_the_top_of_the_volume() {
     assert_eq!(describe_top(names(&["system", "home"])), "home, system");
     let many: Vec<String> = (0..10).map(|i| std::format!("d{i}")).collect();
     assert_eq!(describe_top(many), "d0, d1, d2, d3, d4, d5, d6, d7, …");
+}
+
+/// The P6.6 acceptance check at the protocol level: write, overwrite, restore to before the
+/// overwrite; the content comes back and `log` shows three commits.
+#[test]
+fn restore_before_a_time_brings_the_old_content_back_as_a_new_commit() {
+    let mut h = Harness::new();
+    h.write(ALICE, "notes", b"first", REPLACE).unwrap();
+    let first = h.now;
+    h.now += 100;
+    h.write(ALICE, "notes", b"second", REPLACE).unwrap();
+    let words = [5, At::Before as u64, first as u64];
+    h.ok(ALICE, RESTORE, &[b"notes"], &words);
+    assert_eq!(h.read(ALICE, "notes").unwrap(), b"first");
+    let log = h.log(ALICE, "notes");
+    assert_eq!(log.len(), 3);
+    // Every version is still readable by its commit, and by time.
+    assert_eq!(
+        h.read_at(ALICE, "notes", At::Commit, &log[1].commit, 0)
+            .unwrap(),
+        b"second"
+    );
+    assert_eq!(
+        h.read_at(ALICE, "notes", At::Before, &[], first as u64)
+            .unwrap(),
+        b"first"
+    );
+    // `At::Ago` counts back from the request's time (each call is a second later).
+    let ago = (h.now + 1 - first) as u64;
+    assert_eq!(
+        h.read_at(ALICE, "notes", At::Ago, &[], ago).unwrap(),
+        b"first"
+    );
+    let words = [5, At::Commit as u64];
+    h.ok(
+        ALICE,
+        STAT_AT,
+        &[b"notes", &log[1].commit],
+        &words[..2].iter().copied().chain([0]).collect::<Vec<_>>(),
+    );
+    // Before the file existed there is nothing to read.
+    assert_eq!(
+        h.read_at(ALICE, "notes", At::Before, &[], 1_500),
+        Err(Status::NotFound)
+    );
+    assert_eq!(
+        h.status(ALICE, RESTORE, &[b"notes"], &[5, 9, 0]),
+        Status::BadRequest
+    );
+}
+
+#[test]
+fn undo_reverts_the_newest_change_and_undoing_twice_puts_it_back() {
+    let mut h = Harness::new();
+    h.write(ALICE, "f", b"one", REPLACE).unwrap();
+    h.write(ALICE, "f", b"two", REPLACE).unwrap();
+    h.undo(ALICE, "f").unwrap();
+    assert_eq!(h.read(ALICE, "f").unwrap(), b"one");
+    h.undo(ALICE, "f").unwrap();
+    assert_eq!(h.read(ALICE, "f").unwrap(), b"two");
+    // Undoing a creation removes the file again.
+    h.write(ALICE, "new", b"x", REPLACE).unwrap();
+    h.undo(ALICE, "new").unwrap();
+    assert_eq!(h.read(ALICE, "new"), Err(Status::NotFound));
+    // A read-only capability may look back but not undo; nothing to undo is NotFound.
+    let ro = h.derive(ALICE, "", RIGHT_HISTORY).unwrap();
+    assert_eq!(h.undo(ro, "f"), Err(Status::ReadOnly));
+    assert_eq!(h.undo(ALICE, "never"), Err(Status::NotFound));
+    // In a transaction, the undo is staged like any change.
+    h.ok(ALICE, BEGIN, &[], &[]);
+    h.undo(ALICE, "f").unwrap();
+    assert_eq!(h.read(ALICE, "f").unwrap(), b"two");
+    h.ok(ALICE, COMMIT, &[], &[0]);
+    assert_eq!(h.read(ALICE, "f").unwrap(), b"one");
+}
+
+#[test]
+fn a_capability_reaches_history_only_from_when_it_was_granted() {
+    let mut h = Harness::new();
+    h.mkdir(ALICE, "d");
+    h.write(ALICE, "d/f", b"old", REPLACE).unwrap();
+    let old = h.log(ALICE, "d/f")[0].commit;
+    h.now += 10;
+    let d = h.derive(ALICE, "d", RIGHT_WRITE).unwrap();
+    // The state when it was granted is in reach (it could read that then), older commits not.
+    assert_eq!(h.read_at(d, "f", At::Commit, &old, 0).unwrap(), b"old");
+    h.write(ALICE, "d/f", b"older still", REPLACE).unwrap();
+    h.write(d, "f", b"new", REPLACE).unwrap();
+    let words = [1, At::Before as u64, 1_000];
+    assert_eq!(h.status(d, RESTORE, &[b"f"], &words), Status::NotFound);
+    // Undo stops at the floor: undoing its own change is fine, the one before it is out of reach.
+    h.undo(d, "f").unwrap();
+    assert_eq!(h.read(d, "f").unwrap(), b"older still");
+    // RIGHT_HISTORY keeps the parent's reach: the root's is the whole history.
+    let full = h.derive(ALICE, "d", RIGHT_WRITE | RIGHT_HISTORY).unwrap();
+    assert_eq!(h.log(full, "f").len(), 4);
+    assert_eq!(h.log(d, "f").len(), 3);
+    // ...but never more than the parent's.
+    let sub = h.derive(d, "", RIGHT_HISTORY).unwrap();
+    assert_eq!(h.log(sub, "f").len(), 3);
+    // A capability cannot restore its own directory.
+    assert_eq!(
+        h.status(d, RESTORE, &[b""], &[0, At::Commit as u64, 0]),
+        Status::InvalidPath
+    );
+}
+
+#[test]
+fn restoring_a_directory_revokes_capabilities_below_it() {
+    let mut h = Harness::new();
+    h.mkdir(ALICE, "d");
+    h.mkdir(ALICE, "d/e");
+    let e = h.derive(ALICE, "d/e", RIGHT_WRITE).unwrap();
+    h.write(ALICE, "d/e/x", b"x", REPLACE).unwrap();
+    h.undo(ALICE, "d").unwrap();
+    assert_eq!(h.status(e, INFO, &[], &[]), Status::UnknownCapability);
+}
+
+#[test]
+fn snapshots_need_the_whole_volume_and_list_in_pages() {
+    let mut h = Harness::new();
+    h.write(ALICE, "f", b"v1", REPLACE).unwrap();
+    h.ok(ALICE, SNAPSHOT, &[b"keep"], &[4, SNAPSHOT_TAKE]);
+    assert_eq!(
+        h.status(ALICE, SNAPSHOT, &[b"keep"], &[4, SNAPSHOT_TAKE]),
+        Status::AlreadyExists
+    );
+    let m = h.ok(ALICE, SNAPSHOTS, &[], &[0]);
+    assert_eq!((m.words[0], m.words[1]), (1, 1));
+    let list = SnapshotRecord::decode_all(&h.buf, 1).unwrap();
+    assert_eq!(list[0].name, "keep");
+    assert_eq!(list[0].commit, h.log(ALICE, "f")[0].commit);
+    // The snapshot's commit can be read by its ID.
+    let id = list[0].commit;
+    h.write(ALICE, "f", b"v2", REPLACE).unwrap();
+    assert_eq!(h.read_at(ALICE, "f", At::Commit, &id, 0).unwrap(), b"v1");
+    // A subtree capability, or one without the whole history, may not take or list them.
+    h.mkdir(ALICE, "d");
+    let d = h.derive(ALICE, "d", RIGHT_WRITE | RIGHT_HISTORY).unwrap();
+    assert_eq!(h.status(d, SNAPSHOTS, &[], &[0]), Status::NotPermitted);
+    let floored = h.derive(ALICE, "", RIGHT_WRITE).unwrap();
+    assert_eq!(
+        h.status(floored, SNAPSHOT, &[b"x"], &[1, SNAPSHOT_TAKE]),
+        Status::NotPermitted
+    );
+    let ro = h.derive(ALICE, "", RIGHT_HISTORY).unwrap();
+    assert_eq!(
+        h.status(ro, SNAPSHOT, &[b"x"], &[1, SNAPSHOT_TAKE]),
+        Status::ReadOnly
+    );
+    h.ok(ALICE, SNAPSHOT, &[b"keep"], &[4, SNAPSHOT_DELETE]);
+    assert_eq!(
+        h.status(ALICE, SNAPSHOT, &[b"keep"], &[4, SNAPSHOT_DELETE]),
+        Status::NotFound
+    );
+    assert_eq!(h.ok(ALICE, SNAPSHOTS, &[], &[0]).words[1], 0);
+}
+
+#[test]
+fn snapshot_records_round_trip() {
+    let a = SnapshotRecord {
+        commit: [3; 32],
+        time: -5,
+        name: String::from("before-upgrade"),
+    };
+    let b = SnapshotRecord {
+        commit: [4; 32],
+        time: 9,
+        name: String::from("x"),
+    };
+    let mut out = Vec::new();
+    assert!(a.encode(&mut out, BUFFER_BYTES) && b.encode(&mut out, BUFFER_BYTES));
+    assert_eq!(
+        SnapshotRecord::decode_all(&out, 2),
+        Some(vec![a.clone(), b])
+    );
+    let room = out.len() + 10;
+    assert!(!a.encode(&mut out, room));
+    assert_eq!(SnapshotRecord::decode_all(&out[..10], 1), None);
+    assert_eq!(At::from_raw(2), Some(At::Ago));
+    assert_eq!(At::from_raw(3), None);
+    assert_eq!(Status::from_raw(18), Some(Status::NotPermitted));
 }

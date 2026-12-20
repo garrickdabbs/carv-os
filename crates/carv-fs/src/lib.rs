@@ -1,7 +1,8 @@
 //! What the CarvOS file coreutils (P6.5: `ls cat mkdir rm cp mv stat touch write`) and the
 //! shell's `cd`/`pwd` share: how a program finds its working directory, how arguments become
 //! paths and flags, the record a directory entry becomes, and — on the kernel target — a client
-//! for `vstore` directory capabilities (`client`).
+//! for `vstore` directory capabilities (`client`). [`history`] serves the history coreutils
+//! (P6.6: `log undo snapshot diff`).
 //!
 //! # The working directory is a capability
 //!
@@ -24,6 +25,7 @@ extern crate std;
 
 #[cfg(target_os = "none")]
 pub mod client;
+pub mod history;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -63,6 +65,7 @@ pub fn status_text(status: Status) -> &'static str {
         Status::TransactionOpen => "a transaction is already open",
         Status::Busy => "vstore is busy",
         Status::IoError => "I/O error",
+        Status::NotPermitted => "needs the whole volume (cd / first)",
     }
 }
 
@@ -174,6 +177,8 @@ pub struct Args {
     pub positional: Vec<Value>,
     /// The long names of the switches given.
     switches: Vec<&'static str>,
+    /// The named options given (`--before 10m`), by long name.
+    options: Vec<(&'static str, Value)>,
     /// The command, for error lines.
     command: String,
 }
@@ -187,14 +192,38 @@ impl Args {
         args: &[Value],
         known: &[(&'static str, &'static str)],
     ) -> Result<Self, String> {
+        Self::parse_with(cmd, args, known, &[])
+    }
+
+    /// Like [`Args::parse`], also taking the named options `named` (long names, `--to`), each
+    /// followed by its value.
+    pub fn parse_with(
+        cmd: &str,
+        args: &[Value],
+        known: &[(&'static str, &'static str)],
+        named: &[&'static str],
+    ) -> Result<Self, String> {
         let mut out = Args {
             command: cmd.to_string(),
             ..Args::default()
         };
         let mut switches_end = false;
-        for a in args {
+        let mut args = args.iter();
+        while let Some(a) = args.next() {
             match a {
                 Value::Str(s) if !switches_end && s == "--" => switches_end = true,
+                Value::Str(s) if !switches_end && named.contains(&s.as_str()) => {
+                    let long = named
+                        .iter()
+                        .find(|n| **n == s.as_str())
+                        .copied()
+                        .unwrap_or("");
+                    let value = args
+                        .next()
+                        .ok_or_else(|| alloc::format!("{cmd}: {s} needs a value"))?;
+                    out.options.retain(|(n, _)| *n != long);
+                    out.options.push((long, value.clone()));
+                }
                 Value::Str(s) if !switches_end && s.starts_with('-') && s.len() > 1 => {
                     let (_, long) = known
                         .iter()
@@ -208,6 +237,14 @@ impl Args {
             }
         }
         Ok(out)
+    }
+
+    /// The value of the named option `long`, if given.
+    pub fn option(&self, long: &str) -> Option<&Value> {
+        self.options
+            .iter()
+            .find(|(n, _)| *n == long)
+            .map(|(_, v)| v)
     }
 
     /// Whether the switch with long name `long` was given.

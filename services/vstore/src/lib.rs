@@ -77,7 +77,32 @@
 //! | [`COMMIT`] | message len | message | new bytes, commit time | — |
 //! | [`ABORT`] | — | — | — | — |
 //! | [`LOG`] | path len, commits to skip | path | records returned, more (0/1) | [`LogRecord`]s |
-//! | [`DERIVE`] | path len, rights ([`RIGHT_WRITE`]) | path | — (carries the new capability) | — |
+//! | [`DERIVE`] | path len, rights ([`RIGHT_WRITE`], [`RIGHT_HISTORY`]) | path | — (carries the new capability) | — |
+//! | [`READ_AT`] | path len, offset, [`At`] how, time | path, commit ID¹ | bytes read, file size | the bytes |
+//! | [`STAT_AT`] | path len, [`At`] how, time | path, commit ID¹ | kind, size, mtime | — |
+//! | [`LIST_AT`] | path len, first entry, [`At`] how, time | path, commit ID¹ | entries returned, entries in all | [`ListRecord`]s |
+//! | [`RESTORE`] | path len, [`At`] how, time | path, commit ID¹ | — | — |
+//! | [`UNDO`] | path len | path | — | — |
+//! | [`SNAPSHOT`] | name len, 0 take (of the head) / 1 delete | name | — | — |
+//! | [`SNAPSHOTS`] | first snapshot | — | snapshots returned, snapshots in all | [`SnapshotRecord`]s |
+//!
+//! ¹ Only with [`At::Commit`]: the 32-byte ID right after the path.
+//!
+//! # History (P6.6)
+//!
+//! The `*_AT` requests read a path as of an older commit, chosen by [`At`]: a commit ID (from
+//! [`LOG`]), the newest commit at or before a time, or the newest at or before some seconds ago
+//! (`vstore` has the clock, its clients may not). [`RESTORE`] puts a path back to what it was
+//! then and [`UNDO`] undoes the newest change to it; both are changes like any other (a new
+//! forward commit, or staged in the open transaction), so they need a writable capability,
+//! cannot replace the capability's own directory, and revoke capabilities for directories
+//! they replace. A capability only reaches history from when it was granted ([`Cap`]'s
+//! `history_after`): the commit that was newest then, and later ones; older commits are
+//! [`Status::NotFound`] to it. [`RIGHT_HISTORY`] makes a derived capability keep the history
+//! its parent reaches instead (the shell, holding the volume's root, gives its programs the
+//! history of the working directory this way). Snapshots name commits of the whole volume, so
+//! [`SNAPSHOT`] and [`SNAPSHOTS`] need a capability for the volume's root that reaches its
+//! whole history; [`SNAPSHOT`] also needs it to be writable.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -96,7 +121,7 @@ use alloc::vec::Vec;
 use carv_abi::{Message, MessageInfo};
 use carv_vstore_core::format::MAX_MESSAGE;
 use carv_vstore_core::{
-    BlockDevice, CommitMeta, EntryKind, Error, Metadata, Store, Transaction, parse_path,
+    BlockDevice, CommitMeta, EntryKind, Error, Id, Metadata, Store, Transaction, parse_path,
 };
 use svcmgr::identity::Identity;
 
@@ -128,6 +153,20 @@ pub const ABORT: u64 = 12;
 pub const LOG: u64 = 13;
 /// Request: a narrower capability.
 pub const DERIVE: u64 = 14;
+/// Request: bytes of a file as of an older commit (P6.6).
+pub const READ_AT: u64 = 15;
+/// Request: a path's metadata as of an older commit.
+pub const STAT_AT: u64 = 16;
+/// Request: a directory's entries as of an older commit.
+pub const LIST_AT: u64 = 17;
+/// Request: put a path back to what it was at an older commit.
+pub const RESTORE: u64 = 18;
+/// Request: undo the newest change to a path.
+pub const UNDO: u64 = 19;
+/// Request: take or delete a named snapshot of the volume.
+pub const SNAPSHOT: u64 = 20;
+/// Request: the volume's snapshots.
+pub const SNAPSHOTS: u64 = 21;
 /// Reply: done.
 pub const OK: u64 = 0x100;
 /// Reply: failed; word 0 is a [`Status`].
@@ -139,6 +178,38 @@ pub const REPLACE: u64 = 0;
 pub const APPEND: u64 = 1;
 /// [`DERIVE`] right: the new capability may change things.
 pub const RIGHT_WRITE: u64 = 1;
+/// [`DERIVE`] right: the new capability reaches the history its parent reaches, instead of
+/// starting at the newest commit (P6.6).
+pub const RIGHT_HISTORY: u64 = 2;
+/// [`SNAPSHOT`]: take a snapshot of the head.
+pub const SNAPSHOT_TAKE: u64 = 0;
+/// [`SNAPSHOT`]: delete the snapshot.
+pub const SNAPSHOT_DELETE: u64 = 1;
+
+/// Which older commit a `*_AT` request or [`RESTORE`] means (its "how" word; the next word is
+/// the time).
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At {
+    /// The commit whose 32-byte ID follows the path in the buffer.
+    Commit = 0,
+    /// The newest commit made at or before the time word (Unix seconds).
+    Before = 1,
+    /// The newest commit made at or before the time word's seconds ago.
+    Ago = 2,
+}
+
+impl At {
+    /// The selector for a code, if it is one.
+    pub const fn from_raw(raw: u64) -> Option<Self> {
+        Some(match raw {
+            0 => Self::Commit,
+            1 => Self::Before,
+            2 => Self::Ago,
+            _ => return None,
+        })
+    }
+}
 
 /// Bytes of a capability's buffer (one frame).
 pub const BUFFER_BYTES: usize = 4096;
@@ -181,7 +252,8 @@ pub enum Status {
     /// A path is malformed, too deep, leads upwards, or a rename would move a directory into
     /// itself or move the root.
     InvalidPath = 10,
-    /// A file, directory, message or staged transaction is too large.
+    /// A file, directory, message or staged transaction is too large, or the volume holds as
+    /// many snapshots as it can.
     TooLarge = 11,
     /// The volume is full.
     NoSpace = 12,
@@ -195,6 +267,9 @@ pub enum Status {
     Busy = 16,
     /// The disk failed or the volume is damaged.
     IoError = 17,
+    /// The request needs a capability for the volume's root that reaches its whole history
+    /// ([`SNAPSHOT`], [`SNAPSHOTS`]).
+    NotPermitted = 18,
 }
 
 impl Status {
@@ -218,6 +293,7 @@ impl Status {
             15 => Self::TransactionOpen,
             16 => Self::Busy,
             17 => Self::IoError,
+            18 => Self::NotPermitted,
             _ => return None,
         })
     }
@@ -232,14 +308,16 @@ impl From<Error> for Status {
             Error::IsADirectory => Self::IsADirectory,
             Error::NotEmpty => Self::NotEmpty,
             Error::InvalidName | Error::PathTooDeep | Error::InvalidRename => Self::InvalidPath,
-            Error::DirectoryFull | Error::FileTooLarge | Error::TooLong => Self::TooLarge,
+            Error::DirectoryFull
+            | Error::FileTooLarge
+            | Error::TooLong
+            | Error::TooManySnapshots => Self::TooLarge,
             Error::NoSpace => Self::NoSpace,
             Error::OverLimit => Self::OverQuota,
             Error::Device(_)
             | Error::NotAVolume
             | Error::Corrupt(_)
             | Error::DeviceTooSmall
-            | Error::TooManySnapshots
             | Error::Poisoned => Self::IoError,
         }
     }
@@ -418,6 +496,56 @@ impl LogRecord {
     }
 }
 
+/// One [`SNAPSHOTS`] entry in the buffer: the commit ID, the time it was taken (little-endian
+/// `i64`), the name's length (one byte), then the name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotRecord {
+    /// The commit it names.
+    pub commit: [u8; 32],
+    /// When it was taken, Unix seconds.
+    pub time: i64,
+    /// Its name.
+    pub name: String,
+}
+
+/// Bytes of a [`SnapshotRecord`] before its name.
+pub const SNAPSHOT_HEADER_BYTES: usize = 41;
+
+impl SnapshotRecord {
+    /// Appends the record to `out` if it fits in `room` bytes; returns whether it did.
+    pub fn encode(&self, out: &mut Vec<u8>, room: usize) -> bool {
+        let name = self.name.as_bytes();
+        if name.len() > u8::MAX as usize || out.len() + SNAPSHOT_HEADER_BYTES + name.len() > room {
+            return false;
+        }
+        out.extend_from_slice(&self.commit);
+        out.extend_from_slice(&self.time.to_le_bytes());
+        out.push(name.len() as u8);
+        out.extend_from_slice(name);
+        true
+    }
+
+    /// Decodes the records a [`SNAPSHOTS`] reply put in the buffer.
+    pub fn decode_all(mut bytes: &[u8], count: usize) -> Option<Vec<Self>> {
+        let mut out = Vec::new();
+        for _ in 0..count {
+            let header = bytes.get(..SNAPSHOT_HEADER_BYTES)?;
+            let mut commit = [0; 32];
+            commit.copy_from_slice(&header[..32]);
+            let time = i64::from_le_bytes(header[32..40].try_into().ok()?);
+            let len = header[40] as usize;
+            let name = bytes.get(SNAPSHOT_HEADER_BYTES..SNAPSHOT_HEADER_BYTES + len)?;
+            out.push(Self {
+                commit,
+                time,
+                name: String::from(core::str::from_utf8(name).ok()?),
+            });
+            bytes = &bytes[SNAPSHOT_HEADER_BYTES + len..];
+        }
+        Some(out)
+    }
+}
+
 fn kind_code(kind: EntryKind) -> u64 {
     match kind {
         EntryKind::File => 1,
@@ -460,6 +588,8 @@ enum Op {
     Mkdir(String),
     Remove(String),
     Rename(String, String),
+    /// Put the path back to what it was at the commit (P6.6).
+    Restore(String, Id),
 }
 
 impl Op {
@@ -470,6 +600,7 @@ impl Op {
             Op::Mkdir(p) => tx.mkdir(p),
             Op::Remove(p) => tx.remove(p),
             Op::Rename(a, b) => tx.rename(a, b),
+            Op::Restore(p, id) => tx.restore(p, id),
         }
     }
 
@@ -477,7 +608,7 @@ impl Op {
     fn staged_bytes(&self) -> usize {
         match self {
             Op::Write(p, d) | Op::Append(p, d) => p.len() + d.len(),
-            Op::Mkdir(p) | Op::Remove(p) => p.len(),
+            Op::Mkdir(p) | Op::Remove(p) | Op::Restore(p, _) => p.len(),
             Op::Rename(a, b) => a.len() + b.len(),
         }
     }
@@ -485,7 +616,8 @@ impl Op {
     /// The paths whose directory (and everything below) it may take away or replace.
     fn moved(&self) -> &[String] {
         match self {
-            Op::Remove(p) => core::slice::from_ref(p),
+            // A restore replaces whatever directory is there with the old one (or nothing).
+            Op::Remove(p) | Op::Restore(p, _) => core::slice::from_ref(p),
             // Renaming a path to itself changes nothing (the store treats it as a no-op).
             Op::Rename(a, b) if a != b => core::slice::from_ref(a),
             _ => &[],
@@ -792,7 +924,7 @@ impl<D: BlockDevice> Vstore<D> {
             DERIVE => {
                 let rel = text(buffer, 0, w(0)?)?;
                 let rights = w(1)?;
-                if rights & !RIGHT_WRITE != 0 {
+                if rights & !(RIGHT_WRITE | RIGHT_HISTORY) != 0 {
                     return Err(Status::BadRequest);
                 }
                 let writable = rights & RIGHT_WRITE != 0;
@@ -811,7 +943,11 @@ impl<D: BlockDevice> Vstore<D> {
                     root,
                     writable,
                     identity: cap.identity,
-                    history_after: cap.history_after.max(Some(self.store.head_commit().time)),
+                    history_after: if rights & RIGHT_HISTORY != 0 {
+                        cap.history_after
+                    } else {
+                        cap.history_after.max(Some(self.store.head_commit().time))
+                    },
                 };
                 // Counted over the run, not over the live ones: a revoked capability still
                 // keeps its slot.
@@ -823,8 +959,153 @@ impl<D: BlockDevice> Vstore<D> {
                 self.minted.insert(badge, new);
                 Ok(Outcome::Mint { badge })
             }
+            READ_AT => {
+                let len = w(0)?;
+                let path = resolve(cap, text(buffer, 0, len)?)?;
+                let id = self.at(cap, buffer, len, w(2)?, w(3)?, now)?;
+                let data = self.store.read_at(&path, &id)?;
+                let offset = usize::try_from(w(1)?).unwrap_or(usize::MAX).min(data.len());
+                let n = (data.len() - offset).min(BUFFER_BYTES);
+                buffer[..n].copy_from_slice(&data[offset..offset + n]);
+                ok(&[n as u64, data.len() as u64])
+            }
+            STAT_AT => {
+                let len = w(0)?;
+                let path = resolve(cap, text(buffer, 0, len)?)?;
+                let id = self.at(cap, buffer, len, w(1)?, w(2)?, now)?;
+                let m = self.store.stat_at(&path, &id)?;
+                ok(&[kind_code(m.kind), m.size, m.mtime as u64])
+            }
+            LIST_AT => {
+                let len = w(0)?;
+                let path = resolve(cap, text(buffer, 0, len)?)?;
+                let id = self.at(cap, buffer, len, w(2)?, w(3)?, now)?;
+                let first = usize::try_from(w(1)?).unwrap_or(usize::MAX);
+                let entries = self.store.list_at(&path, &id)?;
+                let mut out = Vec::new();
+                let mut count = 0;
+                for e in entries.iter().skip(first) {
+                    let record = ListRecord {
+                        kind: e.meta.kind,
+                        size: e.meta.size,
+                        mtime: e.meta.mtime,
+                        name: e.name.clone(),
+                    };
+                    if !record.encode(&mut out, BUFFER_BYTES) {
+                        break;
+                    }
+                    count += 1;
+                }
+                buffer[..out.len()].copy_from_slice(&out);
+                ok(&[count, entries.len() as u64])
+            }
+            RESTORE => {
+                let len = w(0)?;
+                let path = resolve_below(cap, text(buffer, 0, len)?)?;
+                let id = self.at(cap, buffer, len, w(1)?, w(2)?, now)?;
+                self.change(badge, cap, now, Op::Restore(path, id))?;
+                ok(&[])
+            }
+            UNDO => {
+                let path = resolve_below(cap, text(buffer, 0, w(0)?)?)?;
+                if !cap.writable {
+                    return Err(Status::ReadOnly);
+                }
+                // The newest change this capability can see, and the state before it, which is
+                // the floor commit at the oldest and so within its reach.
+                let last = self
+                    .store
+                    .log_page(&path, 0, 1, cap.history_after)?
+                    .pop()
+                    .ok_or(Status::NotFound)?;
+                let before = self
+                    .store
+                    .effective_parent(&last.commit, &last.info)
+                    .ok_or(Status::NotFound)?;
+                self.change(badge, cap, now, Op::Restore(path, before.id))?;
+                ok(&[])
+            }
+            SNAPSHOT => {
+                if !cap.root.is_empty() || cap.history_after.is_some() {
+                    return Err(Status::NotPermitted);
+                }
+                if !cap.writable {
+                    return Err(Status::ReadOnly);
+                }
+                let name = text(buffer, 0, w(0)?)?;
+                match w(1)? {
+                    SNAPSHOT_TAKE => self.store.snapshot(name, None, now)?,
+                    SNAPSHOT_DELETE => self.store.delete_snapshot(name, now)?,
+                    _ => return Err(Status::BadRequest),
+                }
+                ok(&[])
+            }
+            SNAPSHOTS => {
+                if !cap.root.is_empty() || cap.history_after.is_some() {
+                    return Err(Status::NotPermitted);
+                }
+                let first = usize::try_from(w(0)?).unwrap_or(usize::MAX);
+                let snapshots = &self.store.refs().snapshots;
+                let mut out = Vec::new();
+                let mut count = 0;
+                for s in snapshots.iter().skip(first) {
+                    let record = SnapshotRecord {
+                        commit: s.commit.id.0,
+                        time: s.time,
+                        name: s.name.clone(),
+                    };
+                    if !record.encode(&mut out, BUFFER_BYTES) {
+                        break;
+                    }
+                    count += 1;
+                }
+                let total = snapshots.len() as u64;
+                buffer[..out.len()].copy_from_slice(&out);
+                ok(&[count, total])
+            }
             _ => Err(Status::BadRequest),
         }
+    }
+
+    /// The older commit a request names ([`At`], with the commit ID at `id_at` in the buffer
+    /// for [`At::Commit`]), if `cap` reaches it: a retained commit no older than the newest one
+    /// made when `cap` was granted.
+    fn at(
+        &mut self,
+        cap: &Cap,
+        buffer: &[u8; BUFFER_BYTES],
+        id_at: u64,
+        how: u64,
+        time: u64,
+        now: i64,
+    ) -> Result<Id, Status> {
+        let (ptr, commit) = match At::from_raw(how).ok_or(Status::BadRequest)? {
+            At::Commit => {
+                let mut id = [0; 32];
+                id.copy_from_slice(bytes(buffer, id_at, 32)?);
+                self.store.commit(&Id(id))?
+            }
+            at => {
+                let time = time as i64;
+                let before = if at == At::Ago {
+                    now.saturating_sub(time)
+                } else {
+                    time
+                };
+                let p = self.store.commit_before(before)?.ok_or(Status::NotFound)?;
+                self.store.commit(&p.id)?
+            }
+        };
+        if let Some(floor) = cap.history_after
+            && commit.time <= floor
+        {
+            // Only the commit that was newest when the capability was granted is in reach.
+            let newest = self.store.commit_before(floor)?;
+            if newest.map(|p| p.id) != Some(ptr.id) {
+                return Err(Status::NotFound);
+            }
+        }
+        Ok(ptr.id)
     }
 
     /// Stages a change in the capability's transaction, or commits it at once if none is open.
