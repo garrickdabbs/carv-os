@@ -68,7 +68,7 @@ fn run(line: &str) -> String {
         let Some(b) = Builtin::named(&stage.name) else {
             return format!("sh: {}: no such command\n", stage.name);
         };
-        match sh::run_builtin(b, &stage.args, values, &NoPrograms) {
+        match sh::run_builtin(b, &stage.args, values, &mut NoPrograms) {
             Ok(v) => values = v,
             Err(e) => return format!("{e}\n"),
         }
@@ -216,7 +216,10 @@ fn check(op: &str, lines: &[&str]) {
 #[test]
 fn every_operator_has_a_golden_file() {
     for b in Builtin::ALL {
-        let operator = !matches!(b, Builtin::Describe | Builtin::Help | Builtin::History);
+        let operator = !matches!(
+            b,
+            Builtin::Describe | Builtin::Help | Builtin::History | Builtin::Cd | Builtin::Pwd
+        );
         assert_eq!(
             CASES.iter().any(|(op, _)| *op == b.name()),
             operator,

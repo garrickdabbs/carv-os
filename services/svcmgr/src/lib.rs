@@ -71,8 +71,9 @@ pub const BINARY: &str = "svcmgr";
 /// thread, address space and CSpace.
 pub const CSPACE_SLOTS: u64 = 256;
 /// Memory `init` carves out for `svcmgr`, which pays for its own image, initrd copy and heap and
-/// for every service's budget.
-pub const MEMORY_BYTES: u64 = 96 << 20;
+/// for every service's budget. 160 MiB since P6.5: the initrd carries the shell's coreutils,
+/// and `svcmgr` holds both the initrd and the shell's program archive.
+pub const MEMORY_BYTES: u64 = 160 << 20;
 /// CPU time per 10 ms period `init` carves out for `svcmgr` (services' CPU comes out of it).
 pub const CPU_NS: u64 = 6_000_000;
 /// Of [`CPU_NS`], what `svcmgr` keeps for itself so it can always run to supervise; services

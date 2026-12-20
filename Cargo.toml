@@ -17,6 +17,7 @@ members = [
     "crates/carv-rtc",
     "crates/carv-vstore-core",
     "crates/carv-value",
+    "crates/carv-fs",
     "crates/carv-rt",
     "services/svcmgr",
     "services/cons",
@@ -34,6 +35,15 @@ members = [
     "userland/vstorecheck",
     "userland/sh",
     "userland/echo",
+    "userland/ls",
+    "userland/cat",
+    "userland/mkdir",
+    "userland/rm",
+    "userland/cp",
+    "userland/mv",
+    "userland/stat",
+    "userland/touch",
+    "userland/write",
 ]
 # The kernel only builds for x86_64-unknown-none, so plain `cargo build`/`cargo test`
 # at the root skip it. Use `cargo xtask build` to build everything.
@@ -51,6 +61,7 @@ default-members = [
     "crates/carv-rtc",
     "crates/carv-vstore-core",
     "crates/carv-value",
+    "crates/carv-fs",
     "services/svcmgr",
     "services/cons",
     "services/blkd",

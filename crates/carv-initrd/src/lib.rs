@@ -231,7 +231,12 @@ pub fn build(files: &[(&str, &[u8])]) -> Result<Vec<u8>, BuildError> {
         }
     }
     let table_end = HEADER_BYTES + files.len() * ENTRY_BYTES;
-    let mut out = Vec::with_capacity(table_end);
+    // The whole archive at once: growing it piecemeal would leave a program loader's
+    // never-shrinking heap holding every smaller copy too.
+    let total = files
+        .iter()
+        .fold(align(table_end), |end, (_, data)| align(end) + data.len());
+    let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());

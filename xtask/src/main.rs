@@ -11,7 +11,7 @@
 //! - `run [--release] [--bios] [--debug] [--timeout SECS] [--cmdline STR]`: boot the image in QEMU
 //!   with serial on stdio. Uses KVM when `/dev/kvm` is usable, TCG otherwise.
 //!
-//! - `smoke [--release] [--timeout SECS]`: boot the UEFI, BIOS, hello, restart, console, shell, blk
+//! - `smoke [--release] [--timeout SECS]`: boot the UEFI, BIOS, hello, restart, console, shell, files, blk
 //!   (two boots on one fresh data disk), panic, double-fault, page-fault, stack-overflow and
 //!   out-of-memory scenarios in QEMU and check the serial output.
 //! - `docs-gate [--base REF] [--repo PATH]`: fail when code changed without matching documentation
@@ -54,7 +54,8 @@ const USERLAND_PACKAGES: &[&str] = &[INIT_PACKAGE, "hello"];
 /// `userland/blkcheck`, P4.1), `randcheck` (random numbers, `userland/randcheck`, P4.3) and
 /// `date` (wall-clock time, `userland/date`, P4.4), and the versioned object store `vstore`
 /// with its test client `vstorecheck` (`userland/vstorecheck`, P5.5), and the typed shell `sh`
-/// (`userland/sh`) with the first program it runs, `echo` (`userland/echo`, P6.3).
+/// (`userland/sh`) with the programs it runs: `echo` (`userland/echo`, P6.3) and the file
+/// coreutils [`FILE_PROGRAMS`] (P6.5).
 /// `svcmgr` is started by `init` and starts the others as `svcmgr.conf` lists them.
 const SERVICE_PACKAGES: &[&str] = &[
     "svcmgr",
@@ -71,6 +72,19 @@ const SERVICE_PACKAGES: &[&str] = &[
     "vstorecheck",
     "sh",
     "echo",
+    "ls",
+    "cat",
+    "mkdir",
+    "rm",
+    "cp",
+    "mv",
+    "stat",
+    "touch",
+    "write",
+];
+/// The file coreutils (`userland/<name>`, P6.5), which work below the shell's working directory.
+const FILE_PROGRAMS: &[&str] = &[
+    "ls", "cat", "mkdir", "rm", "cp", "mv", "stat", "touch", "write",
 ];
 /// The `svcmgr.conf` of every image except the smoke scenarios that need another: the console
 /// service on COM1 (ports 0x3f8-0x3ff, interrupt 4), the block device service on the
@@ -109,16 +123,32 @@ const VSTORE_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x
 const CONSOLE_SERVICES: &str = "cons memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      chat1 binary=chatter arg=1 console restart=no\n\
      chat2 binary=chatter arg=2 console restart=no\n";
-/// The `shell` smoke scenario's (and `run --shell`'s) `svcmgr.conf`: the console and `sh`, which
-/// may start `echo` and pass its console on (P6.3).
-const SHELL_SERVICES: &str = "cons memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
-     sh   memory=8M cpu=2ms console delegate programs=echo\n";
+/// The `shell` and `files` smoke scenarios' (and `run --shell`'s) `svcmgr.conf`: the console,
+/// the object store `vstore` with `blkd` and `timed` under it, and `sh`, which may start `echo`
+/// (P6.3) and the file coreutils (P6.5) and pass on its console and capabilities derived from
+/// its `vstore` root. Their CPU adds up to the 5 ms `svcmgr` can give.
+const SHELL_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
+     blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk console\n\
+     timed   memory=2M cpu=500us ports=0x70:2 serves=time console\n\
+     vstore  memory=16M cpu=500us serves=vstore mint uses=blk,time console\n\
+     sh      memory=32M cpu=2ms console delegate uses=vstore \
+     programs=echo,ls,cat,mkdir,rm,cp,mv,stat,touch,write\n";
 /// What the `shell` scenario types once `sh` is ready: a pipeline, the same line again from the
 /// history (up arrow), typed values, a schema as JSON, a command that does not exist, an
 /// edited line (backspace), a program's help and a pipeline of operators (P6.4).
 const SHELL_INPUT: &[u8] = b"echo 1 2 3 | count\r\x1b[A\recho hi \"two words\" 4.5\r\
     describe echo --json\rnosuch\recho 1 2 | count | countx\x7f\rhelp echo\r\
     echo 5 3 9 | sort-by it -r | take 2 | to-json -c\r";
+/// What the `files` scenario types once `sh` is ready (P6.5's acceptance criterion): it builds
+/// a tree under `/home`, lists it with filters, copies a directory, moves and removes things,
+/// and checks that a path cannot lead out of the working directory.
+const FILES_INPUT: &[u8] = b"cd home\rmkdir -p proj/src proj/docs\r\
+    echo \"fn main() {}\" | write proj/src/main.rs\recho \"# notes\" | write proj/docs/notes.md\r\
+    touch proj/empty\rls proj | where kind == dir | get name | to-json -c\r\
+    ls proj/src proj/docs | where size > 10 | get name | to-json -c\r\
+    cp -r proj/src proj/backup\rcat proj/backup/main.rs\rcd proj\rpwd\rmv docs notes\r\
+    rm -r backup\rrm empty\rls | get name | to-json -c\r\
+    stat notes/notes.md | get kind | to-json -c\rcat ../x\rcd /\rls | get name | to-json -c\r";
 /// What the `console` scenario types once `chatter 2` waits for a line.
 const CONSOLE_INPUT: &[u8] = b"hello cons\r";
 /// Start of the top 2 GiB of the address space, where `kernel/linker.ld` places the kernel.
@@ -250,7 +280,9 @@ fn print_help() {
     println!("                                   Boot the image in QEMU, serial on stdio");
     println!("    --bios      boot with SeaBIOS instead of OVMF (UEFI)");
     println!("    --debug     log interrupts and CPU resets to target/qemu.log");
-    println!("    --shell     boot the console and the typed shell `sh` instead of the services");
+    println!(
+        "    --shell     boot the console, vstore and the typed shell `sh` with its coreutils"
+    );
     println!("    --timeout   kill QEMU after SECS seconds and exit {EXIT_TIMEOUT}");
     println!("    --cmdline   kernel command line passed through Limine (e.g. panic-test)");
     println!("  smoke [--release] [--timeout SECS]");
@@ -1189,7 +1221,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 15 files",
+            "svcmgr: initrd holds 24 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
             "cons: console up (run 1)",
@@ -1225,7 +1257,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 15 files",
+            "svcmgr: initrd holds 24 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
             "cons: console up (run 1)",
@@ -1294,7 +1326,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         root_task: INIT_PACKAGE,
         services: SHELL_SERVICES,
         expect: &[
-            "sh: ready (1 programs",
+            "sh: ready (10 programs",
             "two words",
             "\"summary\": \"Write each argument to the pipeline as a value\"",
             "sh: nosuch: no such command",
@@ -1302,8 +1334,29 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "usage: echo [<values>]",
             "[9,5]",
         ],
-        input: Some(("sh: ready (1 programs", SHELL_INPUT)),
+        input: Some(("sh: ready (10 programs", SHELL_INPUT)),
         check: Some(check_shell),
+        reboot: None,
+    },
+    Scenario {
+        name: "files",
+        bios: false,
+        cmdline: "",
+        root_task: INIT_PACKAGE,
+        services: SHELL_SERVICES,
+        expect: &[
+            "sh: ready (10 programs",
+            "[\"docs\",\"src\"]",
+            "\"proj/src/main.rs\"",
+            "fn main() {}",
+            "/home/proj",
+            "[\"notes\",\"src\"]",
+            "\"file\"",
+            "cat: ../x: a path cannot lead upwards (cd .. first)",
+            "[\"home\",\"system\"]",
+        ],
+        input: Some(("sh: ready (10 programs", FILES_INPUT)),
+        check: Some(check_files),
         reboot: None,
     },
     Scenario {
@@ -1561,6 +1614,26 @@ fn check_shell(log: &str) -> Result<(), String> {
         if !lines.windows(want.len()).any(|w| w == want) {
             return Err(format!("expected the lines {want:?} in the shell's output"));
         }
+    }
+    Ok(())
+}
+
+/// The `files` scenario's check (P6.5): no coreutil or `cd` reported a failure on the way, and
+/// the listing after the copy, move and removals came out after the one before them.
+fn check_files(log: &str) -> Result<(), String> {
+    for (i, line) in log.lines().enumerate() {
+        let line = line.trim_end();
+        let failed = FILE_PROGRAMS
+            .iter()
+            .chain(&["cd", "sh"])
+            .any(|p| line.starts_with(&format!("{p}: ")) && !line.starts_with("sh: ready"));
+        if failed && !line.starts_with("cat: ../x: ") {
+            return Err(format!("line {}: unexpected failure: {line}", i + 1));
+        }
+    }
+    let at = |s: &str| log.find(s).ok_or(format!("missing {s:?}"));
+    if at("[\"docs\",\"src\"]")? > at("[\"notes\",\"src\"]")? {
+        return Err("the listings came out of order".into());
     }
     Ok(())
 }
@@ -2436,7 +2509,7 @@ fn test(args: &[String]) -> Result<(), String> {
     }
     if opts.integration {
         results.push((
-            "boot smoke (UEFI, BIOS, hello, restart, console, shell, blk, rand, date, vstore, panic, double fault, page fault, stack overflow, OOM)",
+            "boot smoke (UEFI, BIOS, hello, restart, console, shell, files, blk, rand, date, vstore, panic, double fault, page fault, stack overflow, OOM)",
             run_smoke(opts.release, opts.timeout, None)
                 .map(|()| format!("{} scenarios passed", SMOKE_SCENARIOS.len())),
         ));

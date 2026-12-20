@@ -160,6 +160,17 @@ name = "carv-frames"
 version = "0.1.1"
 
 [[package]]
+name = "carv-fs"
+version = "0.1.1"
+dependencies = [
+ "carv-abi",
+ "carv-rt",
+ "carv-value",
+ "carv-vstore-core",
+ "vstore",
+]
+
+[[package]]
 name = "carv-initrd"
 version = "0.1.1"
 dependencies = [
@@ -213,6 +224,15 @@ version = "0.1.1"
 dependencies = [
  "blake3",
  "proptest",
+]
+
+[[package]]
+name = "cat"
+version = "0.1.1"
+dependencies = [
+ "carv-fs",
+ "carv-rt",
+ "carv-value",
 ]
 
 [[package]]
@@ -306,6 +326,17 @@ name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
+name = "cp"
+version = "0.1.1"
+dependencies = [
+ "carv-fs",
+ "carv-rt",
+ "carv-value",
+ "carv-vstore-core",
+ "vstore",
+]
 
 [[package]]
 name = "cpufeatures"
@@ -501,10 +532,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
+name = "ls"
+version = "0.1.1"
+dependencies = [
+ "carv-fs",
+ "carv-rt",
+ "carv-value",
+ "carv-vstore-core",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "mkdir"
+version = "0.1.1"
+dependencies = [
+ "carv-fs",
+ "carv-rt",
+ "carv-value",
+ "vstore",
+]
+
+[[package]]
+name = "mv"
+version = "0.1.1"
+dependencies = [
+ "carv-fs",
+ "carv-rt",
+ "carv-value",
+]
 
 [[package]]
 name = "netd"
@@ -650,6 +710,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
+name = "rm"
+version = "0.1.1"
+dependencies = [
+ "carv-fs",
+ "carv-rt",
+ "carv-value",
+ "carv-vstore-core",
+ "vstore",
+]
+
+[[package]]
 name = "rustix"
 version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -743,6 +814,7 @@ name = "sh"
 version = "0.1.1"
 dependencies = [
  "carv-elf",
+ "carv-fs",
  "carv-initrd",
  "carv-rt",
  "carv-rtc",
@@ -774,6 +846,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d96d2d1d716fb500937168cc09353ffdc7a012be8475ac7308e1bdf0e3923300"
 dependencies = [
  "lock_api",
+]
+
+[[package]]
+name = "stat"
+version = "0.1.1"
+dependencies = [
+ "carv-fs",
+ "carv-rt",
+ "carv-value",
 ]
 
 [[package]]
@@ -882,6 +963,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "touch"
+version = "0.1.1"
+dependencies = [
+ "carv-fs",
+ "carv-rt",
+ "carv-value",
+]
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -972,6 +1062,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "write"
+version = "0.1.1"
+dependencies = [
+ "carv-fs",
+ "carv-rt",
+ "carv-value",
 ]
 
 [[package]]

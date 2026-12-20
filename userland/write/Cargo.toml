@@ -1,0 +1,18 @@
+[package]
+name = "write"
+description = "CarvOS `write`: writes its pipeline input to a file (P6.5)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[target.'cfg(target_os = "none")'.dependencies]
+carv-fs = { path = "../../crates/carv-fs" }
+carv-rt = { path = "../../crates/carv-rt" }
+carv-value = { path = "../../crates/carv-value" }
+
+[build-dependencies]
+# Encodes the program's command schema for `.carv_schema` (P6.2).
+carv-value = { path = "../../crates/carv-value" }

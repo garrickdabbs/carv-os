@@ -7,14 +7,15 @@
 //!   `\"`, `\\`, `\n`, `\t`) and `'single'` quoted strings, numbers, `--flags`, and
 //!   `--grant <name>`, which passes the shell's capability called `name` to that stage.
 //! - [`Builtin`]s that run inside the shell: the pipeline operators of [`ops`] (`where get
-//!   select sort-by take first count each to-json from-json`, P6.4) and `describe`, `help`,
-//!   `history`.
+//!   select sort-by take first count each to-json from-json`, P6.4), `describe`, `help`,
+//!   `history`, and `cd`/`pwd` (P6.5), which keep the working directory ([`resolve_dir`]).
 //! - [`output`]: what a pipeline's values look like at the end: rendered by
 //!   `carv_value::render`, or JSON with `--json`.
 //!
 //! A pipeline runs one stage at a time. An external stage is a program from the shell's archive,
-//! started with only a pipeline capability, the console and the capabilities its `--grant`s
-//! name; its arguments, input and output travel as `carv_value` values over the
+//! started with only a pipeline capability, the console, the capabilities its `--grant`s
+//! name and, if its schema asks for `vstore:read` or `vstore:write`, a capability for the
+//! working directory (read-only for `vstore:read`; see `carv_fs`); its arguments, input and output travel as `carv_value` values over the
 //! `carv_rt::pipe` protocol.
 
 #![no_std]
@@ -396,11 +397,15 @@ pub enum Builtin {
     Help,
     /// `history`: the lines typed so far.
     History,
+    /// `cd [<dir>]`: change the working directory (P6.5).
+    Cd,
+    /// `pwd`: the working directory (P6.5).
+    Pwd,
 }
 
 impl Builtin {
     /// Every built-in.
-    pub const ALL: [Builtin; 13] = [
+    pub const ALL: [Builtin; 15] = [
         Builtin::Where,
         Builtin::Get,
         Builtin::Select,
@@ -414,6 +419,8 @@ impl Builtin {
         Builtin::Describe,
         Builtin::Help,
         Builtin::History,
+        Builtin::Cd,
+        Builtin::Pwd,
     ];
 
     /// The built-in called `name`.
@@ -437,6 +444,8 @@ impl Builtin {
             Builtin::Describe => "describe",
             Builtin::Help => "help",
             Builtin::History => "history",
+            Builtin::Cd => "cd",
+            Builtin::Pwd => "pwd",
         }
     }
 
@@ -451,6 +460,15 @@ impl Builtin {
                 .with_output(Type::Str),
             Builtin::History => Schema::new("history", "List the lines typed so far")
                 .with_output(Type::List(alloc::boxed::Box::new(Type::Str))),
+            Builtin::Cd => {
+                Schema::new("cd", "Change the working directory").with_arg(Arg::positional(
+                    "dir",
+                    Type::Path,
+                    "Where to: below the working directory, `..`, or from the top with `/` \
+                     (default: /)",
+                ))
+            }
+            Builtin::Pwd => Schema::new("pwd", "Show the working directory").with_output(Type::Str),
             op => ops::schema(op.name()).unwrap_or_else(|| Schema::new(op.name(), "")),
         }
     }
@@ -464,6 +482,39 @@ pub trait Context {
     fn programs(&self) -> Vec<String>;
     /// The history, oldest first.
     fn history(&self) -> Vec<String>;
+    /// The working directory, as an absolute path (`/home/alice`).
+    fn cwd(&self) -> String {
+        String::from("/")
+    }
+    /// Makes `dir` (absolute and normalized, as [`resolve_dir`] gives it) the working
+    /// directory, or says why it cannot be.
+    fn change_dir(&mut self, dir: &str) -> Result<(), String> {
+        Err(alloc::format!("cd: {dir}: the shell has no file store"))
+    }
+}
+
+/// The absolute, normalized directory `cd <arg>` names from working directory `cwd`: `arg`
+/// starting with `/` is from the top, otherwise from `cwd`; `.` and empty parts are dropped and
+/// `..` goes up one (never above `/`). The shell holds the store's root, so it can go anywhere;
+/// the programs it starts only get a capability for the result and what lies below it.
+pub fn resolve_dir(cwd: &str, arg: &str) -> String {
+    let mut parts: Vec<&str> = if arg.starts_with('/') {
+        Vec::new()
+    } else {
+        cwd.split('/').filter(|p| !p.is_empty()).collect()
+    };
+    for part in arg.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    let mut out = String::from("/");
+    out.push_str(&parts.join("/"));
+    out
 }
 
 /// The schema of command `name`: a built-in's, or a program's from its `.carv_schema`.
@@ -479,7 +530,7 @@ pub fn run_builtin(
     builtin: Builtin,
     args: &[Value],
     input: Vec<Value>,
-    ctx: &dyn Context,
+    ctx: &mut dyn Context,
 ) -> Result<Vec<Value>, String> {
     let command = |args: &[Value]| match args {
         [Value::Str(name)] => Ok(Some(name.clone())),
@@ -510,13 +561,13 @@ pub fn run_builtin(
         }
         Builtin::Describe => {
             let name = command(args)?.ok_or("describe: which command?")?;
-            let schema = schema_of(&name, ctx)
+            let schema = schema_of(&name, &*ctx)
                 .ok_or_else(|| alloc::format!("describe: no command called {name}"))?;
             Ok(alloc::vec![schema.to_value()])
         }
         Builtin::Help => match command(args)? {
             Some(name) => {
-                let schema = schema_of(&name, ctx)
+                let schema = schema_of(&name, &*ctx)
                     .ok_or_else(|| alloc::format!("help: no command called {name}"))?;
                 Ok(alloc::vec![Value::Str(render::help(&schema))])
             }
@@ -540,6 +591,22 @@ pub fn run_builtin(
                 return Err("history: takes no arguments".to_string());
             }
             Ok(ctx.history().into_iter().map(Value::Str).collect())
+        }
+        Builtin::Cd => {
+            let dir = match args {
+                [] => String::from("/"),
+                [Value::Str(d) | Value::Path(d)] => resolve_dir(&ctx.cwd(), d),
+                [Value::Int(n)] => resolve_dir(&ctx.cwd(), &n.to_string()),
+                _ => return Err("cd: give one directory".to_string()),
+            };
+            ctx.change_dir(&dir)?;
+            Ok(Vec::new())
+        }
+        Builtin::Pwd => {
+            if !args.is_empty() {
+                return Err("pwd: takes no arguments".to_string());
+            }
+            Ok(alloc::vec![Value::Str(ctx.cwd())])
         }
     }
 }
@@ -723,37 +790,87 @@ mod tests {
     fn builtins_count_describe_help_and_history() {
         let three = vec![Value::Int(1), Value::Int(2), Value::Int(3)];
         assert_eq!(
-            run_builtin(Builtin::Count, &[], three, &Fake),
+            run_builtin(Builtin::Count, &[], three, &mut Fake),
             Ok(vec![Value::Int(3)])
         );
-        assert!(run_builtin(Builtin::Count, &[Value::Int(1)], vec![], &Fake).is_err());
-        let echo = run_builtin(Builtin::Describe, &[s("echo")], vec![], &Fake).unwrap();
+        assert!(run_builtin(Builtin::Count, &[Value::Int(1)], vec![], &mut Fake).is_err());
+        let echo = run_builtin(Builtin::Describe, &[s("echo")], vec![], &mut Fake).unwrap();
         assert_eq!(echo, vec![Schema::new("echo", "Write values").to_value()]);
-        let count = run_builtin(Builtin::Describe, &[s("count")], vec![], &Fake).unwrap();
+        let count = run_builtin(Builtin::Describe, &[s("count")], vec![], &mut Fake).unwrap();
         assert_eq!(count, vec![Builtin::Count.schema().to_value()]);
-        assert!(run_builtin(Builtin::Describe, &[s("nope")], vec![], &Fake).is_err());
-        assert!(run_builtin(Builtin::Describe, &[], vec![], &Fake).is_err());
-        let Ok(help) = run_builtin(Builtin::Help, &[], vec![], &Fake) else {
+        assert!(run_builtin(Builtin::Describe, &[s("nope")], vec![], &mut Fake).is_err());
+        assert!(run_builtin(Builtin::Describe, &[], vec![], &mut Fake).is_err());
+        let Ok(help) = run_builtin(Builtin::Help, &[], vec![], &mut Fake) else {
             panic!("help failed");
         };
         assert_eq!(
             help,
             vec![s(
                 "built-ins: where get select sort-by take first count each to-json from-json \
-                 describe help history\nprograms: echo\n\
+                 describe help history cd pwd\nprograms: echo\n\
                  `help <command>` shows one; `<pipeline> --json` prints JSON\n"
             )]
         );
-        let help = run_builtin(Builtin::Help, &[s("count")], vec![], &Fake).unwrap();
+        let help = run_builtin(Builtin::Help, &[s("count")], vec![], &mut Fake).unwrap();
         assert_eq!(help, vec![s(&render::help(&Builtin::Count.schema()))]);
         assert_eq!(
-            run_builtin(Builtin::History, &[], vec![], &Fake),
+            run_builtin(Builtin::History, &[], vec![], &mut Fake),
             Ok(vec![s("echo 1")])
         );
         for b in Builtin::ALL {
             assert_eq!(Builtin::named(b.name()), Some(b));
             assert_eq!(b.schema().name, b.name());
         }
+    }
+
+    #[test]
+    fn cd_resolves_and_pwd_shows_the_working_directory() {
+        assert_eq!(resolve_dir("/", "home"), "/home");
+        assert_eq!(resolve_dir("/home", "a/b/"), "/home/a/b");
+        assert_eq!(resolve_dir("/home/a", ".."), "/home");
+        assert_eq!(resolve_dir("/home/a", "../../.."), "/");
+        assert_eq!(resolve_dir("/home/a", "/system/./x"), "/system/x");
+        assert_eq!(resolve_dir("/home", "."), "/home");
+
+        struct Dirs(String);
+        impl Context for Dirs {
+            fn program_schema(&self, _: &str) -> Option<Schema> {
+                None
+            }
+            fn programs(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn history(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn cwd(&self) -> String {
+                self.0.clone()
+            }
+            fn change_dir(&mut self, dir: &str) -> Result<(), String> {
+                if dir == "/missing" {
+                    return Err("cd: /missing: no such directory".to_string());
+                }
+                self.0 = dir.to_string();
+                Ok(())
+            }
+        }
+        let mut d = Dirs("/".to_string());
+        assert_eq!(
+            run_builtin(Builtin::Cd, &[s("home")], vec![], &mut d),
+            Ok(vec![])
+        );
+        assert_eq!(
+            run_builtin(Builtin::Pwd, &[], vec![], &mut d),
+            Ok(vec![s("/home")])
+        );
+        assert!(run_builtin(Builtin::Cd, &[s("/missing")], vec![], &mut d).is_err());
+        assert_eq!(d.0, "/home");
+        run_builtin(Builtin::Cd, &[], vec![], &mut d).unwrap();
+        assert_eq!(d.0, "/");
+        assert!(run_builtin(Builtin::Cd, &[s("a"), s("b")], vec![], &mut d).is_err());
+        assert!(run_builtin(Builtin::Pwd, &[s("x")], vec![], &mut d).is_err());
+        // Without a store, cd says so.
+        assert!(run_builtin(Builtin::Cd, &[s("x")], vec![], &mut Fake).is_err());
     }
 
     #[test]
