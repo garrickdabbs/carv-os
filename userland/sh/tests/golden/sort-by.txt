@@ -1,0 +1,51 @@
+# sort-by: Sort by a field
+
+> sort-by size | get name,size
+name          size
+─────────  ───────
+todo          12 B
+readme.md    900 B
+notes.txt  1.5 KiB
+photos     4.0 KiB
+big.iso    4.8 MiB
+
+> sort-by size -r | get name,size
+name          size
+─────────  ───────
+big.iso    4.8 MiB
+photos     4.0 KiB
+notes.txt  1.5 KiB
+readme.md    900 B
+todo          12 B
+
+> sort-by name | get name
+big.iso
+notes.txt
+photos
+readme.md
+todo
+
+> sort-by modified --reverse | get name,modified
+name       modified
+─────────  ───────────────────
+todo       2026-12-18 11:00:00
+notes.txt  2026-12-18 10:00:00
+readme.md  2026-12-18 07:00:00
+photos     2026-12-17 06:00:00
+big.iso    2026-12-10 04:00:00
+
+> from-json '[3, 1.5, "b", null, true, 2]' | sort-by it --json
+[
+  null,
+  true,
+  1.5,
+  2,
+  3,
+  "b"
+]
+
+> sort-by
+sort-by: which field?
+
+> sort-by a b
+sort-by: unexpected `b`

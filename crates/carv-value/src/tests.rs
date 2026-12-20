@@ -404,12 +404,16 @@ fn sizes_durations_and_times_read_like_a_person_would_write_them() {
 
 #[test]
 fn json_maps_every_kind() {
+    let big = alloc::format!("1{}.0", "0".repeat(300));
     use crate::json::to_json;
     let cases: &[(Value, &str)] = &[
         (Value::Null, "null"),
         (Value::Bool(true), "true"),
         (Value::Int(-42), "-42"),
         (Value::Float(1.5), "1.5"),
+        (Value::Float(2.0), "2.0"),
+        (Value::Float(-0.0), "-0.0"),
+        (Value::Float(1e300), big.as_str()),
         (Value::Float(f64::NAN), "null"),
         (Value::Float(f64::NEG_INFINITY), "null"),
         (Value::Str(s("a\"b\\c\n\u{1}é")), r#""a\"b\\c\n\u0001é""#),
@@ -533,4 +537,101 @@ fn a_string_on_its_own_renders_as_text() {
     assert_eq!(render(&Value::from("")), "\n");
     // Inside a list it stays on one line.
     assert_eq!(render(&Value::List(vec![Value::from("a\nb")])), "a\\nb\n");
+}
+
+#[test]
+fn json_reads_back() {
+    use crate::json::{JsonError, from_json};
+    let ok = |t: &str| from_json(t).unwrap();
+    assert_eq!(ok(" null "), Value::Null);
+    assert_eq!(
+        ok("[true,false]"),
+        Value::List(vec![Value::Bool(true), Value::Bool(false)])
+    );
+    assert_eq!(ok("-12"), Value::Int(-12));
+    assert_eq!(ok("1.0"), Value::Float(1.0));
+    assert_eq!(ok("1e2"), Value::Float(100.0));
+    assert_eq!(
+        ok("9223372036854775808"),
+        Value::Float(9223372036854775808.0)
+    );
+    assert_eq!(
+        ok(r#""a\"\\\/\b\f\n\r\t\u00e9\ud83d\ude00""#),
+        Value::from("a\"\\/\u{8}\u{c}\n\r\té😀")
+    );
+    assert_eq!(
+        ok(r#"{"b": 1, "a": [ {} ]}"#),
+        Value::record([
+            ("b", Value::Int(1)),
+            ("a", Value::List(vec![Value::Record(vec![])]))
+        ])
+        .unwrap()
+    );
+    let err = |t: &str| from_json(t).unwrap_err().reason;
+    for (text, reason) in [
+        ("", "unexpected end"),
+        ("nul", "not a JSON value"),
+        ("01", "a number has a leading zero"),
+        ("1.", "a fraction needs digits"),
+        ("1e", "an exponent needs digits"),
+        ("-", "a number needs digits"),
+        ("1e999", "a number too large"),
+        ("[1,]", "not a JSON value"),
+        ("[1 2]", "expected , or ]"),
+        ("{1:2}", "expected a string key"),
+        ("{\"a\" 1}", "expected :"),
+        ("{\"a\":1,\"a\":2}", "a key given twice"),
+        ("\"abc", "a string is not closed"),
+        ("\"\t\"", "a control character in a string"),
+        ("\"\\x\"", "bad escape"),
+        ("\"\\ud800\"", "a lone surrogate"),
+        ("\"\\ud800\\u0041\"", "a lone surrogate"),
+        ("\"\\uzzzz\"", "bad \\u escape"),
+        ("1 2", "text after the value"),
+        ("'a'", "not a JSON value"),
+    ] {
+        assert_eq!(err(text), reason, "{text}");
+    }
+    let deep = "[".repeat(crate::json::MAX_DEPTH + 2);
+    assert_eq!(
+        from_json(&deep).unwrap_err(),
+        JsonError {
+            at: crate::json::MAX_DEPTH + 1,
+            reason: "nested too deeply"
+        }
+    );
+}
+
+/// Values made only of the kinds JSON has.
+fn arb_json_value() -> impl Strategy<Value = Value> {
+    let leaf = prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::Bool),
+        any::<i64>().prop_map(Value::Int),
+        any::<f64>()
+            .prop_filter("finite", |f| f.is_finite())
+            .prop_map(Value::Float),
+        any::<String>().prop_map(Value::Str),
+    ];
+    leaf.prop_recursive(4, 32, 6, |inner| {
+        prop_oneof![
+            prop::collection::vec(inner.clone(), 0..6).prop_map(Value::List),
+            prop::collection::btree_map(any::<String>(), inner, 0..6)
+                .prop_map(|m| Value::Record(m.into_iter().collect())),
+        ]
+    })
+}
+
+proptest! {
+    #[test]
+    fn json_round_trips_json_kinds(v in arb_json_value()) {
+        for text in [crate::json::to_json(&v), crate::json::to_json_pretty(&v)] {
+            prop_assert_eq!(crate::json::from_json(&text), Ok(v.clone()));
+        }
+    }
+
+    #[test]
+    fn json_reader_never_panics(text in any::<String>()) {
+        let _ = crate::json::from_json(&text);
+    }
 }

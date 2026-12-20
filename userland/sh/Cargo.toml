@@ -13,6 +13,8 @@ build = "build.rs"
 carv-value = { path = "../../crates/carv-value" }
 # Reads a program's `.carv_schema` section (P6.2).
 carv-elf = { path = "../../crates/carv-elf" }
+# Calendar arithmetic for `where modified > 2026-12-18`.
+carv-rtc = { path = "../../crates/carv-rtc" }
 
 [target.'cfg(target_os = "none")'.dependencies]
 carv-rt = { path = "../../crates/carv-rt" }

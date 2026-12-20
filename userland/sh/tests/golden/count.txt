@@ -1,0 +1,13 @@
+# count: Count the values that come in
+
+> count
+5
+
+> where kind == file | count
+4
+
+> from-json '[]' | count
+0
+
+> count 3
+count: takes no arguments

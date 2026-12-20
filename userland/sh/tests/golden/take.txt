@@ -1,0 +1,19 @@
+# take: Keep the first n values
+
+> take 2 | get name
+notes.txt
+photos
+
+> take 0
+
+> sort-by size -r | take 1 | get name
+big.iso
+
+> take 99 | count
+5
+
+> take
+take: give how many, e.g. `take 3`
+
+> take -1
+take: give how many, e.g. `take 3`

@@ -254,7 +254,8 @@ userland/randcheck/ random number test client (P4.3), run on two boots by the `r
 userland/date/   prints the wall-clock time from timed (P4.4); the `date` smoke scenario compares it with the host
 userland/vstorecheck/ vstore test client (P5.5), run on two boots by the `vstore` smoke scenario
 userland/sh/     typed shell (P6.3): line editing with history, pipelines of typed values, built-ins
-                 (`count describe help history`), rendering or `--json`; the `shell` smoke scenario types into it
+                 (operators `where get select sort-by take first count each to-json from-json`, P6.4,
+                 and `describe help history`), rendering or `--json`; the `shell` smoke scenario types into it
 userland/echo/   writes its arguments to the pipeline as values (P6.3)
 xtask/           cargo xtask: build, limine, image, run, smoke, test, perf, docs-gate, release-check, help
 docs/PLAN.md     design, roadmap with task IDs, GitHub infrastructure, status

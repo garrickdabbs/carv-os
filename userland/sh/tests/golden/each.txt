@@ -1,0 +1,32 @@
+# each: Run a built-in on each value by itself
+
+> each get name
+notes.txt
+photos
+todo
+big.iso
+readme.md
+
+> each select name size
+name          size
+─────────  ───────
+notes.txt  1.5 KiB
+photos     4.0 KiB
+todo          12 B
+big.iso    4.8 MiB
+readme.md    900 B
+
+> take 2 | each to-json -c
+{"name":"notes.txt","kind":"file","size":1536,"modified":"2026-12-18T10:00:00Z","owner":{"name":"alice","uid":1000}}
+{"name":"photos","kind":"dir","size":4096,"modified":"2026-12-17T06:00:00Z","owner":{"name":"alice","uid":1000}}
+
+> each where size > 1KB | get name
+notes.txt
+photos
+big.iso
+
+> each nosuch
+each: nosuch is not a built-in
+
+> each
+each: give a built-in to run, e.g. `each get name`

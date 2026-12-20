@@ -1,0 +1,27 @@
+# from-json: Read values from JSON text
+
+> from-json '{"a": 1, "b": [true, null, 2.5]}'
+a  1
+b  [3 items]
+
+> from-json '[1, 2, 3]' | count
+3
+
+> from-json '[{"n": "x", "v": 2}, {"n": "y", "v": 1}]' | sort-by v
+n  v
+─  ─
+y  1
+x  2
+
+> take 2 | to-json | from-json | get name
+notes.txt
+photos
+
+> from-json '{"a": 1, "a": 2}'
+from-json: a key given twice at byte 9
+
+> from-json '[1,'
+from-json: unexpected end at byte 3
+
+> first | from-json
+from-json: input is a record, not text
