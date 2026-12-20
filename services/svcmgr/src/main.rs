@@ -23,13 +23,13 @@ mod service_manager {
     use carv_rt::carv_abi::map;
     use carv_rt::carv_abi::{ObjectType, Rights, init, thread_exit, thread_state};
     use carv_rt::slots::SlotAllocator;
-    use carv_rt::spawn::{self, Child, Grant, Spec, SysKernel};
+    use carv_rt::spawn::{self, Child, Grant, Region, Spec, SysKernel};
     use carv_rt::sys::Space;
     use carv_rt::{println, runtime, sys};
     use svcmgr::{
         CONSOLE_SLOT, ConsoleRole, DEVICE_CONTROL_SLOT, Decision, IDENTITY_SLOT, IRQ_SLOT,
-        MINT_CSPACE_SLOTS, OWN_CSPACE_SLOT, PCI_SLOT, PORTS_SLOT, READY_SLOT, SERVES_SLOT, Service,
-        USES_SLOT, identity,
+        MINT_CSPACE_SLOTS, OWN_CSPACE_SLOT, PCI_SLOT, PORTS_SLOT, PROGRAMS_CSPACE_SLOTS,
+        READY_SLOT, SERVES_SLOT, Service, USES_SLOT, identity,
     };
 
     /// Where `svcmgr` maps the identity table (above the heap's range).
@@ -58,6 +58,8 @@ mod service_manager {
         /// Its last run ended but could not be reclaimed yet: keep the child (and the slots and
         /// budget it holds) and retry on the next wake-up instead of starting another run.
         unreclaimed: bool,
+        /// The archive of the programs it may start (`programs=`), mapped into every run.
+        programs: Option<Vec<u8>>,
     }
 
     /// What every run is started with.
@@ -174,6 +176,17 @@ mod service_manager {
                 file.data.len(),
                 Hex(&file.hash)
             );
+            let programs = if config.programs.is_empty() {
+                None
+            } else {
+                match program_archive(&initrd, &config.programs, &config.uses) {
+                    Ok(archive) => Some(archive),
+                    Err(e) => {
+                        println!("svcmgr: {}: {e}; skipped", config.name);
+                        continue;
+                    }
+                }
+            };
             let mut s = Running {
                 config,
                 index,
@@ -187,6 +200,7 @@ mod service_manager {
                 restarts: 0,
                 killed: false,
                 unreclaimed: false,
+                programs,
             };
             if devices(&mut s, &mut slots) {
                 services.push(s);
@@ -210,6 +224,32 @@ mod service_manager {
                 supervise(s, &shared, &mut slots);
             }
         }
+    }
+
+    /// Packs the initrd files `names` (each checked against its hash) into an archive of their
+    /// own, for a service with `programs=`, with [`svcmgr::USES_FILE`] naming its `uses=`
+    /// endpoints in slot order.
+    fn program_archive(
+        initrd: &Initrd<'_>,
+        names: &[&str],
+        uses: &[&str],
+    ) -> Result<Vec<u8>, &'static str> {
+        let mut manifest = alloc::string::String::new();
+        for name in uses {
+            manifest.push_str(name);
+            manifest.push('\n');
+        }
+        let mut files = alloc::vec![(svcmgr::USES_FILE, manifest.as_bytes())];
+        for &name in names {
+            let file = initrd
+                .find(name)
+                .ok_or("a program it lists is not in the initrd")?;
+            if !file.verify() {
+                return Err("a program it lists fails its BLAKE3 check");
+            }
+            files.push((name, file.data));
+        }
+        carv_initrd::build(&files).map_err(|_| "cannot pack its programs")
     }
 
     /// Creates a kernel object on `svcmgr`'s own budget in a fresh slot.
@@ -311,6 +351,14 @@ mod service_manager {
 
     /// The capabilities one run of a service gets, at the slots `lib.rs` documents.
     fn grants_for(s: &Running<'_>, shared: &Shared) -> Vec<Grant> {
+        // `delegate`: the service may pass its console and client capabilities on.
+        let delegated = |rights: Rights| {
+            if s.config.delegate {
+                rights | Rights::GRANT
+            } else {
+                rights
+            }
+        };
         let mut grants = alloc::vec![Grant {
             slot: shared.events,
             to: READY_SLOT,
@@ -329,7 +377,7 @@ mod service_manager {
                 ConsoleRole::Client => grants.push(Grant {
                     slot: console,
                     to: CONSOLE_SLOT,
-                    rights: Rights::WRITE,
+                    rights: delegated(Rights::WRITE),
                     badge: s.badge,
                 }),
                 ConsoleRole::None => {}
@@ -394,7 +442,7 @@ mod service_manager {
                 grants.push(Grant {
                     slot: ep,
                     to: USES_SLOT + i as u64,
-                    rights: Rights::WRITE,
+                    rights: delegated(Rights::WRITE),
                     badge: s.badge,
                 });
             }
@@ -523,12 +571,33 @@ mod service_manager {
         }
         record_identity(s, shared);
         let grants = grants_for(s, shared);
+        let regions: Vec<Region<'_>> = s
+            .programs
+            .iter()
+            .map(|archive| Region {
+                va: init::INITRD_BASE,
+                bytes: archive,
+                writable: false,
+            })
+            .collect();
+        let arg = match &s.programs {
+            Some(archive) => archive.len() as u64,
+            None => s.config.arg.unwrap_or(u64::from(s.restarts) + 1),
+        };
+        let cspace_slots = if s.config.mint {
+            MINT_CSPACE_SLOTS
+        } else if s.programs.is_some() {
+            PROGRAMS_CSPACE_SLOTS
+        } else {
+            0
+        };
         let spec = Spec {
             grants: &grants,
-            arg: s.config.arg.unwrap_or(u64::from(s.restarts) + 1),
+            regions: &regions,
+            arg,
             exit_notification: Some(shared.events),
             own_cspace: s.config.mint.then_some(OWN_CSPACE_SLOT),
-            cspace_slots: if s.config.mint { MINT_CSPACE_SLOTS } else { 0 },
+            cspace_slots,
             ..Spec::new(s.image, s.config.cpu_ns, s.config.memory_bytes)
         };
         match spawn::spawn(&mut SysKernel, init::ROOT_BUDGET, slots, &spec) {

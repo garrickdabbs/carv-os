@@ -1,0 +1,461 @@
+//! `sh`, the CarvOS typed shell (P6.3); see the library half (`lib.rs`) for the line editor,
+//! the parser, the built-ins and how results are shown. This half talks to the console, starts
+//! programs from the archive `svcmgr` maps in (`programs=`) and serves their `carv_rt::pipe`
+//! calls. On host targets it builds as an empty stub.
+
+#![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(target_os = "none", no_main)]
+#![deny(missing_docs)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+#[cfg(not(target_os = "none"))]
+fn main() {}
+
+#[cfg(target_os = "none")]
+carv_rt::entry!(shell::main);
+
+#[cfg(target_os = "none")]
+mod shell {
+    extern crate alloc;
+
+    use alloc::boxed::Box;
+    use alloc::collections::VecDeque;
+    use alloc::string::{String, ToString};
+    use alloc::vec::Vec;
+
+    use carv_initrd::Initrd;
+    use carv_rt::carv_abi::{Message, ObjectType, Rights, init, thread_state};
+    use carv_rt::pipe::{self, Assembler, Request};
+    use carv_rt::slots::SlotAllocator;
+    use carv_rt::spawn::{self, Child, Grant, Spec, SysKernel};
+    use carv_rt::{console, println, runtime, sys};
+    use carv_value::schema::Schema;
+    use carv_value::{Value, cbor};
+    use sh::{Builtin, Context, LineEditor, PROMPT, Stage};
+
+    /// The console capability (`svcmgr::CONSOLE_SLOT`), with `GRANT` under `delegate`.
+    const CONSOLE: u64 = svcmgr::CONSOLE_SLOT;
+    /// CSpace slots `svcmgr` gives a service with `programs=`.
+    const SLOTS: u64 = svcmgr::PROGRAMS_CSPACE_SLOTS;
+    /// The first slot the shell hands out (below it: what `svcmgr` granted).
+    const FIRST_OWN_SLOT: u64 = init::FIRST_FREE + 16;
+    /// CPU per period for each program the shell starts.
+    const STAGE_CPU_NS: u64 = 500_000;
+    /// Memory for each program the shell starts.
+    const STAGE_MEMORY_BYTES: u64 = 2 << 20;
+    /// Stack of the thread that waits for programs to end.
+    const WATCHER_STACK_BYTES: usize = 16 << 10;
+    /// Stack of the thread that runs the shell: the 4-page start stack is too small for
+    /// decoding and printing schemas in a debug build.
+    const SHELL_STACK_BYTES: usize = 256 << 10;
+    /// Most values one stage may write.
+    const MAX_STAGE_VALUES: usize = 4096;
+    /// The badge of the watcher's calls (stages get 1, 2, …).
+    const WATCHER: u64 = 0;
+
+    /// The program archive and what the shell keeps between lines.
+    struct Shell {
+        archive: Initrd<'static>,
+        /// Names of the `uses=` capabilities at `svcmgr::USES_SLOT` onwards, in order.
+        uses: Vec<String>,
+        editor: LineEditor,
+        slots: SlotAllocator,
+        /// The endpoint stages call (unbadged; READ for us).
+        endpoint: u64,
+        /// Signalled when a started program's thread ends.
+        exits: u64,
+        /// The badge the next stage gets.
+        next_badge: u64,
+        /// A reply owed to the watcher, sent with the next receive.
+        owed: Option<Message>,
+    }
+
+    impl Context for Shell {
+        fn program_schema(&self, name: &str) -> Option<Schema> {
+            program(&self.archive, name).and_then(sh::embedded_schema)
+        }
+
+        fn programs(&self) -> Vec<String> {
+            self.archive
+                .files()
+                .map(|f| f.name.to_string())
+                .filter(|n| !n.starts_with('.'))
+                .collect()
+        }
+
+        fn history(&self) -> Vec<String> {
+            self.editor.history().to_vec()
+        }
+    }
+
+    /// A program image from the archive (not the `.uses` manifest).
+    fn program<'a>(archive: &Initrd<'a>, name: &str) -> Option<&'a [u8]> {
+        if name.starts_with('.') {
+            return None;
+        }
+        archive.find(name).map(|f| f.data)
+    }
+
+    /// Sets up, then reads and runs lines forever.
+    pub fn main() {
+        console::set_console_cap(CONSOLE);
+        let len = runtime::start_arg();
+        if len == 0 || len > init::INITRD_MAX_BYTES {
+            println!("sh: no program archive (start me with programs=)");
+            return;
+        }
+        // SAFETY: svcmgr mapped `len` bytes of the program archive read-only at INITRD_BASE in
+        // this address space before starting us (`programs=`), and nothing unmaps or writes
+        // them while we run; the range lies below the heap and above the program image, so no
+        // Rust object aliases it.
+        let bytes: &'static [u8] =
+            unsafe { core::slice::from_raw_parts(init::INITRD_BASE as *const u8, len as usize) };
+        let archive = match Initrd::parse(bytes) {
+            Ok(a) => a,
+            Err(e) => {
+                println!("sh: bad program archive: {e}");
+                return;
+            }
+        };
+        if let Some(f) = archive.files().find(|f| !f.verify()) {
+            println!("sh: {} fails its BLAKE3 check; stopping", f.name);
+            return;
+        }
+        let uses = archive
+            .find(svcmgr::USES_FILE)
+            .and_then(|f| core::str::from_utf8(f.data).ok())
+            .map(|t| t.lines().map(ToString::to_string).collect())
+            .unwrap_or_default();
+        let mut slots = SlotAllocator::new(FIRST_OWN_SLOT, (SLOTS - FIRST_OWN_SLOT) as usize);
+        let (Some(endpoint), Some(exits), Some(watcher)) = (
+            create(&mut slots, ObjectType::Endpoint),
+            create(&mut slots, ObjectType::Notification),
+            create(&mut slots, ObjectType::Thread),
+        ) else {
+            return;
+        };
+        if let Err(e) = start_watcher(watcher, endpoint, exits) {
+            println!("sh: cannot start its watcher thread: {e:?}");
+            return;
+        }
+        if let Err(e) = console::set_raw(true) {
+            println!("sh: cannot take console input: {e:?}");
+            return;
+        }
+        let shell = Shell {
+            archive,
+            uses,
+            editor: LineEditor::new(),
+            slots,
+            endpoint,
+            exits,
+            next_badge: 1,
+            owed: None,
+        };
+        *SHELL.lock() = Some(shell);
+        if let Err(e) = start_runner() {
+            println!("sh: cannot start its shell thread: {e:?}");
+            return;
+        }
+        // The runner holds the shell now; this thread waits for it to end, then ends too, so
+        // `svcmgr` sees the shell stop and restarts it.
+        let _ = sys::wait(RUNNER_ENDED);
+    }
+
+    /// The shell, handed from the start thread to the runner.
+    static SHELL: carv_rt::sync::SpinLock<Option<Shell>> = carv_rt::sync::SpinLock::new(None);
+    /// The runner thread's slot and the notification its end signals (fixed slots below
+    /// [`FIRST_OWN_SLOT`], which `svcmgr` leaves empty).
+    const RUNNER: u64 = init::FIRST_FREE + 14;
+    const RUNNER_ENDED: u64 = init::FIRST_FREE + 15;
+
+    /// Starts the thread that runs the shell, on a stack of [`SHELL_STACK_BYTES`].
+    fn start_runner() -> carv_rt::Result<()> {
+        sys::budget_create(init::ROOT_BUDGET, ObjectType::Thread, RUNNER, 0, 0)?;
+        sys::budget_create(
+            init::ROOT_BUDGET,
+            ObjectType::Notification,
+            RUNNER_ENDED,
+            0,
+            0,
+        )?;
+        sys::thread_bind_exit(RUNNER, RUNNER_ENDED)?;
+        // The stack lives as long as the process: leak it.
+        let stack = Box::leak(alloc::vec![0u8; SHELL_STACK_BYTES].into_boxed_slice());
+        let top = (stack.as_ptr() as u64 + SHELL_STACK_BYTES as u64) & !15;
+        sys::thread_start(
+            RUNNER,
+            runner as extern "C" fn(u64) -> ! as usize as u64,
+            top - 8,
+            0,
+            None,
+        )
+    }
+
+    /// Reads and runs lines forever.
+    extern "C" fn runner(_: u64) -> ! {
+        let Some(mut shell) = SHELL.lock().take() else {
+            runtime::exit_thread(RUNNER);
+        };
+        println!(
+            "sh: ready ({} programs; `help` lists commands)",
+            shell.programs().len()
+        );
+        let mut ahead = VecDeque::new();
+        loop {
+            let _ = console::write_now(PROMPT.as_bytes());
+            let line = read_line(&mut shell.editor, &mut ahead);
+            shell.run(&line);
+        }
+    }
+
+    /// Reads raw console input through the editor until a line is finished. Bytes typed after
+    /// the line's end stay in `ahead` for the next line.
+    fn read_line(editor: &mut LineEditor, ahead: &mut VecDeque<u8>) -> String {
+        let mut buf = [0u8; console::MAX_CHUNK];
+        loop {
+            if ahead.is_empty() {
+                match console::read_raw(&mut buf) {
+                    Ok(n) => ahead.extend(&buf[..n]),
+                    Err(_) => {
+                        sys::yield_now();
+                        continue;
+                    }
+                }
+            }
+            let mut echo = Vec::new();
+            let mut done = None;
+            while let Some(b) = ahead.pop_front() {
+                if let Some(line) = editor.feed(b, &mut echo) {
+                    done = Some(line);
+                    break;
+                }
+            }
+            let _ = console::write_now(&echo);
+            if let Some(line) = done {
+                return line;
+            }
+        }
+    }
+
+    fn create(slots: &mut SlotAllocator, ty: ObjectType) -> Option<u64> {
+        let slot = slots.allocate()?;
+        match sys::budget_create(init::ROOT_BUDGET, ty, slot, 0, 0) {
+            Ok(_) => Some(slot),
+            Err(e) => {
+                println!("sh: cannot create its {ty:?}: {e:?}");
+                slots.free(slot);
+                None
+            }
+        }
+    }
+
+    /// The endpoint and notification the watcher thread uses, set before it starts.
+    static WATCHED: carv_rt::sync::SpinLock<(u64, u64)> = carv_rt::sync::SpinLock::new((0, 0));
+
+    /// Starts the thread that turns "a program ended" notifications into calls on the shell's
+    /// endpoint, so one receive loop sees both stage requests and stage ends.
+    fn start_watcher(thread: u64, endpoint: u64, exits: u64) -> carv_rt::Result<()> {
+        *WATCHED.lock() = (endpoint, exits);
+        // The stack lives as long as the process: leak it.
+        let stack = Box::leak(alloc::vec![0u8; WATCHER_STACK_BYTES].into_boxed_slice());
+        let top = (stack.as_ptr() as u64 + WATCHER_STACK_BYTES as u64) & !15;
+        sys::thread_start(
+            thread,
+            watcher as extern "C" fn(u64) -> ! as usize as u64,
+            top - 8,
+            thread,
+            None,
+        )
+    }
+
+    extern "C" fn watcher(thread: u64) -> ! {
+        let (endpoint, exits) = *WATCHED.lock();
+        loop {
+            if sys::wait(exits).is_err() {
+                runtime::exit_thread(thread);
+            }
+            let mut m = Message::default();
+            let _ = sys::call(endpoint, &mut m);
+        }
+    }
+
+    impl Shell {
+        /// Parses and runs one line, printing its result or what went wrong.
+        fn run(&mut self, line: &str) {
+            let pipeline = match sh::parse(line) {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("sh: {e}");
+                    return;
+                }
+            };
+            let mut values = Vec::new();
+            for stage in &pipeline.stages {
+                let input = core::mem::take(&mut values);
+                let result = match Builtin::named(&stage.name) {
+                    Some(b) => sh::run_builtin(b, &stage.args, input, self),
+                    None => self.external(stage, input),
+                };
+                match result {
+                    Ok(v) => values = v,
+                    Err(e) => {
+                        println!("{e}");
+                        return;
+                    }
+                }
+            }
+            let text = sh::output(values, pipeline.json);
+            for l in text.lines() {
+                println!("{l}");
+            }
+        }
+
+        /// Runs one program stage to its end; returns the values it wrote.
+        fn external(&mut self, stage: &Stage, input: Vec<Value>) -> Result<Vec<Value>, String> {
+            let name = &stage.name;
+            let image = program(&self.archive, name)
+                .ok_or_else(|| alloc::format!("sh: {name}: no such command"))?;
+            let badge = self.next_badge;
+            self.next_badge += 1;
+            let mut grants = alloc::vec![
+                Grant {
+                    slot: self.endpoint,
+                    to: pipe::PIPE_SLOT,
+                    rights: Rights::WRITE,
+                    badge,
+                },
+                Grant {
+                    slot: CONSOLE,
+                    to: svcmgr::CONSOLE_SLOT,
+                    rights: Rights::WRITE,
+                    badge: 0,
+                },
+            ];
+            for (j, cap) in stage.grants.iter().enumerate() {
+                let i = self.uses.iter().position(|u| u == cap).ok_or_else(|| {
+                    alloc::format!("sh: {name}: the shell holds no {cap} to grant")
+                })?;
+                if j >= svcmgr::MAX_USES {
+                    return Err(alloc::format!("sh: {name}: too many --grant"));
+                }
+                grants.push(Grant {
+                    slot: svcmgr::USES_SLOT + i as u64,
+                    to: svcmgr::USES_SLOT + j as u64,
+                    rights: Rights::WRITE,
+                    badge: 0,
+                });
+            }
+            let spec = Spec {
+                grants: &grants,
+                arg: 0,
+                exit_notification: Some(self.exits),
+                ..Spec::new(image, STAGE_CPU_NS, STAGE_MEMORY_BYTES)
+            };
+            let child = spawn::spawn(&mut SysKernel, init::ROOT_BUDGET, &mut self.slots, &spec)
+                .map_err(|e| alloc::format!("sh: {name}: cannot start it: {e:?}"))?;
+            let args = cbor::encode(&Value::List(stage.args.clone()));
+            let result = self.serve(name, &child, badge, &args, &input);
+            if child.reclaim(&mut SysKernel, &mut self.slots).is_err() {
+                println!("sh: {name}: could not reclaim it");
+            }
+            result
+        }
+
+        /// Serves a running stage's pipeline calls until its thread ends.
+        fn serve(
+            &mut self,
+            name: &str,
+            child: &Child,
+            badge: u64,
+            args: &[u8],
+            input: &[Value],
+        ) -> Result<Vec<Value>, String> {
+            let mut output = Vec::new();
+            let mut assembler = Assembler::new();
+            // The input value the stage is reading, encoded, and how many it has taken.
+            let mut current: Vec<u8> = Vec::new();
+            let mut taken = 0usize;
+            let mut failure: Option<String> = None;
+            let mut m = Message::default();
+            let mut received = match self.owed.take() {
+                Some(reply) => {
+                    m = reply;
+                    sys::reply_recv(self.endpoint, &mut m)
+                }
+                None => sys::recv(self.endpoint, &mut m),
+            };
+            loop {
+                let from = match received {
+                    Ok(r) => r.badge,
+                    Err(e) => return Err(alloc::format!("sh: lost its endpoint: {e:?}")),
+                };
+                let reply = if from == WATCHER {
+                    let ended = match sys::thread_read(child.thread) {
+                        Ok(s) => (s.state == thread_state::DEAD).then_some(s.exit),
+                        Err(_) => Some(0),
+                    };
+                    if let Some(exit) = ended {
+                        // Answer the watcher with the next receive (next stage or line).
+                        self.owed = Some(Message::default());
+                        if exit == carv_rt::carv_abi::thread_exit::FAULTED {
+                            return Err(alloc::format!("sh: {name}: faulted"));
+                        }
+                        return match failure {
+                            Some(e) => Err(e),
+                            None => Ok(output),
+                        };
+                    }
+                    Message::default()
+                } else if from != badge {
+                    // A stage of an earlier pipeline that is gone.
+                    pipe::bare_reply(pipe::REFUSED)
+                } else {
+                    match Request::parse(&m) {
+                        Some(Request::Args(offset)) => pipe::data_reply(args, offset),
+                        Some(Request::Next) => match input.get(taken) {
+                            Some(v) => {
+                                current = cbor::encode(v);
+                                taken += 1;
+                                pipe::data_reply(&current, 0)
+                            }
+                            None => pipe::bare_reply(pipe::END),
+                        },
+                        Some(Request::Chunk(offset)) => pipe::data_reply(&current, offset),
+                        Some(Request::Emit {
+                            total,
+                            offset,
+                            bytes,
+                        }) => match assembler.push(total, offset, &bytes) {
+                            Ok(None) => pipe::bare_reply(pipe::DATA),
+                            Ok(Some(encoded)) => match cbor::decode(&encoded) {
+                                Ok(v) if output.len() < MAX_STAGE_VALUES => {
+                                    output.push(v);
+                                    pipe::bare_reply(pipe::DATA)
+                                }
+                                Ok(_) => {
+                                    failure = Some(alloc::format!(
+                                        "sh: {name}: wrote more than {MAX_STAGE_VALUES} values"
+                                    ));
+                                    pipe::bare_reply(pipe::REFUSED)
+                                }
+                                Err(e) => {
+                                    failure =
+                                        Some(alloc::format!("sh: {name}: wrote a bad value: {e}"));
+                                    pipe::bare_reply(pipe::REFUSED)
+                                }
+                            },
+                            Err(e) => {
+                                failure = Some(alloc::format!("sh: {name}: bad output: {e:?}"));
+                                pipe::bare_reply(pipe::REFUSED)
+                            }
+                        },
+                        None => pipe::bare_reply(pipe::REFUSED),
+                    }
+                };
+                m = reply;
+                received = sys::reply_recv(self.endpoint, &mut m);
+            }
+        }
+    }
+}

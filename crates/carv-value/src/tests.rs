@@ -523,3 +523,14 @@ fn help_shows_usage_arguments_and_types() {
     );
     assert!(crate::render::help(&Schema::new("x", "y")).ends_with("caps    none\n"));
 }
+
+#[test]
+fn a_string_on_its_own_renders_as_text() {
+    use crate::render::render;
+    assert_eq!(render(&Value::from("a\n\tb\n")), "a\n\tb\n");
+    assert_eq!(render(&Value::from("one line")), "one line\n");
+    assert_eq!(render(&Value::from("x\x1b[2J\r")), "x\\u{1b}[2J\\r\n");
+    assert_eq!(render(&Value::from("")), "\n");
+    // Inside a list it stays on one line.
+    assert_eq!(render(&Value::List(vec![Value::from("a\nb")])), "a\\nb\n");
+}

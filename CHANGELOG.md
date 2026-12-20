@@ -29,6 +29,18 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P6.3: `userland/sh`, the typed shell (#93), and `userland/echo`. `sh` takes raw console input
+  and edits lines itself (backspace, `^U`, `^C`, up/down history); parses pipelines with quoted
+  strings, numbers, flags, `--grant <name>` and a trailing `--json`; runs the built-ins `count`,
+  `describe`, `help` and `history`; and starts programs from an archive `svcmgr` builds for it.
+  Each stage gets only a pipeline capability, the console and the capabilities its `--grant`s
+  name, and its arguments, input and output travel as `carv-value` CBOR over the new
+  `carv_rt::pipe` protocol (`args`, `next`, `emit`). Results are rendered, or printed as JSON.
+  `cons` gains a raw input mode and immediate writes (`carv_rt::console::{set_raw, read_raw,
+  write_now}`). `svcmgr.conf` gains `programs=<file>,…` (an archive of those programs, plus a
+  `.uses` manifest, mapped into the service) and `delegate` (its console and `uses=`
+  capabilities come with `GRANT`). `carv_value::render` shows a string on its own as multi-line
+  text. New `shell` smoke scenario and `cargo xtask run --shell`.
 - P6.2: every ring-3 program embeds its command schema in an ELF `.carv_schema` section (#92).
   Each program's `build.rs` builds a `carv_value::schema::Schema` (new builders `Schema::new`,
   `with_arg`, `with_input`, `with_output`, `with_cap`, and `Arg::positional`, `switch`, `named`)
