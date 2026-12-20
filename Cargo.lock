@@ -839,6 +839,7 @@ dependencies = [
  "carv-rtc",
  "carv-value",
  "svcmgr",
+ "timed",
 ]
 
 [[package]]
