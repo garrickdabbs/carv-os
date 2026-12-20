@@ -1464,8 +1464,9 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "\"-wg---\"",
             "[\"cons\",\"blkd\",\"timed\",\"vstore\",\"sh\"]",
             "\"running\"",
-            "svcmgr: stopping timed (asked through svc)",
-            "svcmgr: restarting timed (1 of 3)",
+            // Not `svcmgr`'s own lines: it writes straight to the UART, so under KVM they can
+            // interleave with `cons` output. These come whole through `cons`.
+            "timed: rtc up (run 2)",
             "kill: nosuch: no such service",
             "[\"process\",\"done\"]",
         ],
