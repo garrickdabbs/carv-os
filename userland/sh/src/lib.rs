@@ -8,7 +8,11 @@
 //!   `--grant <name>`, which passes the shell's capability called `name` to that stage.
 //! - [`Builtin`]s that run inside the shell: the pipeline operators of [`ops`] (`where get
 //!   select sort-by take first count each to-json from-json`, P6.4), `describe`, `help`,
-//!   `history`, and `cd`/`pwd` (P6.5), which keep the working directory ([`resolve_dir`]).
+//!   `history`, `cd`/`pwd` (P6.5), which keep the working directory ([`resolve_dir`]), and the
+//!   process coreutils (P6.7): `caps` lists the shell's own capabilities ([`CapRow`]), `ps` and
+//!   `kill` list and stop services through `svcmgr`'s `svc` endpoint, `date` and `uptime` ask
+//!   `timed`, and `clear` clears the screen. They are built in because each acts with a
+//!   capability the shell itself holds.
 //! - [`output`]: what a pipeline's values look like at the end: rendered by
 //!   `carv_value::render`, or JSON with `--json`.
 //!
@@ -35,6 +39,7 @@ use core::fmt;
 
 use carv_value::schema::{Arg, Schema, Type};
 use carv_value::{Value, json, render};
+use svcmgr::control::Row;
 
 pub mod ops;
 
@@ -401,11 +406,23 @@ pub enum Builtin {
     Cd,
     /// `pwd`: the working directory (P6.5).
     Pwd,
+    /// `caps`: the shell's own capabilities, as a table (P6.7).
+    Caps,
+    /// `ps`: the services `svcmgr` supervises (P6.7).
+    Ps,
+    /// `kill <service>…`: ask `svcmgr` to stop services (P6.7).
+    Kill,
+    /// `date`: the wall-clock time, from `timed` (P6.7).
+    Date,
+    /// `uptime`: how long the system has been up, from `timed` (P6.7).
+    Uptime,
+    /// `clear`: clear the screen (P6.7).
+    Clear,
 }
 
 impl Builtin {
     /// Every built-in.
-    pub const ALL: [Builtin; 15] = [
+    pub const ALL: [Builtin; 21] = [
         Builtin::Where,
         Builtin::Get,
         Builtin::Select,
@@ -421,6 +438,12 @@ impl Builtin {
         Builtin::History,
         Builtin::Cd,
         Builtin::Pwd,
+        Builtin::Caps,
+        Builtin::Ps,
+        Builtin::Kill,
+        Builtin::Date,
+        Builtin::Uptime,
+        Builtin::Clear,
     ];
 
     /// The built-in called `name`.
@@ -446,6 +469,12 @@ impl Builtin {
             Builtin::History => "history",
             Builtin::Cd => "cd",
             Builtin::Pwd => "pwd",
+            Builtin::Caps => "caps",
+            Builtin::Ps => "ps",
+            Builtin::Kill => "kill",
+            Builtin::Date => "date",
+            Builtin::Uptime => "uptime",
+            Builtin::Clear => "clear",
         }
     }
 
@@ -469,6 +498,39 @@ impl Builtin {
                 ))
             }
             Builtin::Pwd => Schema::new("pwd", "Show the working directory").with_output(Type::Str),
+            Builtin::Caps => {
+                Schema::new("caps", "List the shell's own capabilities").with_output(table(&[
+                    ("slot", Type::Int),
+                    ("type", Type::Str),
+                    ("rights", Type::Str),
+                    ("name", Type::Str),
+                ]))
+            }
+            Builtin::Ps => Schema::new("ps", "List the services svcmgr supervises")
+                .with_cap(svcmgr::SVC)
+                .with_output(table(&[
+                    ("name", Type::Str),
+                    ("run", Type::Int),
+                    ("state", Type::Str),
+                    ("cpu", Type::Duration),
+                    ("memory", Type::Size),
+                    ("limit", Type::Size),
+                ])),
+            Builtin::Kill => Schema::new(
+                "kill",
+                "Stop services; svcmgr restarts those configured to restart",
+            )
+            .with_arg(
+                Arg::positional("service", Type::Str, "The service, as `ps` names it").required(),
+            )
+            .with_cap(svcmgr::SVC),
+            Builtin::Date => Schema::new("date", "Show the wall-clock time (UTC)")
+                .with_cap("time")
+                .with_output(Type::Time),
+            Builtin::Uptime => Schema::new("uptime", "Show how long the system has been up")
+                .with_cap("time")
+                .with_output(Type::Duration),
+            Builtin::Clear => Schema::new("clear", "Clear the screen"),
             op => ops::schema(op.name()).unwrap_or_else(|| Schema::new(op.name(), "")),
         }
     }
@@ -491,7 +553,100 @@ pub trait Context {
     fn change_dir(&mut self, dir: &str) -> Result<(), String> {
         Err(alloc::format!("cd: {dir}: the shell has no file store"))
     }
+    /// The capabilities in the shell's own CSpace, by slot.
+    fn caps(&self) -> Vec<CapRow> {
+        Vec::new()
+    }
+    /// The services `svcmgr` supervises, through the shell's `svc` capability.
+    fn services(&mut self) -> Result<Vec<Row>, String> {
+        Err(no_cap("ps", svcmgr::SVC))
+    }
+    /// Asks `svcmgr` to stop the service called `name`.
+    fn kill(&mut self, name: &str) -> Result<(), String> {
+        let _ = name;
+        Err(no_cap("kill", svcmgr::SVC))
+    }
+    /// The wall-clock time in seconds since the Unix epoch, from `timed`.
+    fn now(&mut self) -> Result<i64, String> {
+        Err(no_cap("date", "time"))
+    }
+    /// Seconds since `timed` started, about the time since boot.
+    fn uptime(&mut self) -> Result<i64, String> {
+        Err(no_cap("uptime", "time"))
+    }
+    /// Clears the screen.
+    fn clear(&mut self) {}
 }
+
+/// Why a built-in that needs the shell's capability `cap` cannot run.
+pub fn no_cap(builtin: &str, cap: &str) -> String {
+    alloc::format!("{builtin}: the shell holds no {cap} capability (start it with uses={cap})")
+}
+
+/// The record type of a table's rows, for schemas.
+fn table(fields: &[(&str, Type)]) -> Type {
+    Type::List(alloc::boxed::Box::new(Type::Record(
+        fields
+            .iter()
+            .map(|(n, t)| ((*n).to_string(), t.clone()))
+            .collect(),
+    )))
+}
+
+/// One capability in the shell's CSpace, as `caps` lists it (P6.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapRow {
+    /// Its slot.
+    pub slot: u64,
+    /// The kind of object it names (`Endpoint`, `Frame`, …).
+    pub kind: String,
+    /// Its rights, as `carv_abi::Rights` bits.
+    pub rights: u8,
+    /// What the shell holds it for (`console`, `uses vstore`, …), or empty if the shell
+    /// does not know (a capability `vstore` sent it, say).
+    pub name: String,
+}
+
+impl CapRow {
+    /// The row as `caps` shows it: `slot`, `type`, `rights` ([`rights_text`]) and `name`.
+    pub fn to_value(&self) -> Value {
+        Value::Record(alloc::vec![
+            ("slot".to_string(), Value::Int(self.slot as i64)),
+            ("type".to_string(), Value::Str(self.kind.clone())),
+            ("rights".to_string(), Value::Str(rights_text(self.rights))),
+            ("name".to_string(), Value::Str(self.name.clone())),
+        ])
+    }
+}
+
+/// Rights bits as six letters, `-` where a right is missing: `r`ead, `w`rite, `g`rant,
+/// e`x`ec, `d`erive and re`v`oke, in `carv_abi::Rights` bit order (`rw----` reads and writes).
+pub fn rights_text(bits: u8) -> String {
+    b"rwgxdv"
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| if bits & (1 << i) != 0 { c as char } else { '-' })
+        .collect()
+}
+
+/// A service as `ps` shows it: `name`, `run`, `state`, `cpu` (per 10 ms period), `memory` in use
+/// and its `limit`.
+pub fn service_value(row: &Row) -> Value {
+    Value::Record(alloc::vec![
+        ("name".to_string(), Value::Str(row.name.clone())),
+        ("run".to_string(), Value::Int(i64::from(row.run))),
+        (
+            "state".to_string(),
+            Value::Str(row.state.name().to_string())
+        ),
+        ("cpu".to_string(), Value::Duration(row.cpu_ns as i64)),
+        ("memory".to_string(), Value::Size(row.memory_used)),
+        ("limit".to_string(), Value::Size(row.memory_limit)),
+    ])
+}
+
+/// Nanoseconds in a second, for `date` and `uptime`.
+const NS_PER_SEC: i64 = 1_000_000_000;
 
 /// The absolute, normalized directory `cd <arg>` names from working directory `cwd`: `arg`
 /// starting with `/` is from the top, otherwise from `cwd`; `.` and empty parts are dropped and
@@ -603,11 +758,52 @@ pub fn run_builtin(
             Ok(Vec::new())
         }
         Builtin::Pwd => {
-            if !args.is_empty() {
-                return Err("pwd: takes no arguments".to_string());
-            }
+            no_args(builtin, args)?;
             Ok(alloc::vec![Value::Str(ctx.cwd())])
         }
+        Builtin::Caps => {
+            no_args(builtin, args)?;
+            Ok(ctx.caps().iter().map(CapRow::to_value).collect())
+        }
+        Builtin::Ps => {
+            no_args(builtin, args)?;
+            Ok(ctx.services()?.iter().map(service_value).collect())
+        }
+        Builtin::Kill => {
+            if args.is_empty() {
+                return Err("kill: which service? (`ps` lists them)".to_string());
+            }
+            for a in args {
+                let Value::Str(name) = a else {
+                    return Err(alloc::format!("kill: {a:?} is not a service name"));
+                };
+                ctx.kill(name)?;
+            }
+            Ok(Vec::new())
+        }
+        Builtin::Date => {
+            no_args(builtin, args)?;
+            let s = ctx.now()?;
+            Ok(alloc::vec![Value::Time(s.saturating_mul(NS_PER_SEC))])
+        }
+        Builtin::Uptime => {
+            no_args(builtin, args)?;
+            let s = ctx.uptime()?;
+            Ok(alloc::vec![Value::Duration(s.saturating_mul(NS_PER_SEC))])
+        }
+        Builtin::Clear => {
+            no_args(builtin, args)?;
+            ctx.clear();
+            Ok(Vec::new())
+        }
+    }
+}
+
+fn no_args(builtin: Builtin, args: &[Value]) -> Result<(), String> {
+    if args.is_empty() {
+        Ok(())
+    } else {
+        Err(alloc::format!("{}: takes no arguments", builtin.name()))
     }
 }
 
@@ -786,6 +982,127 @@ mod tests {
         }
     }
 
+    /// A shell with a console, a `svc` capability and a clock.
+    #[derive(Default)]
+    struct Machine {
+        killed: Vec<String>,
+        cleared: bool,
+    }
+
+    impl Context for Machine {
+        fn program_schema(&self, _: &str) -> Option<Schema> {
+            None
+        }
+        fn programs(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn history(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn caps(&self) -> Vec<CapRow> {
+            vec![CapRow {
+                slot: 5,
+                kind: "Endpoint".into(),
+                rights: 0b110,
+                name: "console".into(),
+            }]
+        }
+        fn services(&mut self) -> Result<Vec<Row>, String> {
+            Ok(vec![Row {
+                name: "cons".into(),
+                run: 2,
+                state: svcmgr::control::State::Running,
+                cpu_ns: 1_000_000,
+                memory_used: 4096,
+                memory_limit: 4 << 20,
+            }])
+        }
+        fn kill(&mut self, name: &str) -> Result<(), String> {
+            if name == "nosuch" {
+                return Err("kill: nosuch: no such service".into());
+            }
+            self.killed.push(name.into());
+            Ok(())
+        }
+        fn now(&mut self) -> Result<i64, String> {
+            Ok(1_797_425_107)
+        }
+        fn uptime(&mut self) -> Result<i64, String> {
+            Ok(65)
+        }
+        fn clear(&mut self) {
+            self.cleared = true;
+        }
+    }
+
+    #[test]
+    fn process_builtins() {
+        let mut m = Machine::default();
+        let caps = run_builtin(Builtin::Caps, &[], vec![], &mut m).unwrap();
+        let rec = |pairs: &[(&str, Value)]| {
+            Value::Record(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.clone()))
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            caps,
+            vec![rec(&[
+                ("slot", Value::Int(5)),
+                ("type", s("Endpoint")),
+                ("rights", s("-wg---")),
+                ("name", s("console")),
+            ])]
+        );
+        let ps = run_builtin(Builtin::Ps, &[], vec![], &mut m).unwrap();
+        assert_eq!(
+            ps,
+            vec![rec(&[
+                ("name", s("cons")),
+                ("run", Value::Int(2)),
+                ("state", s("running")),
+                ("cpu", Value::Duration(1_000_000)),
+                ("memory", Value::Size(4096)),
+                ("limit", Value::Size(4 << 20)),
+            ])]
+        );
+        assert_eq!(
+            run_builtin(Builtin::Kill, &[s("cons"), s("blkd")], vec![], &mut m),
+            Ok(vec![])
+        );
+        assert_eq!(m.killed, vec!["cons".to_string(), "blkd".to_string()]);
+        assert!(run_builtin(Builtin::Kill, &[], vec![], &mut m).is_err());
+        assert!(run_builtin(Builtin::Kill, &[s("nosuch")], vec![], &mut m).is_err());
+        assert_eq!(
+            run_builtin(Builtin::Date, &[], vec![], &mut m),
+            Ok(vec![Value::Time(1_797_425_107_000_000_000)])
+        );
+        assert_eq!(
+            run_builtin(Builtin::Uptime, &[], vec![], &mut m),
+            Ok(vec![Value::Duration(65_000_000_000)])
+        );
+        assert!(run_builtin(Builtin::Uptime, &[s("x")], vec![], &mut m).is_err());
+        assert_eq!(run_builtin(Builtin::Clear, &[], vec![], &mut m), Ok(vec![]));
+        assert!(m.cleared);
+    }
+
+    #[test]
+    fn process_builtins_need_the_shells_capabilities() {
+        assert_eq!(
+            run_builtin(Builtin::Caps, &[], vec![], &mut Fake),
+            Ok(vec![])
+        );
+        for b in [Builtin::Ps, Builtin::Date, Builtin::Uptime] {
+            let e = run_builtin(b, &[], vec![], &mut Fake).unwrap_err();
+            assert!(e.contains("start it with uses="), "{e}");
+        }
+        assert!(run_builtin(Builtin::Kill, &[s("cons")], vec![], &mut Fake).is_err());
+        assert_eq!(rights_text(0x3f), "rwgxdv");
+        assert_eq!(rights_text(0), "------");
+    }
+
     #[test]
     fn builtins_count_describe_help_and_history() {
         let three = vec![Value::Int(1), Value::Int(2), Value::Int(3)];
@@ -807,7 +1124,7 @@ mod tests {
             help,
             vec![s(
                 "built-ins: where get select sort-by take first count each to-json from-json \
-                 describe help history cd pwd\nprograms: echo\n\
+                 describe help history cd pwd caps ps kill date uptime clear\nprograms: echo\n\
                  `help <command>` shows one; `<pipeline> --json` prints JSON\n"
             )]
         );

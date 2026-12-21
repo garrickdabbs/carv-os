@@ -33,7 +33,8 @@ mod shell {
     use carv_rt::{console, println, runtime, sys};
     use carv_value::schema::Schema;
     use carv_value::{Value, cbor};
-    use sh::{Builtin, Context, LineEditor, PROMPT, Stage};
+    use sh::{Builtin, CapRow, Context, LineEditor, PROMPT, Stage};
+    use svcmgr::control;
 
     /// The console capability (`svcmgr::CONSOLE_SLOT`), with `GRANT` under `delegate`.
     const CONSOLE: u64 = svcmgr::CONSOLE_SLOT;
@@ -66,6 +67,8 @@ mod shell {
         endpoint: u64,
         /// Signalled when a started program's thread ends.
         exits: u64,
+        /// The thread that turns program ends into calls on `endpoint`.
+        watcher: u64,
         /// The badge the next stage gets.
         next_badge: u64,
         /// A reply owed to the watcher, sent with the next receive.
@@ -115,6 +118,119 @@ mod shell {
             }
             self.cwd = dir.to_string();
             Ok(())
+        }
+
+        fn caps(&self) -> Vec<CapRow> {
+            let names = self.cap_names();
+            (0..SLOTS)
+                .filter_map(|slot| {
+                    let d = sys::describe(slot).ok()?;
+                    let kind = match d.object_type {
+                        Some(t) => alloc::format!("{t:?}"),
+                        None => String::from("unknown"),
+                    };
+                    let name = match names.get(&slot) {
+                        Some(n) => n.clone(),
+                        // Only `vstore` sends the shell capabilities: its buffer pages.
+                        None if d.object_type == Some(ObjectType::Frame) => {
+                            String::from("vstore buffer")
+                        }
+                        None => String::new(),
+                    };
+                    Some(CapRow {
+                        slot,
+                        kind,
+                        rights: d.rights.bits(),
+                        name,
+                    })
+                })
+                .collect()
+        }
+
+        fn services(&mut self) -> Result<Vec<control::Row>, String> {
+            let svc = self
+                .uses_slot(svcmgr::SVC)
+                .ok_or_else(|| sh::no_cap("ps", svcmgr::SVC))?;
+            let mut rows = Vec::new();
+            let mut index = 0;
+            loop {
+                let mut m = control::list(index);
+                sys::call(svc, &mut m)
+                    .map_err(|e| alloc::format!("ps: cannot reach svcmgr: {e:?}"))?;
+                match control::decode_list(&m) {
+                    Ok((_, Some(row))) => rows.push(row),
+                    Ok((_, None)) => return Ok(rows),
+                    Err(e) => return Err(alloc::format!("ps: svcmgr: {}", e.text())),
+                }
+                index += 1;
+            }
+        }
+
+        fn kill(&mut self, name: &str) -> Result<(), String> {
+            let svc = self
+                .uses_slot(svcmgr::SVC)
+                .ok_or_else(|| sh::no_cap("kill", svcmgr::SVC))?;
+            let mut m = control::kill(name);
+            sys::call(svc, &mut m)
+                .map_err(|e| alloc::format!("kill: cannot reach svcmgr: {e:?}"))?;
+            control::decode_kill(&m).map_err(|e| alloc::format!("kill: {name}: {}", e.text()))
+        }
+
+        fn now(&mut self) -> Result<i64, String> {
+            self.ask_timed("date", timed::request())
+        }
+
+        fn uptime(&mut self) -> Result<i64, String> {
+            self.ask_timed("uptime", timed::uptime_request())
+        }
+
+        fn clear(&mut self) {
+            // Cursor home, then erase the whole screen (ANSI).
+            let _ = console::write_now(b"\x1b[H\x1b[2J");
+        }
+    }
+
+    impl Shell {
+        /// The slot of the `uses=` capability called `name`, if the shell holds one.
+        fn uses_slot(&self, name: &str) -> Option<u64> {
+            let i = self.uses.iter().position(|u| u == name)?;
+            Some(svcmgr::USES_SLOT + i as u64)
+        }
+
+        /// Sends `timed` the request `m` through the shell's `time` capability.
+        fn ask_timed(&self, builtin: &str, mut m: Message) -> Result<i64, String> {
+            let time = self
+                .uses_slot("time")
+                .ok_or_else(|| sh::no_cap(builtin, "time"))?;
+            sys::call(time, &mut m)
+                .map_err(|e| alloc::format!("{builtin}: cannot reach timed: {e:?}"))?;
+            timed::decode_reply(&m).map_err(|e| alloc::format!("{builtin}: timed failed: {e:?}"))
+        }
+
+        /// What the shell holds each capability it knows of for, by slot (`caps`).
+        fn cap_names(&self) -> BTreeMap<u64, String> {
+            let mut names = BTreeMap::new();
+            let mut name = |slot: u64, n: String| {
+                names.insert(slot, n);
+            };
+            name(init::ROOT_BUDGET, "budget (own)".into());
+            name(init::THREAD, "start thread".into());
+            name(init::ADDRESS_SPACE, "address space (own)".into());
+            name(svcmgr::READY_SLOT, "ready (svcmgr)".into());
+            name(CONSOLE, "console".into());
+            for (i, u) in self.uses.iter().enumerate() {
+                name(svcmgr::USES_SLOT + i as u64, alloc::format!("uses {u}"));
+            }
+            name(RUNNER, "shell thread".into());
+            name(RUNNER_ENDED, "shell thread end".into());
+            name(self.endpoint, "pipeline endpoint".into());
+            name(self.exits, "program exits".into());
+            name(self.watcher, "exit watcher thread".into());
+            for ((dir, write), &slot) in &self.dir_caps {
+                let right = if *write { "write" } else { "read" };
+                name(slot, alloc::format!("vstore /{dir} ({right})"));
+            }
+            names
         }
     }
 
@@ -193,6 +309,7 @@ mod shell {
             slots,
             endpoint,
             exits,
+            watcher,
             next_badge: 1,
             owed: None,
         };

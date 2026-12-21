@@ -31,11 +31,14 @@
 //! | `mint` | for a `serves=` service that hands out capabilities of its own (`vstore`): its endpoint comes with `GRANT`, it gets a write-only capability to its own CSpace (slot [`OWN_CSPACE_SLOT`], [`MINT_CSPACE_SLOTS`] slots) to mint badged copies, and a read-only capability to the [`identity`] table (slot [`IDENTITY_SLOT`]) | off |
 //! | `programs=<file>[,<file>…]` | programs the service may start itself (the shell, P6.3): `svcmgr` packs those initrd files into an archive of their own (`carv-initrd`), adds [`USES_FILE`], maps it read-only at `carv_abi::init::INITRD_BASE` and passes its length as the start argument (not with `arg=`); the service gets [`PROGRAMS_CSPACE_SLOTS`] slots for its children's capabilities | none |
 //! | `delegate` | its console and `uses=` capabilities come with `GRANT`, so it can pass them on to programs it starts (the shell, P6.3) | off |
+//! | `control` | with `uses=svc`: it may also stop services through [`SVC`], not only list them (the shell's `kill`, P6.7) | off |
 //! | `restart=no` | leave the service stopped when it ends (for programs that finish) | restart |
 //! | `kill-once` | test hook: kill the service once after it reports ready, to exercise restarts | off |
 //!
 //! Every service also gets, in slot [`READY_SLOT`], a notification it signals once it is ready.
-//! Every endpoint a service `uses=` must be one some service `serves=`. Each run of a client gets
+//! Every endpoint a service `uses=` must be one some service `serves=`, except [`SVC`], which
+//! `svcmgr` serves itself ([`control`]): `uses=svc` lists the services, and with `control` also
+//! stops them. Each run of a client gets
 //! a new badge, shared by all its endpoint and console capabilities, so a server never mixes up
 //! a dead run's state with its successor's.
 //! `svcmgr` records each badged run's principal, storage limit and binary hash in the
@@ -104,6 +107,9 @@ pub const SERVES_SLOT: u64 = carv_abi::init::FIRST_FREE + 5;
 pub const USES_SLOT: u64 = carv_abi::init::FIRST_FREE + 6;
 /// Most endpoints one service may use.
 pub const MAX_USES: usize = 4;
+/// The endpoint `svcmgr` serves itself ([`control`]): `uses=svc` lists the services (the
+/// shell's `ps`), and `control` adds stopping them (`kill`). No service may `serves=` it.
+pub const SVC: &str = "svc";
 /// The file in a `programs=` archive that names the service's `uses=` endpoints, one per line
 /// in slot order (from [`USES_SLOT`]), so the service knows what each capability it may pass on
 /// is (the shell's `--grant <name>`, P6.3). Program names cannot contain a `.`, so it never
@@ -175,6 +181,8 @@ pub struct Service<'a> {
     pub programs: Vec<&'a str>,
     /// Its console and `uses=` capabilities carry `GRANT` (`delegate`).
     pub delegate: bool,
+    /// It may stop services through [`SVC`] (`control`).
+    pub control: bool,
 }
 
 /// Which PCI function a `pci=` setting names.
@@ -210,6 +218,7 @@ impl<'a> Service<'a> {
             mint: false,
             programs: Vec::new(),
             delegate: false,
+            control: false,
         }
     }
 }
@@ -277,6 +286,9 @@ pub fn parse_config(text: &str) -> Result<Vec<Service<'_>>, ConfigError<'_>> {
                     if !is_name(v) {
                         return Err(bad("bad endpoint name"));
                     }
+                    if v == SVC {
+                        return Err(bad("svcmgr serves this endpoint itself"));
+                    }
                     if service.serves.is_some() {
                         return Err(bad("a service serves one endpoint"));
                     }
@@ -324,6 +336,7 @@ pub fn parse_config(text: &str) -> Result<Vec<Service<'_>>, ConfigError<'_>> {
                 None if word == "kill-once" => service.kill_once = true,
                 None if word == "mint" => service.mint = true,
                 None if word == "delegate" => service.delegate = true,
+                None if word == "control" => service.control = true,
                 Some(("programs", v)) => {
                     for file in v.split(',') {
                         if !is_name(file) {
@@ -368,6 +381,13 @@ pub fn parse_config(text: &str) -> Result<Vec<Service<'_>>, ConfigError<'_>> {
                 reason: "a service with programs= gets its archive's length as its argument",
             });
         }
+        if service.control && !service.uses.contains(&SVC) {
+            return Err(ConfigError {
+                line,
+                word: "control",
+                reason: "control stops services through svc: it needs uses=svc",
+            });
+        }
         reserved += service.cpu_ns;
         if reserved > SERVICES_CPU_NS {
             return Err(ConfigError {
@@ -409,7 +429,7 @@ pub fn parse_config(text: &str) -> Result<Vec<Service<'_>>, ConfigError<'_>> {
             });
         }
         for name in &s.uses {
-            if !services.iter().any(|o| o.serves == Some(name)) {
+            if *name != SVC && !services.iter().any(|o| o.serves == Some(name)) {
                 return Err(ConfigError {
                     line: 0,
                     word: name,
@@ -439,6 +459,11 @@ fn parse_pci(v: &str) -> Option<PciMatch> {
         device: u16::from_str_radix(device, 16).ok()?,
         index,
     })
+}
+
+/// Whether any service uses [`SVC`], so `svcmgr` must serve it.
+pub fn serves_svc(services: &[Service<'_>]) -> bool {
+    services.iter().any(|s| s.uses.contains(&SVC))
 }
 
 /// The endpoints the services serve, each once, in the order first served.
@@ -559,6 +584,257 @@ pub mod identity {
     }
 }
 
+/// The [`SVC`] protocol: what a client of `svcmgr` may ask about the services (P6.7).
+///
+/// | Request | Words | Reply |
+/// |---|---|---|
+/// | [`LIST`](control::LIST) | index | [`OK`](control::OK): the number of services, then, for an index below it, the service's name (two words, [`pack_name`](control::pack_name)), its run, state and CPU ([`Row::encode`](control::Row::encode)), memory in use and memory limit |
+/// | [`KILL`](control::KILL) | name (two words) | [`OK`](control::OK) once `svcmgr` has queued the stop, or [`ERROR`](control::ERROR) with a [`Status`](control::Status) |
+///
+/// `KILL` destroys the service's thread, so it ends as if it had faulted and `svcmgr`'s restart
+/// policy applies: a service with `restart` comes back with a new run (up to
+/// [`MAX_RESTARTS`]). Only the current run of a service configured with
+/// `control` may ask ([`may_kill`](control::may_kill)); `svcmgr` tells callers apart by the badge
+/// on their `svc` capability, which is new for every run.
+pub mod control {
+    use alloc::string::String;
+    use carv_abi::{Message, MessageInfo};
+
+    /// Request: one service's row (word 0: its index).
+    pub const LIST: u64 = 1;
+    /// Request: stop a service (words 0 and 1: its name).
+    pub const KILL: u64 = 2;
+    /// Reply: done.
+    pub const OK: u64 = 0x100;
+    /// Reply: failed; word 0 is a [`Status`].
+    pub const ERROR: u64 = 0x101;
+
+    /// Why a request failed.
+    #[repr(u64)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Status {
+        /// Unknown label or unexpected words.
+        BadRequest = 1,
+        /// No service has that name.
+        NoSuchService = 2,
+        /// The caller's service is not configured with `control`.
+        NotPermitted = 3,
+        /// The service is not running.
+        NotRunning = 4,
+    }
+
+    impl Status {
+        /// The status for a code, if it is one.
+        pub const fn from_raw(raw: u64) -> Option<Self> {
+            Some(match raw {
+                1 => Self::BadRequest,
+                2 => Self::NoSuchService,
+                3 => Self::NotPermitted,
+                4 => Self::NotRunning,
+                _ => return None,
+            })
+        }
+
+        /// What it means, for a message.
+        pub const fn text(self) -> &'static str {
+            match self {
+                Self::BadRequest => "bad request",
+                Self::NoSuchService => "no such service",
+                Self::NotPermitted => "not permitted (the shell's service needs `control`)",
+                Self::NotRunning => "not running",
+            }
+        }
+    }
+
+    /// Where a service is in its life.
+    #[repr(u8)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum State {
+        /// A run is going.
+        Running = 1,
+        /// Its last run ended and is not reclaimed yet.
+        Ending = 2,
+        /// It ended and is not restarted (`restart=no`).
+        Done = 3,
+        /// It could not be started, or was restarted too often and given up on.
+        Failed = 4,
+    }
+
+    impl State {
+        /// The state for a code, if it is one.
+        pub const fn from_raw(raw: u8) -> Option<Self> {
+            Some(match raw {
+                1 => Self::Running,
+                2 => Self::Ending,
+                3 => Self::Done,
+                4 => Self::Failed,
+                _ => return None,
+            })
+        }
+
+        /// Its name, as `ps` shows it.
+        pub const fn name(self) -> &'static str {
+            match self {
+                Self::Running => "running",
+                Self::Ending => "ending",
+                Self::Done => "done",
+                Self::Failed => "failed",
+            }
+        }
+    }
+
+    /// One service, as [`LIST`] reports it.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Row {
+        /// Its name in `svcmgr.conf` (at most 16 bytes).
+        pub name: String,
+        /// Its current or last run, from 1.
+        pub run: u32,
+        /// Where it is in its life.
+        pub state: State,
+        /// CPU time it may use per 10 ms period, in nanoseconds (kept to whole microseconds).
+        pub cpu_ns: u64,
+        /// Memory its current run's budget holds, in bytes (0 when no run is going).
+        pub memory_used: u64,
+        /// Its memory budget, in bytes.
+        pub memory_limit: u64,
+    }
+
+    impl Row {
+        /// The [`OK`] reply to `LIST` for this row, `total` services in all.
+        pub fn encode(&self, total: u64) -> Message {
+            let [lo, hi] = pack_name(&self.name);
+            let status = u64::from(self.run & 0xffff)
+                | (self.state as u64) << 16
+                | (self.cpu_ns / 1000).min(u64::from(u32::MAX)) << 32;
+            message(
+                OK,
+                &[total, lo, hi, status, self.memory_used, self.memory_limit],
+            )
+        }
+    }
+
+    /// The [`OK`] reply to `LIST` for an index past the last service.
+    pub fn end(total: u64) -> Message {
+        message(OK, &[total])
+    }
+
+    /// A message with `label` and `words`.
+    pub fn message(label: u64, words: &[u64]) -> Message {
+        let mut m = Message {
+            label,
+            ..Message::default()
+        };
+        m.words[..words.len()].copy_from_slice(words);
+        m.info = MessageInfo::new(words.len(), 0).expect("at most six words");
+        m
+    }
+
+    /// A [`LIST`] request for the service at `index`.
+    pub fn list(index: u64) -> Message {
+        message(LIST, &[index])
+    }
+
+    /// A [`KILL`] request for the service called `name`.
+    pub fn kill(name: &str) -> Message {
+        message(KILL, &pack_name(name))
+    }
+
+    /// An [`ERROR`] reply.
+    pub fn error(status: Status) -> Message {
+        message(ERROR, &[status as u64])
+    }
+
+    /// A request, as the server sees it.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Request {
+        /// [`LIST`] for this index.
+        List(u64),
+        /// [`KILL`] for this name.
+        Kill(String),
+    }
+
+    /// The request a message carries, or `None` for a bad one.
+    pub fn parse(m: &Message) -> Option<Request> {
+        if m.info.caps() != 0 {
+            return None;
+        }
+        match (m.label, m.info.words()) {
+            (LIST, 1) => Some(Request::List(m.words[0])),
+            (KILL, 2) => unpack_name([m.words[0], m.words[1]]).map(Request::Kill),
+            _ => None,
+        }
+    }
+
+    /// What a `LIST` reply says: the number of services and, for an index below it, its row.
+    pub fn decode_list(m: &Message) -> Result<(u64, Option<Row>), Status> {
+        match (m.label, m.info.words()) {
+            (OK, 1) => Ok((m.words[0], None)),
+            (OK, 6) => {
+                let status = m.words[3];
+                let row = Row {
+                    name: unpack_name([m.words[1], m.words[2]]).ok_or(Status::BadRequest)?,
+                    run: (status & 0xffff) as u32,
+                    state: State::from_raw((status >> 16) as u8).ok_or(Status::BadRequest)?,
+                    cpu_ns: (status >> 32) * 1000,
+                    memory_used: m.words[4],
+                    memory_limit: m.words[5],
+                };
+                Ok((m.words[0], Some(row)))
+            }
+            _ => Err(failure(m)),
+        }
+    }
+
+    /// What a `KILL` reply says.
+    pub fn decode_kill(m: &Message) -> Result<(), Status> {
+        match (m.label, m.info.words()) {
+            (OK, 0) => Ok(()),
+            _ => Err(failure(m)),
+        }
+    }
+
+    fn failure(m: &Message) -> Status {
+        match m.label {
+            ERROR => Status::from_raw(m.words[0]).unwrap_or(Status::BadRequest),
+            _ => Status::BadRequest,
+        }
+    }
+
+    /// A name of up to 16 bytes in two little-endian words, zero-padded (longer names are cut).
+    pub fn pack_name(name: &str) -> [u64; 2] {
+        let mut bytes = [0u8; 16];
+        let n = name.len().min(16);
+        bytes[..n].copy_from_slice(&name.as_bytes()[..n]);
+        let word = |i: usize| {
+            let mut w = [0; 8];
+            w.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
+            u64::from_le_bytes(w)
+        };
+        [word(0), word(1)]
+    }
+
+    /// The name [`pack_name`] packed, or `None` if it is empty, not UTF-8 or has a zero byte
+    /// before its last.
+    pub fn unpack_name(words: [u64; 2]) -> Option<String> {
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&words[0].to_le_bytes());
+        bytes[8..].copy_from_slice(&words[1].to_le_bytes());
+        let len = bytes.iter().position(|&b| b == 0).unwrap_or(16);
+        if len == 0 || bytes[len..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        core::str::from_utf8(&bytes[..len]).ok().map(String::from)
+    }
+
+    /// Whether the run whose `svc` capability carries `badge` may stop services: it must be the
+    /// current run (a nonzero badge `svcmgr` gave it) of a service configured with `control`.
+    /// `runs` holds each service's current badge (0 when no run is going) and `control` flag.
+    pub fn may_kill(runs: impl IntoIterator<Item = (u64, bool)>, badge: u64) -> bool {
+        badge != 0 && runs.into_iter().any(|(b, control)| b == badge && control)
+    }
+}
+
 /// The identity entry for a run of `service`, the `index`-th service of [`CONFIG_FILE`], with
 /// `badge` and binary hash `program`.
 pub fn identity_of(
@@ -607,6 +883,67 @@ pub const fn exit_reason(exit: u64) -> &'static str {
 mod tests {
     use super::*;
     use std::vec;
+
+    #[test]
+    fn svc_is_served_by_svcmgr_and_control_needs_it() {
+        let ok = parse_config("cons console-server\nsh console uses=svc control\n").unwrap();
+        assert!(ok[1].control);
+        assert!(serves_svc(&ok));
+        assert!(!serves_svc(&parse_config("cons console-server\n").unwrap()));
+        assert!(svcmgr_svc_refused("x serves=svc\n"));
+        assert!(svcmgr_svc_refused("sh control\n"));
+        assert!(svcmgr_svc_refused("t serves=time\nsh uses=time control\n"));
+    }
+
+    fn svcmgr_svc_refused(text: &str) -> bool {
+        parse_config(text).is_err()
+    }
+
+    #[test]
+    fn control_messages_round_trip() {
+        use control::*;
+        for name in ["a", "cons", "sixteen-letters!"] {
+            assert_eq!(unpack_name(pack_name(name)).as_deref(), Some(name));
+        }
+        assert_eq!(unpack_name([0, 0]), None);
+        assert_eq!(unpack_name([0x61, 0x61]), None, "zero byte before the end");
+        let row = Row {
+            name: "vstore".into(),
+            run: 2,
+            state: State::Running,
+            cpu_ns: 500_000,
+            memory_used: 123 << 10,
+            memory_limit: 16 << 20,
+        };
+        assert_eq!(decode_list(&row.encode(5)), Ok((5, Some(row))));
+        assert_eq!(decode_list(&end(5)), Ok((5, None)));
+        assert_eq!(
+            decode_list(&error(Status::BadRequest)),
+            Err(Status::BadRequest)
+        );
+        assert_eq!(parse(&list(3)), Some(Request::List(3)));
+        assert_eq!(parse(&kill("cons")), Some(Request::Kill("cons".into())));
+        assert_eq!(parse(&message(KILL, &[0, 0])), None);
+        assert_eq!(parse(&message(LIST, &[])), None);
+        assert_eq!(decode_kill(&message(OK, &[])), Ok(()));
+        assert_eq!(
+            decode_kill(&error(Status::NotPermitted)),
+            Err(Status::NotPermitted)
+        );
+        for raw in 1..=4 {
+            assert_eq!(Status::from_raw(raw).map(|s| s as u64), Some(raw));
+            assert_eq!(State::from_raw(raw as u8).map(|s| s as u64), Some(raw));
+        }
+    }
+
+    #[test]
+    fn only_a_current_control_run_may_kill() {
+        let runs = [(7, true), (8, false), (0, true)];
+        assert!(control::may_kill(runs, 7));
+        assert!(!control::may_kill(runs, 8));
+        assert!(!control::may_kill(runs, 0), "badge 0 is no run");
+        assert!(!control::may_kill(runs, 9));
+    }
 
     #[test]
     fn parses_services_settings_and_comments() {

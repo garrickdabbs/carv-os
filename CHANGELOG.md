@@ -29,6 +29,22 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P6.7: the process coreutils (#97) as shell built-ins, since each acts with a capability the
+  shell itself holds.
+  - `caps` lists the shell's own capabilities as a table of `{slot, type, rights, name}`
+    (rights as `rwgxdv` letters).
+  - `ps` lists the services `svcmgr` supervises as `{name, run, state, cpu, memory, limit}`, and
+    `kill <service>…` stops them (`svcmgr` restarts those that restart).
+  - `date` gives the time as a `Time` value and `uptime` as a `Duration`, both from `timed`.
+    `clear` clears the screen. `help` and `echo` were already there.
+  - `svcmgr` serves the new endpoint `svc` itself, with a thread of its own (`svcmgr::control`:
+    `LIST`, `KILL`). `uses=svc` may list the services. Only a service with the new `control`
+    flag may stop them, told apart by the per-run badge on its capability.
+  - `timed` answers the new `UPTIME`: seconds since it started, since the kernel has no clock a
+    program can read.
+  - The shell's `svcmgr.conf` line adds `uses=vstore,time,svc control`. The new `process` smoke
+    scenario checks the `caps` table, `ps`, `date` against the host and `uptime`, then kills
+    `timed` and sees it come back as run 2.
 - P6.6: the history coreutils (#96) `log undo snapshot diff` (`userland/<name>`).
   - `log [path]` writes one `{commit, time, principal, program, kind, size, new_bytes}` record per commit that changed a path.
   - `undo <path> [--to <commit>|--before <time|10m>]` undoes the newest change, or puts the path back to a commit or time, as a new commit.

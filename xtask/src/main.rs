@@ -11,7 +11,7 @@
 //! - `run [--release] [--bios] [--debug] [--timeout SECS] [--cmdline STR]`: boot the image in QEMU
 //!   with serial on stdio. Uses KVM when `/dev/kvm` is usable, TCG otherwise.
 //!
-//! - `smoke [--release] [--timeout SECS]`: boot the UEFI, BIOS, hello, restart, console, shell, files, history, blk
+//! - `smoke [--release] [--timeout SECS]`: boot the UEFI, BIOS, hello, restart, console, shell, files, history, process, blk
 //!   (two boots on one fresh data disk), panic, double-fault, page-fault, stack-overflow and
 //!   out-of-memory scenarios in QEMU and check the serial output.
 //! - `docs-gate [--base REF] [--repo PATH]`: fail when code changed without matching documentation
@@ -132,12 +132,13 @@ const CONSOLE_SERVICES: &str = "cons memory=4M cpu=1ms console-server ports=0x3f
 /// The `shell` and `files` smoke scenarios' (and `run --shell`'s) `svcmgr.conf`: the console,
 /// the object store `vstore` with `blkd` and `timed` under it, and `sh`, which may start `echo`
 /// (P6.3), the file coreutils (P6.5) and the history coreutils (P6.6) and pass on its console and capabilities derived from
-/// its `vstore` root. Their CPU adds up to the 5 ms `svcmgr` can give.
+/// its `vstore` root. `sh` also holds `time` for `date` and `uptime`, and `svcmgr`'s own `svc`
+/// with `control` for `ps` and `kill` (P6.7). Their CPU adds up to the 5 ms `svcmgr` can give.
 const SHELL_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      blkd    memory=8M cpu=1ms pci=1af4:1042 serves=blk console\n\
      timed   memory=2M cpu=500us ports=0x70:2 serves=time console\n\
      vstore  memory=16M cpu=500us serves=vstore mint uses=blk,time console\n\
-     sh      memory=48M cpu=2ms console delegate uses=vstore \
+     sh      memory=48M cpu=2ms console delegate uses=vstore,time,svc control \
      programs=echo,ls,cat,mkdir,rm,cp,mv,stat,touch,write,log,undo,snapshot,diff\n";
 /// What the `shell` scenario types once `sh` is ready: a pipeline, the same line again from the
 /// history (up arrow), typed values, a schema as JSON, a command that does not exist, an
@@ -175,6 +176,36 @@ const HISTORY_INPUT: &[Typing] = &[
             log notes.txt | first | get principal\rcd /\rsnapshot keep\r\
             snapshot | get name | to-json -c\rundo home/notes.txt\rcat home/notes.txt\r\
             echo \"history\" \"done\" | to-json -c\r",
+    },
+];
+/// What the `process` scenario types once `sh` is ready (P6.7): the shell's own capabilities
+/// (the acceptance criterion: `caps` is a table), the services, the time and uptime, then it
+/// stops `timed`, which `svcmgr` restarts, and checks the run went up.
+const PROCESS_INPUT: &[Typing] = &[
+    Typing {
+        after: "sh: ready (14 programs",
+        pause_secs: 0,
+        bytes: b"caps
+caps | where name == console | get rights | to-json -c
+\
+            caps | where type == Endpoint | count
+ps | get name | to-json -c
+\
+            ps | where name == vstore | get state | to-json -c
+date | to-json -c
+\
+            uptime | to-json -c
+kill timed
+",
+    },
+    Typing {
+        after: "timed: rtc up (run 2)",
+        pause_secs: 0,
+        bytes: b"ps | where name == timed | get run | to-json -c
+kill nosuch
+\
+            echo \"process\" \"done\" | to-json -c
+",
     },
 ];
 /// What the `console` scenario types once `chatter 2` waits for a line.
@@ -1423,6 +1454,27 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         reboot: None,
     },
     Scenario {
+        name: "process",
+        bios: false,
+        cmdline: "",
+        root_task: INIT_PACKAGE,
+        services: SHELL_SERVICES,
+        expect: &[
+            "sh: ready (14 programs",
+            "\"-wg---\"",
+            "[\"cons\",\"blkd\",\"timed\",\"vstore\",\"sh\"]",
+            "\"running\"",
+            // Not `svcmgr`'s own lines: it writes straight to the UART, so under KVM they can
+            // interleave with `cons` output. These come whole through `cons`.
+            "timed: rtc up (run 2)",
+            "kill: nosuch: no such service",
+            "[\"process\",\"done\"]",
+        ],
+        input: PROCESS_INPUT,
+        check: Some(check_process),
+        reboot: None,
+    },
+    Scenario {
         name: "blk",
         bios: false,
         cmdline: "",
@@ -1605,6 +1657,98 @@ fn check_date(log: &str) -> Result<(), String> {
             host - unix
         ))
     }
+}
+
+/// The `process` scenario's check (P6.7): `caps` printed a table with the console in it, the
+/// shell's `date` is within a minute of the host's clock, `uptime` is positive and under the
+/// scenario's length, `timed` came back as run 2 after `kill`, and no built-in failed on the way
+/// except the `kill nosuch` that must.
+fn check_process(log: &str) -> Result<(), String> {
+    let lines: Vec<&str> = log.lines().map(str::trim_end).collect();
+    // A line typed while a service logs can lose its prompt to the line above.
+    let after = |typed: &str| {
+        lines
+            .iter()
+            .position(|l| l.strip_prefix("sh> ").unwrap_or(l) == typed)
+            .and_then(|i| lines.get(i + 1).copied())
+            .ok_or(format!("`{typed}` was not run"))
+    };
+    let start = lines
+        .iter()
+        .position(|l| *l == "sh> caps")
+        .ok_or("`caps` was not run")?;
+    let table: Vec<&str> = lines[start + 1..]
+        .iter()
+        .take_while(|l| !l.starts_with("sh> "))
+        .copied()
+        .collect();
+    let header = table.first().copied().unwrap_or("");
+    if !["slot", "type", "rights", "name"]
+        .iter()
+        .all(|c| header.contains(c))
+    {
+        return Err(format!("`caps` printed no table header: {header:?}"));
+    }
+    if !table
+        .iter()
+        .any(|l| l.contains("console") && l.contains("Endpoint"))
+    {
+        return Err(format!("`caps` lists no console endpoint: {table:?}"));
+    }
+    let date = after("date | to-json -c")?;
+    let unix = parse_rfc3339(date.trim_matches('"'))
+        .ok_or_else(|| format!("cannot parse the time in {date:?}"))?;
+    let host = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs() as i64;
+    if (host - unix).abs() > 120 {
+        return Err(format!(
+            "`date` said {date}, {}s from the host",
+            host - unix
+        ));
+    }
+    let up: i64 = after("uptime | to-json -c")?
+        .parse()
+        .map_err(|e| format!("`uptime` printed no number: {e}"))?;
+    if !(1..=600_000_000_000).contains(&up) {
+        return Err(format!("`uptime` said {up} ns"));
+    }
+    let run = after("ps | where name == timed | get run | to-json -c")?;
+    if run != "2" {
+        return Err(format!(
+            "`timed` should be on run 2 after `kill`, ps said {run:?}"
+        ));
+    }
+    for line in &lines {
+        let failed = ["caps", "ps", "kill", "date", "uptime", "sh"]
+            .iter()
+            .any(|p| line.starts_with(&format!("{p}: ")) && !line.starts_with("sh: ready"));
+        if failed && *line != "kill: nosuch: no such service" {
+            return Err(format!("unexpected failure: {line}"));
+        }
+    }
+    Ok(())
+}
+
+/// Seconds since the Unix epoch of an RFC 3339 UTC time as `carv_value::json` writes it
+/// (`2026-12-20T14:03:09Z`, or with a fraction of a second, which is dropped).
+fn parse_rfc3339(t: &str) -> Option<i64> {
+    let t = t.strip_suffix('Z')?;
+    let (date, time) = t.split_once('T')?;
+    let mut d = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let time = time.split('.').next()?;
+    let mut c = time.splitn(3, ':').map(|p| p.parse::<i64>().ok());
+    let (h, min, sec) = (c.next()??, c.next()??, c.next()??);
+    // Days from 1970-01-01 to y-m-day (Howard Hinnant's days_from_civil).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3_600 + min * 60 + sec)
 }
 
 /// The `rand` scenario's check: each boot's 1 KiB sample has a digest, and the two differ (a
@@ -2619,7 +2763,7 @@ fn test(args: &[String]) -> Result<(), String> {
     }
     if opts.integration {
         results.push((
-            "boot smoke (UEFI, BIOS, hello, restart, console, shell, files, history, blk, rand, date, vstore, panic, double fault, page fault, stack overflow, OOM)",
+            "boot smoke (UEFI, BIOS, hello, restart, console, shell, files, history, process, blk, rand, date, vstore, panic, double fault, page fault, stack overflow, OOM)",
             run_smoke(opts.release, opts.timeout, None)
                 .map(|()| format!("{} scenarios passed", SMOKE_SCENARIOS.len())),
         ));
@@ -3012,6 +3156,17 @@ fn elf64_entry(bytes: &[u8]) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rfc3339_times_parse_to_unix_seconds() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339("2000-03-01T00:00:00Z"), Some(951_868_800));
+        assert_eq!(
+            parse_rfc3339("2026-12-20T14:03:09.25Z"),
+            Some(1_797_775_389)
+        );
+        assert_eq!(parse_rfc3339("2026-12-20 14:03:09"), None);
+    }
 
     #[test]
     fn mkfs_makes_a_volume_vstore_can_open_with_system_and_home() {
