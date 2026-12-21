@@ -451,7 +451,8 @@ history. All trigger on `pull_request`, `push` to `main`, `merge_group` and `wor
 The docs-gate rules: code changes must add content under `## [Unreleased]` in `CHANGELOG.md` (a release
 PR satisfies this by adding the new `## [x.y.z]` heading the entries moved under); `xtask`
 changes must update README/CLAUDE.md/PLAN; workflow changes must update PLAN §7/README; `docs/abi.md`
-changes need a *new* ADR file. Skipped for Dependabot PRs (the bump PR is its own record) or with
+changes need a *new* ADR file. Skipped for PRs opened by Dependabot
+(the bump PR is its own record; the PR's author decides, not whoever triggered the run) or with
 `docs-gate: skip — <reason ≥ 20 chars>` in the PR body.
 
 Details:
@@ -481,7 +482,7 @@ Details:
 ### 7.3 Security
 | Control | Tool / setting | Where |
 |---|---|---|
-| Dependency updates | **Dependabot** for `cargo` and `github-actions`, weekly, grouped minor/patch | `.github/dependabot.yml` |
+| Dependency updates | **Dependabot** for `cargo` and `github-actions`, weekly, grouped minor/patch; an `ignore` entry holds `zerocopy` below 0.8.64 until the next toolchain bump, because Dependabot widens a `Cargo.toml` upper bound instead of respecting it | `.github/dependabot.yml` |
 | Vulnerable / unlicensed / duplicate deps | **`cargo deny`** (`advisories`, `licenses` allow-list: MIT, Apache-2.0, BSD-2/3, ISC, Zlib, Unicode-3.0; `bans`: duplicate versions are an *error*; `sources` = crates.io only) | `deny.toml`, `security` job |
 | Fresh advisories without a code change | **`cargo audit`** on the nightly schedule (advisory DB moves even when code doesn't) | `nightly.yml` |
 | Unsafe-code discipline (mechanizes the CLAUDE.md rule) — *partially live* | clippy denies undocumented unsafe blocks and crate roots deny missing docs; the kernel denies unsafe operations inside `unsafe fn`; current pure crates forbid unsafe code; the security job publishes a text unsafe inventory. `cargo geiger` remains deferred to P9.6 (#124) | crate roots, `build.yml`, `security.yml` |
