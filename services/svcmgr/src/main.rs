@@ -17,19 +17,22 @@ carv_rt::entry!(service_manager::main);
 mod service_manager {
     extern crate alloc;
 
+    use alloc::boxed::Box;
+    use alloc::string::ToString;
     use alloc::vec::Vec;
 
     use carv_initrd::{Hash, Hex, Initrd};
     use carv_rt::carv_abi::map;
-    use carv_rt::carv_abi::{ObjectType, Rights, init, thread_exit, thread_state};
+    use carv_rt::carv_abi::{Message, ObjectType, Rights, init, thread_exit, thread_state};
     use carv_rt::slots::SlotAllocator;
     use carv_rt::spawn::{self, Child, Grant, Region, Spec, SysKernel};
+    use carv_rt::sync::SpinLock;
     use carv_rt::sys::Space;
     use carv_rt::{println, runtime, sys};
     use svcmgr::{
         CONSOLE_SLOT, ConsoleRole, DEVICE_CONTROL_SLOT, Decision, IDENTITY_SLOT, IRQ_SLOT,
         MINT_CSPACE_SLOTS, OWN_CSPACE_SLOT, PCI_SLOT, PORTS_SLOT, PROGRAMS_CSPACE_SLOTS,
-        READY_SLOT, SERVES_SLOT, Service, USES_SLOT, identity,
+        READY_SLOT, SERVES_SLOT, Service, USES_SLOT, control, identity,
     };
 
     /// Where `svcmgr` maps the identity table (above the heap's range).
@@ -60,7 +63,40 @@ mod service_manager {
         unreclaimed: bool,
         /// The archive of the programs it may start (`programs=`), mapped into every run.
         programs: Option<Vec<u8>>,
+        /// Its row in [`TABLE`].
+        row: usize,
     }
+
+    /// What the `svc` server thread knows of the services: kept up to date by the main loop
+    /// ([`publish`]), read by the server ([`answer`]).
+    struct Table {
+        /// One per supervised service, in order.
+        rows: Vec<Entry>,
+        /// Rows the server was asked to stop, for the main loop to act on.
+        kills: Vec<usize>,
+    }
+
+    /// One service in [`Table`].
+    struct Entry {
+        /// What `LIST` reports (`memory_used` is read when asked).
+        row: control::Row,
+        /// The current run's budget, while it may be read: cleared before the run is reclaimed,
+        /// so the server never reads a slot that has been reused.
+        budget: Option<u64>,
+        /// The current run's badge (0 when none), to tell callers apart.
+        badge: u64,
+        /// Configured with `control`.
+        control: bool,
+    }
+
+    static TABLE: SpinLock<Table> = SpinLock::new(Table {
+        rows: Vec::new(),
+        kills: Vec::new(),
+    });
+    /// The `svc` endpoint and `svcmgr`'s notification, set before the server thread starts.
+    static SERVER: SpinLock<(u64, u64)> = SpinLock::new((0, 0));
+    /// Stack of the `svc` server thread.
+    const SERVER_STACK_BYTES: usize = 16 << 10;
 
     /// What every run is started with.
     struct Shared {
@@ -132,6 +168,22 @@ mod service_manager {
                 None => return,
             }
         }
+        // `svc`, which `svcmgr` serves itself (P6.7), joins the others so `grants_for` hands it
+        // out like any `uses=` endpoint; a thread of its own answers it.
+        let svc = if svcmgr::serves_svc(&configs) {
+            match (
+                create(&mut slots, ObjectType::Endpoint),
+                create(&mut slots, ObjectType::Thread),
+            ) {
+                (Some(ep), Some(thread)) => {
+                    endpoints.push((svcmgr::SVC, ep));
+                    Some((ep, thread))
+                }
+                _ => return,
+            }
+        } else {
+            None
+        };
         let identities = if configs.iter().any(|c| c.mint) {
             let Some(frame) = create(&mut slots, ObjectType::Frame) else {
                 return;
@@ -201,8 +253,22 @@ mod service_manager {
                 killed: false,
                 unreclaimed: false,
                 programs,
+                row: services.len(),
             };
             if devices(&mut s, &mut slots) {
+                TABLE.lock().rows.push(Entry {
+                    row: control::Row {
+                        name: s.config.name.to_string(),
+                        run: 1,
+                        state: control::State::Failed,
+                        cpu_ns: s.config.cpu_ns,
+                        memory_used: 0,
+                        memory_limit: s.config.memory_bytes,
+                    },
+                    budget: None,
+                    badge: 0,
+                    control: s.config.control,
+                });
                 services.push(s);
             }
         }
@@ -213,6 +279,12 @@ mod service_manager {
         }
         for s in &mut services {
             launch(s, &shared, &mut slots);
+            publish(s);
+        }
+        if let Some((ep, thread)) = svc
+            && let Err(e) = start_server(thread, ep, events)
+        {
+            println!("svcmgr: cannot serve svc: {e:?}");
         }
 
         loop {
@@ -220,9 +292,115 @@ mod service_manager {
                 println!("svcmgr: lost its notification; stopping");
                 return;
             }
+            let kills = core::mem::take(&mut TABLE.lock().kills);
+            for row in kills {
+                if let Some(s) = services.iter().find(|s| s.row == row) {
+                    kill(s);
+                }
+            }
             for s in &mut services {
                 supervise(s, &shared, &mut slots);
+                publish(s);
             }
+        }
+    }
+
+    /// Stops a service's run because a `control` client asked (`svc` `KILL`): its thread is
+    /// destroyed, and [`supervise`] then handles the end like any other.
+    fn kill(s: &Running<'_>) {
+        let Some(child) = s.child else {
+            return;
+        };
+        println!("svcmgr: stopping {} (asked through svc)", s.config.name);
+        if let Err(e) = sys::destroy(child.thread) {
+            println!("svcmgr: stopping {} failed: {e:?}", s.config.name);
+        }
+    }
+
+    /// Copies what `LIST` reports about `s` into [`TABLE`].
+    fn publish(s: &Running<'_>) {
+        let mut table = TABLE.lock();
+        let Some(entry) = table.rows.get_mut(s.row) else {
+            return;
+        };
+        let state = match (s.child, s.unreclaimed) {
+            (Some(_), false) => control::State::Running,
+            (Some(_), true) => control::State::Ending,
+            (None, _) if s.config.restart => control::State::Failed,
+            (None, _) => control::State::Done,
+        };
+        entry.row.run = s.restarts + 1;
+        entry.row.state = state;
+        entry.budget = match (s.child, s.unreclaimed) {
+            (Some(child), false) => Some(child.budget),
+            _ => None,
+        };
+        entry.badge = s.badge;
+    }
+
+    /// Starts `thread` serving `svc` (the shell's `ps` and `kill`, P6.7).
+    fn start_server(thread: u64, endpoint: u64, events: u64) -> carv_rt::Result<()> {
+        *SERVER.lock() = (endpoint, events);
+        // The stack lives as long as `svcmgr`: leak it.
+        let stack = Box::leak(alloc::vec![0u8; SERVER_STACK_BYTES].into_boxed_slice());
+        let top = (stack.as_ptr() as u64 + SERVER_STACK_BYTES as u64) & !15;
+        sys::thread_start(
+            thread,
+            serve as extern "C" fn(u64) -> ! as usize as u64,
+            top - 8,
+            thread,
+            None,
+        )
+    }
+
+    /// Answers `svc` requests forever.
+    extern "C" fn serve(thread: u64) -> ! {
+        let (endpoint, events) = *SERVER.lock();
+        let mut m = Message::default();
+        let mut received = sys::recv(endpoint, &mut m);
+        loop {
+            let badge = match received {
+                Ok(r) => r.badge,
+                Err(_) => runtime::exit_thread(thread),
+            };
+            m = answer(&m, badge, events);
+            received = sys::reply_recv(endpoint, &mut m);
+        }
+    }
+
+    /// The reply to one `svc` request from the run with `badge`.
+    fn answer(m: &Message, badge: u64, events: u64) -> Message {
+        let mut table = TABLE.lock();
+        match control::parse(m) {
+            Some(control::Request::List(index)) => {
+                let total = table.rows.len() as u64;
+                let Some(entry) = usize::try_from(index).ok().and_then(|i| table.rows.get(i))
+                else {
+                    return control::end(total);
+                };
+                let mut row = entry.row.clone();
+                row.memory_used = entry
+                    .budget
+                    .and_then(|b| sys::budget_read(b).ok())
+                    .map_or(0, |u| u.memory_used);
+                row.encode(total)
+            }
+            Some(control::Request::Kill(name)) => {
+                if !control::may_kill(table.rows.iter().map(|e| (e.badge, e.control)), badge) {
+                    return control::error(control::Status::NotPermitted);
+                }
+                let Some(i) = table.rows.iter().position(|e| e.row.name == name) else {
+                    return control::error(control::Status::NoSuchService);
+                };
+                if table.rows[i].row.state != control::State::Running {
+                    return control::error(control::Status::NotRunning);
+                }
+                table.kills.push(i);
+                drop(table);
+                let _ = sys::signal(events);
+                control::message(control::OK, &[])
+            }
+            None => control::error(control::Status::BadRequest),
         }
     }
 
@@ -469,6 +647,11 @@ mod service_manager {
                 // server treats its capabilities (and anything they left open) as gone.
                 s.badge = 0;
                 record_identity(s, shared);
+                // The server must stop reading the run's budget before it is reclaimed.
+                if let Some(entry) = TABLE.lock().rows.get_mut(s.row) {
+                    entry.budget = None;
+                    entry.badge = 0;
+                }
                 // A one-shot service that ended on its own is simply done; say nothing, since
                 // other services may be writing to the console right now.
                 let quiet = !s.config.restart && exit != thread_exit::FAULTED;

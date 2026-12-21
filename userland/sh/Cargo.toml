@@ -15,6 +15,8 @@ carv-value = { path = "../../crates/carv-value" }
 carv-elf = { path = "../../crates/carv-elf" }
 # Calendar arithmetic for `where modified > 2026-12-18`.
 carv-rtc = { path = "../../crates/carv-rtc" }
+# `ps` and `kill` speak svcmgr's `svc` protocol (P6.7); also its slot numbers.
+svcmgr = { path = "../../services/svcmgr" }
 
 [target.'cfg(target_os = "none")'.dependencies]
 carv-rt = { path = "../../crates/carv-rt" }
@@ -22,7 +24,8 @@ carv-rt = { path = "../../crates/carv-rt" }
 carv-fs = { path = "../../crates/carv-fs" }
 # The program archive `svcmgr` maps in (`programs=`).
 carv-initrd = { path = "../../crates/carv-initrd" }
-svcmgr = { path = "../../services/svcmgr" }
+# `date` and `uptime` ask timed (P6.7).
+timed = { path = "../../services/timed" }
 
 [build-dependencies]
 # Encodes the program's command schema for `.carv_schema` (P6.2).
