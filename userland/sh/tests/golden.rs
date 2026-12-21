@@ -218,7 +218,17 @@ fn every_operator_has_a_golden_file() {
     for b in Builtin::ALL {
         let operator = !matches!(
             b,
-            Builtin::Describe | Builtin::Help | Builtin::History | Builtin::Cd | Builtin::Pwd
+            Builtin::Describe
+                | Builtin::Help
+                | Builtin::History
+                | Builtin::Cd
+                | Builtin::Pwd
+                | Builtin::Caps
+                | Builtin::Ps
+                | Builtin::Kill
+                | Builtin::Date
+                | Builtin::Uptime
+                | Builtin::Clear
         );
         assert_eq!(
             CASES.iter().any(|(op, _)| *op == b.name()),

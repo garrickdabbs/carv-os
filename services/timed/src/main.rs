@@ -1,4 +1,4 @@
-//! `timed`, the CarvOS wall-clock time service (P4.4); see the library half (`lib.rs`) for the
+//! `timed`, the CarvOS wall-clock time service (P4.4, uptime P6.7); see the library half (`lib.rs`) for the
 //! protocol. On host targets it builds as an empty stub so workspace host checks can include
 //! the crate.
 
@@ -18,7 +18,7 @@ mod service {
     use carv_rt::carv_abi::{Message, init};
     use carv_rt::{println, runtime, sys};
     use carv_rtc::{Cmos, DateTime, decode, read_stable};
-    use timed::{Status, error, is_request, reply};
+    use timed::{Status, error, is_request, is_uptime_request, reply, uptime};
 
     // The CSpace `svcmgr` gives a service (services/svcmgr/src/lib.rs).
     const READY: u64 = init::FIRST_FREE;
@@ -53,13 +53,16 @@ mod service {
         let run = runtime::start_arg();
         // Whole lines through `cons`: per-byte kernel output from several services interleaves.
         carv_rt::console::set_console_cap(CONSOLE);
-        match now() {
-            Ok(t) => println!("timed: rtc up (run {run}): {t}"),
+        let started = match now() {
+            Ok(t) => {
+                println!("timed: rtc up (run {run}): {t}");
+                t.unix_seconds()
+            }
             Err(e) => {
                 println!("timed: cannot read the rtc: {e:?}");
                 return;
             }
-        }
+        };
         if let Err(e) = sys::signal(READY) {
             println!("timed: cannot signal svcmgr: {e:?}");
         }
@@ -72,6 +75,11 @@ mod service {
             message = if is_request(&message) {
                 match now() {
                     Ok(t) => reply(t.unix_seconds()),
+                    Err(status) => error(status),
+                }
+            } else if is_uptime_request(&message) {
+                match now() {
+                    Ok(t) => reply(uptime(started, t.unix_seconds())),
                     Err(status) => error(status),
                 }
             } else {
