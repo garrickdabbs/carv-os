@@ -35,15 +35,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: check out the base branch's xtask (the gate must not be judged by the PR's own copy)
-        if: "github.event_name == 'pull_request' && github.actor != 'dependabot[bot]'"
+        if: "github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.base_ref }}
           path: base-tooling
       - name: docs gate — code changes must carry documentation
-        # Dependabot PRs are their own record. The skip marker (with a reason) is documented in the README;
+        # Dependabot PRs are their own record. Test the PR's author, not `github.actor`: the actor is
+        # whoever triggered the run, so "Update branch" on a Dependabot PR would switch the gate on. The skip marker (with a reason) is documented in the README;
         # the PR body reaches the tool through an environment variable, never through the shell.
-        if: "github.event_name == 'pull_request' && github.actor != 'dependabot[bot]'"
+        if: "github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'"
         env:
           DOCS_GATE_PR_BODY: ${{ github.event.pull_request.body }}
         run: |

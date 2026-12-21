@@ -9,6 +9,12 @@ updates:
     groups:
       rust-minor-and-patch:
         update-types: [minor, patch]
+    # Held until the next toolchain bump: from 0.8.64 zerocopy uses `core::alloc::Allocator`, which
+    # the pinned nightly still gates. Dependabot would widen the `<0.8.64` bound in
+    # crates/carv-virtio/Cargo.toml, so lift both together.
+    ignore:
+      - dependency-name: zerocopy
+        versions: [">=0.8.64"]
     labels: [area:infra, kind:deps]
     commit-message:
       prefix: "deps"

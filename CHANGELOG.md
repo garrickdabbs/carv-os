@@ -7,6 +7,10 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
 ## [Unreleased]
 
 ### Fixed
+- CI: the docs gate exempts a Dependabot PR by its author instead of `github.actor`, so pressing
+  "Update branch" on one no longer makes the gate fail (#196). Dependabot now ignores `zerocopy`
+  0.8.64 and later until the next toolchain bump: it had widened the `<0.8.64` bound that keeps
+  the pinned nightly building (#195).
 - The boot-time LAPIC timer check no longer fails under a busy emulator. It counted timer
   interrupts in a 100 ms PIT wait and required 90–110, but QEMU's TCG drops periodic
   interrupts while the host deschedules the vCPU (43–88 were seen). The boot and the in-kernel
