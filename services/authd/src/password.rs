@@ -207,13 +207,14 @@ mod tests {
         let right = testing::password();
         let h = PasswordHash::new(&right, testing::salt(), TEST_COST).unwrap();
         assert_eq!(h.verify(&right), Ok(true));
-        for wrong in [
+        let wrong = [
             String::new(),
             String::from(&right[1..]),
             format!("{right} "),
             testing::password(),
-        ] {
-            assert_eq!(h.verify(&wrong), Ok(false), "{wrong:?} for {right:?}");
+        ];
+        for (case, wrong) in wrong.iter().enumerate() {
+            assert_eq!(h.verify(wrong), Ok(false), "case {case}");
         }
     }
 
