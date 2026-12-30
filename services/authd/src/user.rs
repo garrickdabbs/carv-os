@@ -167,24 +167,30 @@ pub fn decode_next_uid(bytes: &[u8]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::password::{Cost, SALT_BYTES};
+    use crate::password::Cost;
+    use crate::testing;
 
     fn admin() -> User {
+        admin_with(&testing::password())
+    }
+
+    fn admin_with(password: &str) -> User {
         let cost = Cost {
             memory_kib: 64,
             passes: 1,
             lanes: 1,
         };
-        User::admin(PasswordHash::new("a password", [3; SALT_BYTES], cost).unwrap())
+        User::admin(PasswordHash::new(password, testing::salt(), cost).unwrap())
     }
 
     #[test]
     fn records_round_trip_with_a_hash_that_still_verifies() {
-        let user = admin();
+        let password = testing::password();
+        let user = admin_with(&password);
         let read = User::decode("admin", &user.encode()).unwrap();
         assert_eq!(read, user);
-        assert_eq!(read.password.verify("a password"), Ok(true));
-        assert_eq!(read.password.verify("another one"), Ok(false));
+        assert_eq!(read.password.verify(&password), Ok(true));
+        assert_eq!(read.password.verify(&testing::password()), Ok(false));
         assert_eq!(User::path(&read.name), "system/users/admin");
     }
 

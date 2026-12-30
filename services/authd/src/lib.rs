@@ -26,6 +26,9 @@
 
 extern crate alloc;
 
+#[cfg(test)]
+extern crate std;
+
 pub mod entry;
 pub mod password;
 pub mod user;
@@ -45,3 +48,28 @@ pub const ADMIN: &str = "admin";
 pub const ADMIN_UID: u64 = 1;
 /// The first uid of users added later.
 pub const FIRST_USER_UID: u64 = 1000;
+
+/// Passwords and salts for the tests, different in every run.
+#[cfg(test)]
+mod testing {
+    use alloc::format;
+    use alloc::string::String;
+    use std::hash::{BuildHasher, RandomState};
+
+    use crate::password::SALT_BYTES;
+
+    fn random() -> u64 {
+        RandomState::new().hash_one(())
+    }
+
+    /// 16 hex digits.
+    pub fn password() -> String {
+        format!("{:016x}", random())
+    }
+
+    /// A random salt.
+    pub fn salt() -> [u8; SALT_BYTES] {
+        let halves = [random().to_le_bytes(), random().to_le_bytes()];
+        halves.concat().try_into().expect("two words fill a salt")
+    }
+}

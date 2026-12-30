@@ -192,6 +192,8 @@ pub fn check_new(password: &str) -> Result<(), Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing;
+    use alloc::format;
 
     /// Cheap, so debug test runs stay fast.
     const TEST_COST: Cost = Cost {
@@ -202,36 +204,46 @@ mod tests {
 
     #[test]
     fn a_hash_verifies_its_password_and_no_other() {
-        let h = PasswordHash::new("correct horse", [7; SALT_BYTES], TEST_COST).unwrap();
-        assert_eq!(h.verify("correct horse"), Ok(true));
-        for wrong in ["", "correct hors", "correct horse ", "Correct horse"] {
-            assert_eq!(h.verify(wrong), Ok(false), "{wrong:?}");
+        let right = testing::password();
+        let h = PasswordHash::new(&right, testing::salt(), TEST_COST).unwrap();
+        assert_eq!(h.verify(&right), Ok(true));
+        for wrong in [
+            String::new(),
+            String::from(&right[1..]),
+            format!("{right} "),
+            testing::password(),
+        ] {
+            assert_eq!(h.verify(&wrong), Ok(false), "{wrong:?} for {right:?}");
         }
     }
 
     #[test]
     fn the_salt_changes_the_hash() {
-        let a = PasswordHash::new("same password", [1; SALT_BYTES], TEST_COST).unwrap();
-        let b = PasswordHash::new("same password", [2; SALT_BYTES], TEST_COST).unwrap();
+        let same = testing::password();
+        let a = PasswordHash::new(&same, testing::salt(), TEST_COST).unwrap();
+        let b = PasswordHash::new(&same, testing::salt(), TEST_COST).unwrap();
         assert_ne!(a.hash, b.hash);
     }
 
     #[test]
     fn it_is_standard_argon2id() {
-        // From Python: argon2.low_level.hash_secret_raw(b"password", b"somesaltsomesalt",
-        // time_cost=5, memory_cost=7168, parallelism=1, hash_len=32, type=Type.ID).
-        let h = PasswordHash::new("password", *b"somesaltsomesalt", Cost::DEFAULT).unwrap();
-        let expected = [
-            0xaf, 0x83, 0xa8, 0xd7, 0x01, 0xaf, 0x64, 0x0f, 0x79, 0x11, 0xed, 0xaa, 0x97, 0x40,
-            0x71, 0x4e, 0x33, 0xcc, 0x2e, 0xd1, 0x1b, 0xd9, 0x12, 0x71, 0xde, 0x92, 0x7f, 0x97,
-            0xe3, 0xd4, 0xda, 0xdb,
-        ];
-        assert_eq!(h.hash, expected);
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/argon2id.txt");
+        let vectors = std::fs::read_to_string(path).unwrap();
+        let mut checked = 0;
+        for line in vectors.lines().filter(|l| !l.starts_with('#')) {
+            let fields: Vec<&str> = line.split(' ').collect();
+            let salt = fields[1].as_bytes().try_into().unwrap();
+            let h = PasswordHash::new(fields[0], salt, Cost::DEFAULT).unwrap();
+            let hex: String = h.hash.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex, fields[2]);
+            checked += 1;
+        }
+        assert_eq!(checked, 1);
     }
 
     #[test]
     fn stored_hashes_round_trip_and_damaged_ones_are_refused() {
-        let h = PasswordHash::new("a password", [9; SALT_BYTES], TEST_COST).unwrap();
+        let h = PasswordHash::new(&testing::password(), testing::salt(), TEST_COST).unwrap();
         let v = h.to_value();
         assert_eq!(PasswordHash::from_value(&v), Some(h));
         let Value::Record(fields) = v else {
@@ -258,17 +270,25 @@ mod tests {
 
     #[test]
     fn debug_output_holds_no_hash() {
-        let h = PasswordHash::new("a password", [0xab; SALT_BYTES], TEST_COST).unwrap();
-        let shown = alloc::format!("{h:?}");
-        assert!(!shown.contains("171") && !shown.contains("salt"), "{shown}");
+        let h = PasswordHash::new(&testing::password(), testing::salt(), TEST_COST).unwrap();
+        assert_eq!(
+            format!("{h:?}"),
+            format!("PasswordHash {{ cost: {TEST_COST:?}, .. }}")
+        );
     }
 
     #[test]
     fn new_passwords_are_checked_for_length_only() {
-        assert_eq!(check_new("1234567"), Err(Refusal::TooShort));
+        assert_eq!(
+            check_new(&"x".repeat(MIN_CHARS - 1)),
+            Err(Refusal::TooShort)
+        );
         // Characters, not bytes: seven of these are 14 bytes.
-        assert_eq!(check_new("ééééééé"), Err(Refusal::TooShort));
-        assert_eq!(check_new("12345678"), Ok(()));
+        assert_eq!(
+            check_new(&"é".repeat(MIN_CHARS - 1)),
+            Err(Refusal::TooShort)
+        );
+        assert_eq!(check_new(&"x".repeat(MIN_CHARS)), Ok(()));
         assert_eq!(check_new(&"x".repeat(MAX_BYTES)), Ok(()));
         assert_eq!(check_new(&"x".repeat(MAX_BYTES + 1)), Err(Refusal::TooLong));
     }
