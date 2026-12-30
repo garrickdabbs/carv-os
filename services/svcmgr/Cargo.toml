@@ -15,6 +15,9 @@ carv-abi = { path = "../../crates/carv-abi" }
 carv-initrd = { path = "../../crates/carv-initrd" }
 carv-rt = { path = "../../crates/carv-rt" }
 
+[dev-dependencies]
+carv-initrd = { path = "../../crates/carv-initrd" }
+
 [build-dependencies]
 # Encodes the program's command schema for `.carv_schema` (P6.2).
 carv-value = { path = "../../crates/carv-value" }
