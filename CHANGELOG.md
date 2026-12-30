@@ -6,6 +6,11 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
 
 ## [Unreleased]
 
+### Changed
+- `virtio-drivers` 0.13 → 0.14: `carv-virtio`'s HAL takes the new `access_platform` argument
+  (ignored, since CarvOS programs no IOMMU) and states why `open` creates only one
+  `PciTransport`, whose constructor is now `unsafe` (#199).
+
 ### Fixed
 - CI: the docs gate exempts a Dependabot PR by its author instead of `github.actor`, so pressing
   "Update branch" on one no longer makes the gate fail (#196). Dependabot now ignores `zerocopy`

@@ -772,9 +772,9 @@ dependencies = [
 
 [[package]]
 name = "safe-mmio"
-version = "0.3.2"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e885ed64c91774b671612cb99dda2ede3738b0aa2d39a85a1471b20bf09eabe0"
+checksum = "28132dcc6a3081625d0370e0685bb32ea0fe5f99617a698173df87e9f81f35ec"
 dependencies = [
  "zerocopy",
 ]
@@ -1029,9 +1029,9 @@ checksum = "d245f478577f809a851594d02313b640fb437e0bb33866753cff937863096954"
 
 [[package]]
 name = "virtio-drivers"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfdc1c628cdd8ce7c3b9e65a8ed550d0338e9ef9f911e729666f1cce097de2f7"
+checksum = "db1d95767f153e30f57f4aec298a7edca866c45bfadea623e6c8c8c48c355b60"
 dependencies = [
  "bitflags",
  "enumn",
