@@ -11,7 +11,7 @@
 //! - `run [--release] [--bios] [--debug] [--timeout SECS] [--cmdline STR]`: boot the image in QEMU
 //!   with serial on stdio. Uses KVM when `/dev/kvm` is usable, TCG otherwise.
 //!
-//! - `smoke [--release] [--timeout SECS]`: boot the UEFI, BIOS, hello, restart, console, shell, files, history, process, blk
+//! - `smoke [--release] [--timeout SECS] [--only NAME[,NAME...]]`: boot the UEFI, BIOS, hello, restart, console, shell, files, history, process, users, setup, blk
 //!   (two boots on one fresh data disk), panic, double-fault, page-fault, stack-overflow and
 //!   out-of-memory scenarios in QEMU and check the serial output.
 //! - `docs-gate [--base REF] [--repo PATH]`: fail when code changed without matching documentation
@@ -55,7 +55,8 @@ const USERLAND_PACKAGES: &[&str] = &[INIT_PACKAGE, "hello"];
 /// `date` (wall-clock time, `userland/date`, P4.4), and the versioned object store `vstore`
 /// with its test client `vstorecheck` (`userland/vstorecheck`, P5.5), and the typed shell `sh`
 /// (`userland/sh`) with the programs it runs: `echo` (`userland/echo`, P6.3) and the file
-/// coreutils [`FILE_PROGRAMS`] (P6.5) and the history coreutils `log undo snapshot diff` (P6.6).
+/// coreutils [`FILE_PROGRAMS`] (P6.5) and the history coreutils `log undo snapshot diff` (P6.6),
+/// and the user account service `authd` (P7.1).
 /// `svcmgr` is started by `init` and starts the others as `svcmgr.conf` lists them.
 const SERVICE_PACKAGES: &[&str] = &[
     "svcmgr",
@@ -70,6 +71,7 @@ const SERVICE_PACKAGES: &[&str] = &[
     "date",
     "vstore",
     "vstorecheck",
+    "authd",
     "sh",
     "echo",
     "ls",
@@ -125,6 +127,47 @@ const VSTORE_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x
      timed   memory=2M cpu=500us ports=0x70:2 serves=time console\n\
      vstore  memory=16M cpu=1ms serves=vstore mint uses=blk,time console\n\
      vstorecheck memory=2M cpu=500us uses=vstore principal=1000 storage=256K console restart=no\n";
+/// The `setup` smoke scenario's `svcmgr.conf`: `authd` with the object store and the random
+/// numbers it needs. It asks for the admin's password on the console (P7.1).
+const SETUP_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
+     blkd    memory=8M cpu=500us pci=1af4:1042 serves=blk console\n\
+     randd   memory=4M cpu=500us pci=1af4:1044 serves=rand console\n\
+     timed   memory=2M cpu=500us ports=0x70:2 serves=time console\n\
+     vstore  memory=16M cpu=500us serves=vstore mint uses=blk,time console\n\
+     authd   memory=40M cpu=2ms uses=vstore,rand console restart=no\n";
+/// The `users` smoke scenario's `svcmgr.conf`: like [`SETUP_SERVICES`], but the image carries
+/// the admin's password ([`ADMIN_PASSWORD_FILE`]), so nothing is asked.
+const USERS_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
+     blkd    memory=8M cpu=500us pci=1af4:1042 serves=blk console\n\
+     randd   memory=4M cpu=500us pci=1af4:1044 serves=rand console\n\
+     timed   memory=2M cpu=500us ports=0x70:2 serves=time console\n\
+     vstore  memory=16M cpu=500us serves=vstore mint uses=blk,time console\n\
+     authd   memory=40M cpu=2ms uses=vstore,rand programs=admin-password console restart=no\n";
+/// The initrd file `authd` takes the first-boot admin password from (`authd::PASSWORD_FILE`).
+/// [`build_initrd`] adds it, holding [`TEST_ADMIN_PASSWORD`], only to images whose services
+/// name it: never to the default or a release image.
+const ADMIN_PASSWORD_FILE: &str = "admin-password";
+/// The admin's password in the `users` and `setup` scenarios.
+const TEST_ADMIN_PASSWORD: &str = "carve-0ut-a-test";
+/// What the `setup` scenario types at `authd`'s prompts: a password that is too short, two that
+/// differ, then the same one twice (with a corrected typo).
+const SETUP_INPUT: &[Typing] = &[
+    Typing {
+        after: "New password: ",
+        pause_secs: 0,
+        bytes: b"short\r",
+    },
+    Typing {
+        after: "New password: ",
+        pause_secs: 0,
+        bytes: b"carve-0ut-a-test\rcarve-0ut-a-tent\r",
+    },
+    Typing {
+        after: "authd: the two passwords differ",
+        pause_secs: 0,
+        bytes: b"carve-0ut-a-test\rcarve-0ut-a-tex\x7fst\r",
+    },
+];
 /// The `console` smoke scenario's `svcmgr.conf`: the console and two `chatter` clients.
 const CONSOLE_SERVICES: &str = "cons memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      chat1 binary=chatter arg=1 console restart=no\n\
@@ -344,7 +387,7 @@ fn print_help() {
     );
     println!("    --timeout   kill QEMU after SECS seconds and exit {EXIT_TIMEOUT}");
     println!("    --cmdline   kernel command line passed through Limine (e.g. panic-test)");
-    println!("  smoke [--release] [--timeout SECS]");
+    println!("  smoke [--release] [--timeout SECS] [--iso PATH] [--only NAME[,NAME...]]");
     println!(
         "                                   Boot UEFI, BIOS and panic scenarios; check serial output"
     );
@@ -765,7 +808,8 @@ fn mkfs_image(path: &Path, bytes: u64) -> Result<(), String> {
 
 /// Builds the initrd (`carv-initrd` format): every [`SERVICE_PACKAGES`] binary, with its
 /// debuginfo stripped (it is never read in the guest and would only cost memory), plus
-/// `services` as `svcmgr.conf`. Written to `out_dir/initrd`.
+/// `services` as `svcmgr.conf` and, if that names it, [`ADMIN_PASSWORD_FILE`]. Written to
+/// `out_dir/initrd`.
 fn build_initrd(release: bool, services: &str, out_dir: &Path) -> Result<PathBuf, String> {
     let stage = out_dir.join("initrd.d");
     fs::create_dir_all(&stage).map_err(|e| format!("creating {}: {e}", stage.display()))?;
@@ -784,6 +828,12 @@ fn build_initrd(release: bool, services: &str, out_dir: &Path) -> Result<PathBuf
         files.push(((*package).to_string(), bytes));
     }
     files.push(("svcmgr.conf".to_string(), services.as_bytes().to_vec()));
+    if services.contains(ADMIN_PASSWORD_FILE) {
+        files.push((
+            ADMIN_PASSWORD_FILE.to_string(),
+            TEST_ADMIN_PASSWORD.as_bytes().to_vec(),
+        ));
+    }
     let table: Vec<(&str, &[u8])> = files
         .iter()
         .map(|(n, b)| (n.as_str(), b.as_slice()))
@@ -1299,7 +1349,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 28 files",
+            "svcmgr: initrd holds 29 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
             "cons: console up (run 1)",
@@ -1335,7 +1385,7 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "init: created an endpoint via invoke",
             "init: starting svcmgr (blake3 ",
             "init: idle",
-            "svcmgr: initrd holds 28 files",
+            "svcmgr: initrd holds 29 files",
             "svcmgr: cons: ",
             "svcmgr: starting cons (run 1, blake3 ",
             "cons: console up (run 1)",
@@ -1550,6 +1600,44 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
             "vstorecheck: log home/a/note: 2 commits, newest principal=1000 program=",
             "vstorecheck: done",
         ]),
+    },
+    Scenario {
+        name: "users",
+        bios: false,
+        cmdline: "",
+        root_task: INIT_PACKAGE,
+        services: USERS_SERVICES,
+        expect: &[
+            "authd: created admin (uid 1)",
+            "authd: the stored admin password verifies",
+            "authd: accounts up: 1 (next uid 1000)",
+            "authd: done",
+        ],
+        input: &[],
+        check: Some(check_users),
+        reboot: Some(&[
+            "authd: the stored admin password verifies",
+            "authd: accounts up: 1 (next uid 1000)",
+            "authd: done",
+        ]),
+    },
+    Scenario {
+        name: "setup",
+        bios: false,
+        cmdline: "",
+        root_task: INIT_PACKAGE,
+        services: SETUP_SERVICES,
+        expect: &[
+            "authd: first boot: choose a password for the user admin",
+            "authd: a password needs at least 8 characters",
+            "authd: the two passwords differ",
+            "authd: created admin (uid 1)",
+            "authd: the stored admin password verifies",
+            "authd: done",
+        ],
+        input: SETUP_INPUT,
+        check: Some(check_no_password),
+        reboot: None,
     },
     Scenario {
         name: "panic",
@@ -1806,6 +1894,25 @@ fn check_vstore_provenance(log: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The `users` scenario's further check: the second boot finds the account the first created
+/// instead of setting up again, and the password is never on the console.
+fn check_users(log: &str) -> Result<(), String> {
+    check_no_password(log)?;
+    let (_, second) = log.split_once(REBOOT_MARK).ok_or("no second boot")?;
+    if second.contains("authd: created") {
+        return Err("the second boot set the accounts up again".into());
+    }
+    Ok(())
+}
+
+/// `authd` must never show a password, typed or supplied.
+fn check_no_password(log: &str) -> Result<(), String> {
+    match log.contains("carve-0ut") {
+        true => Err("a password appears on the console".into()),
+        false => Ok(()),
+    }
+}
+
 /// The `shell` scenario's check (P6.3): `echo 1 2 3 | count` printed `3` twice (typed, then
 /// again from the history), the typed values came out one per line with their types kept,
 /// and the last pipeline (`… | count | count`, after a backspace) printed `1`.
@@ -1913,10 +2020,15 @@ fn smoke(args: &[String]) -> Result<(), String> {
     let mut timeout = Duration::from_secs(60);
     let mut it = args.iter();
     let mut iso: Option<PathBuf> = None;
+    let mut only = Vec::new();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--release" => release = true,
             "--iso" => iso = Some(PathBuf::from(it.next().ok_or("--iso needs a path")?)),
+            "--only" => {
+                let names = it.next().ok_or("--only needs scenario names")?;
+                only = parse_only(names)?;
+            }
             "--timeout" => {
                 let secs = it
                     .next()
@@ -1929,18 +2041,40 @@ fn smoke(args: &[String]) -> Result<(), String> {
         }
     }
 
-    run_smoke(release, timeout, iso.as_deref())
+    run_smoke(release, timeout, iso.as_deref(), &only)
+}
+
+/// The scenarios `--only` names, comma-separated; a name no scenario has is an error, so a typo
+/// cannot pass by running nothing.
+fn parse_only(names: &str) -> Result<Vec<String>, String> {
+    names
+        .split(',')
+        .map(|n| match SMOKE_SCENARIOS.iter().any(|sc| sc.name == n) {
+            true => Ok(n.to_string()),
+            false => Err(format!("no smoke scenario is called `{n}`")),
+        })
+        .collect()
 }
 
 /// Runs every smoke scenario; used by both `smoke` and `test --integration`. With `iso`, boots
 /// that image instead of building one and skips scenarios that need their own kernel command line.
-fn run_smoke(release: bool, timeout: Duration, iso: Option<&Path>) -> Result<(), String> {
+/// A nonempty `only` names the scenarios to run.
+fn run_smoke(
+    release: bool,
+    timeout: Duration,
+    iso: Option<&Path>,
+    only: &[String],
+) -> Result<(), String> {
     let log_dir = target_dir().join("smoke");
     fs::create_dir_all(&log_dir).map_err(|e| format!("creating {}: {e}", log_dir.display()))?;
 
     let mut failures = Vec::new();
     let mut skipped = 0usize;
-    for sc in SMOKE_SCENARIOS {
+    let selected: Vec<&Scenario> = SMOKE_SCENARIOS
+        .iter()
+        .filter(|sc| only.is_empty() || only.iter().any(|n| n == sc.name))
+        .collect();
+    for sc in &selected {
         let iso = match iso {
             Some(p)
                 if sc.cmdline.is_empty()
@@ -2029,8 +2163,10 @@ fn run_smoke(release: bool, timeout: Duration, iso: Option<&Path>) -> Result<(),
         }
     }
     if failures.is_empty() {
-        let ran = SMOKE_SCENARIOS.len() - skipped;
-        if skipped == 0 {
+        let ran = selected.len() - skipped;
+        if !only.is_empty() {
+            println!("smoke: {ran} selected scenarios passed ({skipped} skipped)");
+        } else if skipped == 0 {
             println!("smoke: all {ran} scenarios passed");
         } else {
             println!("smoke: {ran} scenarios passed, {skipped} skipped");
@@ -2040,7 +2176,7 @@ fn run_smoke(release: bool, timeout: Duration, iso: Option<&Path>) -> Result<(),
         Err(format!(
             "smoke: {} of {} scenarios failed: {:?}",
             failures.len(),
-            SMOKE_SCENARIOS.len(),
+            selected.len(),
             failures
         ))
     }
@@ -2763,8 +2899,8 @@ fn test(args: &[String]) -> Result<(), String> {
     }
     if opts.integration {
         results.push((
-            "boot smoke (UEFI, BIOS, hello, restart, console, shell, files, history, process, blk, rand, date, vstore, panic, double fault, page fault, stack overflow, OOM)",
-            run_smoke(opts.release, opts.timeout, None)
+            "boot smoke (UEFI, BIOS, hello, restart, console, shell, files, history, process, blk, rand, date, vstore, users, setup, panic, double fault, page fault, stack overflow, OOM)",
+            run_smoke(opts.release, opts.timeout, None, &[])
                 .map(|()| format!("{} scenarios passed", SMOKE_SCENARIOS.len())),
         ));
     }
@@ -3156,6 +3292,24 @@ fn elf64_entry(bytes: &[u8]) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_test_images_carry_an_admin_password() {
+        assert!(USERS_SERVICES.contains(ADMIN_PASSWORD_FILE));
+        for services in [DEFAULT_SERVICES, SHELL_SERVICES, SETUP_SERVICES] {
+            assert!(!services.contains(ADMIN_PASSWORD_FILE));
+        }
+        let shown = format!("authd: {TEST_ADMIN_PASSWORD}");
+        assert!(check_no_password(&shown).is_err());
+        assert!(check_no_password("authd: done").is_ok());
+    }
+
+    #[test]
+    fn smoke_only_takes_known_scenarios() {
+        assert_eq!(parse_only("users,setup").unwrap(), ["users", "setup"]);
+        assert!(parse_only("users,setpu").is_err());
+        assert!(parse_only("").is_err());
+    }
 
     #[test]
     fn rfc3339_times_parse_to_unix_seconds() {

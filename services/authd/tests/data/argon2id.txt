@@ -1,0 +1,3 @@
+# Argon2id version 0x13, 7168 KiB, 5 passes, 1 lane, 32-byte hash, from argon2-cffi (the C
+# reference implementation): password, salt, hash in hex.
+password somesaltsomesalt af83a8d701af640f7911edaa9740714e33cc2ed11bd91271de927f97e3d4dadb

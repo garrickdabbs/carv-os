@@ -29,7 +29,7 @@
 //! | `principal=<uid>` | the user the service acts for, recorded in its [`identity`] (`vstore` writes it into every commit the service makes) | 0, the system |
 //! | `storage=<n>[K\|M]` | storage its principal may use in `vstore`, in bytes, KiB or MiB; 0 is no limit | 0 |
 //! | `mint` | for a `serves=` service that hands out capabilities of its own (`vstore`): its endpoint comes with `GRANT`, it gets a write-only capability to its own CSpace (slot [`OWN_CSPACE_SLOT`], [`MINT_CSPACE_SLOTS`] slots) to mint badged copies, and a read-only capability to the [`identity`] table (slot [`IDENTITY_SLOT`]) | off |
-//! | `programs=<file>[,<file>…]` | programs the service may start itself (the shell, P6.3): `svcmgr` packs those initrd files into an archive of their own (`carv-initrd`), adds [`USES_FILE`], maps it read-only at `carv_abi::init::INITRD_BASE` and passes its length as the start argument (not with `arg=`); the service gets [`PROGRAMS_CSPACE_SLOTS`] slots for its children's capabilities | none |
+//! | `programs=<file>[,<file>…]` | programs the service may start itself (the shell, P6.3), or other initrd files it reads (`authd`'s `admin-password` in test images, P7.1): `svcmgr` packs those initrd files into an archive of their own (`carv-initrd`), adds [`USES_FILE`], maps it read-only at `carv_abi::init::INITRD_BASE` and passes its length as the start argument (not with `arg=`); the service gets [`PROGRAMS_CSPACE_SLOTS`] slots for its children's capabilities | none |
 //! | `delegate` | its console and `uses=` capabilities come with `GRANT`, so it can pass them on to programs it starts (the shell, P6.3) | off |
 //! | `control` | with `uses=svc`: it may also stop services through [`SVC`], not only list them (the shell's `kill`, P6.7) | off |
 //! | `restart=no` | leave the service stopped when it ends (for programs that finish) | restart |
@@ -852,6 +852,18 @@ pub fn identity_of(
     }
 }
 
+/// The length of the `programs=` archive a service with start argument `arg` was given, or
+/// `None` if it has none and `arg` is its run number (for a service that works either way). The
+/// two cannot be confused: runs count up to [`MAX_RESTARTS`] + 1, and an archive, which always
+/// holds [`USES_FILE`], is longer than that.
+pub const fn archive_len(arg: u64) -> Option<u64> {
+    if arg > MAX_RESTARTS as u64 + 1 && arg <= carv_abi::init::INITRD_MAX_BYTES {
+        Some(arg)
+    } else {
+        None
+    }
+}
+
 /// What to do about a service whose thread ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -1172,6 +1184,18 @@ mod tests {
             exit_reason(carv_abi::thread_exit::DESTROYED),
             "was destroyed"
         );
+    }
+
+    #[test]
+    fn run_numbers_are_told_from_archive_lengths() {
+        for run in 0..=u64::from(MAX_RESTARTS) + 1 {
+            assert_eq!(archive_len(run), None);
+        }
+        let smallest = carv_initrd::build(&[(USES_FILE, b"")]).unwrap().len() as u64;
+        assert_eq!(archive_len(smallest), Some(smallest));
+        let max = carv_abi::init::INITRD_MAX_BYTES;
+        assert_eq!(archive_len(max), Some(max));
+        assert_eq!(archive_len(max + 1), None);
     }
 
     #[test]

@@ -38,6 +38,13 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P7.1: `authd`, the user account service (#105, ADR-0010).
+  - Each user is one record in `/system/users`: name, uid, groups, home, default budget and an
+    Argon2id password hash. Uids are never reused.
+  - On first boot it creates the user `admin` and `/home/admin` in one transaction. The password is
+    typed twice on the console, without an echo. Test images carry it in an initrd file instead.
+  - `cargo xtask smoke` gains the scenarios `users` and `setup`, and `--only NAME[,NAME…]` to
+    repeat single scenarios.
 - P6.7: the process coreutils (#97) as shell built-ins, since each acts with a capability the
   shell itself holds.
   - `caps` lists the shell's own capabilities as a table of `{slot, type, rights, name}`

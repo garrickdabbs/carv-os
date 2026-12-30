@@ -26,6 +26,7 @@ members = [
     "services/randd",
     "services/timed",
     "services/vstore",
+    "services/authd",
     "userland/init",
     "userland/hello",
     "userland/chatter",
@@ -73,6 +74,7 @@ default-members = [
     "services/randd",
     "services/timed",
     "services/vstore",
+    "services/authd",
 ]
 
 [workspace.package]
@@ -98,6 +100,13 @@ opt-level = 2
 # randd (P4.3) too: its virtio-rng driver is generic in the same way, so it gets the same headroom.
 [profile.dev.package.randd]
 opt-level = 2
+
+# authd (P7.1): one Argon2id hash is 35 MiB of block mixing, in a small CPU share. Unoptimized it
+# would take minutes, and its frames of several 1 KiB blocks would overflow a 16 KiB stack.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
 
 # The shell's programs (P6.5, P6.6): `svcmgr` packs every one into the shell's archive, and each
 # mapped page of it costs `svcmgr` and the shell 16 KiB of budget (`objects::PAGE_BYTES`), so
