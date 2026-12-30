@@ -283,7 +283,7 @@ carv-os/
 │   ├── netd/                  # virtio-net RX/TX and ARP (P4.2 driver half); smoltcp in P8.1
 │   ├── randd/                 # virtio-rng random numbers over IPC (P4.3)
 │   ├── timed/                 # wall-clock time from the CMOS RTC over IPC (P4.4)
-│   └── authd/                 # user records, Argon2id hashes, first-boot admin setup (P7.1); login and grants to come
+│   └── authd/                 # user records, Argon2id hashes, first-boot admin setup (P7.1), login and sessions (P7.2); grants to come
 ├── userland/
 │   ├── init/                  # minimal root task, loaded from Limine and running in ring 3 (P2.9), built on carv-rt
 │   ├── hello/                 # hello-world program on carv-rt, built separately from the kernel (P3.1); the `hello` smoke scenario boots it as the root task
@@ -363,7 +363,8 @@ locations (override with `CARV_OVMF_CODE`/`CARV_OVMF_VARS`) and falls back to `-
    `/home`, lists it with filters, copies, moves and removes, P6.5; `history` writes, overwrites, runs
    `undo --before` and checks the content and a 3-commit `log`, P6.6; `process` checks the `caps`
    table, `ps`, `date` and `uptime`, and that `kill timed` brings back run 2, P6.7), `users` (`authd` creates the admin account and its hash
-   verifies on two boots) and `setup` (the admin password typed at the prompts, P7.1), panic, double-fault, page-fault, stack-overflow and
+   verifies on two boots), `setup` (the admin password typed at the prompts, P7.1) and `login` (wrong
+   passwords refused and locked out, then a session whose `whoami` and `log` name the user, P7.2), panic, double-fault, page-fault, stack-overflow and
    out-of-memory scenarios and checks their serial output. A future
    `tests/integration` harness will drive the Phase 6 serial shell and assert its structured output.
 4. **Fuzzing (planned, P9.3)**: `cargo fuzz` targets for the CBOR decoder, vstore image parser, and
@@ -663,8 +664,8 @@ phase's interfaces are frozen.
 ### Phase 7 — Users & Authentication
 | ID | Task | AC |
 |---|---|---|
-| P7.1 | `authd`: user records in `/system/users` (one transaction per change), Argon2id hashes, first-boot setup creates the `admin` user (password from the kernel cmdline in test builds, prompt otherwise) | Record created; hash verifies — **in review** (#105): `services/authd` keeps one CBOR record per user in `/system/users` with an Argon2id hash (7 MiB, 5 passes), hands out uids that are never reused, and on first boot creates `admin` and `/home/admin` in one transaction. The password is typed twice without an echo, or comes from the initrd file `admin-password` in test images (instead of the kernel cmdline, which user space cannot read and the kernel prints; ADR-0010). The `users` smoke scenario verifies the stored hash on two boots, `setup` types the password. `authd` ends after setup until P7.2 gives it login |
-| P7.2 | `login` flow owned by `cons`/`authd`: prompt, verify, spawn shell with the user's bundle and badge; lockout after N failures | Integration: bad password rejected, good one gives a shell; `whoami` correct |
+| P7.1 | `authd`: user records in `/system/users` (one transaction per change), Argon2id hashes, first-boot setup creates the `admin` user (password from the kernel cmdline in test builds, prompt otherwise) | Record created; hash verifies — **done 2026-12-30** (#105, PR #202): `services/authd` keeps one CBOR record per user in `/system/users` with an Argon2id hash (7 MiB, 5 passes), hands out uids that are never reused, and on first boot creates `admin` and `/home/admin` in one transaction. The password is typed twice without an echo, or comes from the initrd file `admin-password` in test images (instead of the kernel cmdline, which user space cannot read and the kernel prints; ADR-0010). The `users` smoke scenario verifies the stored hash on two boots, `setup` types the password. `authd` ends after setup until P7.2 gives it login |
+| P7.2 | `login` flow owned by `cons`/`authd`: prompt, verify, spawn shell with the user's bundle and badge; lockout after N failures | Integration: bad password rejected, good one gives a shell; `whoami` correct — **in review** (#106, ADR-0011): `authd` asks for a name and a password, starts `sh` on a budget with the user's limits and with capabilities for their home directory, the console, `time` and (admins) `svc`, and asks again when it ends. `vstore`'s new `DERIVE_FOR`, open only to a service with the `login` flag, makes the home capability act for the user, so `log` names their uid. Five failures lock a name for 60 s. The `login` smoke scenario types all of it |
 | P7.3 | `useradd userdel passwd groups whoami logout` | Integration: admin adds `alice`; alice can't read `/home/admin`; alice's writes show `principal=alice` |
 | P7.4 | `grant`: time-limited attenuated capability from `authd` per policy file (`/system/policy`), recorded in history | Integration: alice is denied writing `/system/policy` until admin policy allows `grant`; the grant expires |
 | P7.5 | Multiple sessions: a second login over a TCP port (after Phase 8) or a second serial port | Two users logged in at once, isolated |
@@ -760,7 +761,7 @@ If blocked by a design question, write it up in the PR and stop rather than gues
 | P4 Drivers | **done** 4/4 (2026-12-16) | Epic #78. P4.1 `blkd` (#79): ADR-0006 PCI/DMA/shared-frame methods, `carv-pci`, `carv-virtio`, `svcmgr` `pci=`/`serves=`/`uses=`, `blk` reboot smoke scenario. P4.2 `netd` driver half (#80): virtio-net RX/TX, ARP with QEMU's gateway. P4.3 `randd` (#81): virtio-rng `GET` service, `rand` two-boot smoke scenario. P4.4 `timed` + `date` (#82): `carv-rtc`, CMOS RTC over ports 0x70–0x71, `date` smoke scenario |
 | P5 Versioned Store | done (6/6) | Epic #83. **Done:** P5.1 (#84, PR #182): on-disk format v1 spec `docs/vstore-format.md` and ADR-0007; retention default set to 7 days of every commit, then daily commits until 90 days (maintainer, 2026-12-17). P5.2 `carv-vstore-core` (#85, PR #183): format v1 over a `BlockDevice` trait, mkfs/open with A/B fallback, transactions, dedup. P5.3 crash consistency (#86, PR #184): `CrashDevice` and the crash proptests. P5.4 history API and GC (#87, PR #185, ADR-0008). P5.5 `vstore` service (#88, PR #186, ADR-0009): directory capabilities, transactions, provenance, exact storage limits. P5.6 `cargo xtask mkfs` (#89, PR #187) |
 | P6 Shell & Coreutils | **done** (7/7, 2026-12-21) | Epic #90; no iteration assigned yet — only Iterations 1–5 exist. **Done:** P6.1 `carv-value` (#91, PR #188), P6.2 `.carv_schema` (#92, PR #189), P6.3 `sh` (#93, PR #190), P6.4 operators (#94, PR #191), P6.5 file coreutils (#95, PR #192), P6.6 history coreutils (#96, PR #193), P6.7 process coreutils (#97, PR #194) |
-| P7 Users & Auth | in progress (0/5) | Epic #104 (created 2026-09-29). **In review:** P7.1 `authd` (#105, ADR-0010); no iteration assigned yet — only Iterations 1–5 exist |
+| P7 Users & Auth | in progress (1/5) | Epic #104 (created 2026-09-29). **Done:** P7.1 `authd` (#105, PR #202, ADR-0010). **In review:** P7.2 login (#106, ADR-0011); no iteration assigned yet — only Iterations 1–5 exist |
 | P8 Networking | not started | Epic #110 (created 2026-09-29); no iteration assigned yet — only Iterations 1–5 exist |
 | P9 Hardening | partial | Epic #118 (created 2026-09-29); no iteration assigned yet — only Iterations 1–5 exist. Landed early: CodeQL + Scorecard workflows (P9.7, Phase 0), reproducible builds across machines (P9.6 part, #42, 2026-09-27). P9.8 agent credentials (#144) added 2026-10-01, moved from P0.7. Rest not started |
 

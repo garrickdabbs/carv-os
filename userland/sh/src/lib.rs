@@ -418,11 +418,13 @@ pub enum Builtin {
     Uptime,
     /// `clear`: clear the screen (P6.7).
     Clear,
+    /// `whoami`: the logged-in user (P7.2).
+    Whoami,
 }
 
 impl Builtin {
     /// Every built-in.
-    pub const ALL: [Builtin; 21] = [
+    pub const ALL: [Builtin; 22] = [
         Builtin::Where,
         Builtin::Get,
         Builtin::Select,
@@ -444,6 +446,7 @@ impl Builtin {
         Builtin::Date,
         Builtin::Uptime,
         Builtin::Clear,
+        Builtin::Whoami,
     ];
 
     /// The built-in called `name`.
@@ -475,6 +478,7 @@ impl Builtin {
             Builtin::Date => "date",
             Builtin::Uptime => "uptime",
             Builtin::Clear => "clear",
+            Builtin::Whoami => "whoami",
         }
     }
 
@@ -531,6 +535,16 @@ impl Builtin {
                 .with_cap("time")
                 .with_output(Type::Duration),
             Builtin::Clear => Schema::new("clear", "Clear the screen"),
+            Builtin::Whoami => Schema::new("whoami", "Show who is logged in to this shell")
+                .with_cap("vstore")
+                .with_output(Type::Record(alloc::vec![
+                    ("name".to_string(), Type::Str),
+                    ("uid".to_string(), Type::Int),
+                    (
+                        "groups".to_string(),
+                        Type::List(alloc::boxed::Box::new(Type::Str))
+                    ),
+                ])),
             op => ops::schema(op.name()).unwrap_or_else(|| Schema::new(op.name(), "")),
         }
     }
@@ -576,6 +590,32 @@ pub trait Context {
     }
     /// Clears the screen.
     fn clear(&mut self) {}
+    /// The user logged in to this shell.
+    fn whoami(&mut self) -> Result<User, String> {
+        Err(String::from("whoami: nobody is logged in to this shell"))
+    }
+}
+
+/// Who a shell belongs to (`whoami`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct User {
+    /// The login name.
+    pub name: String,
+    /// The uid `vstore` records in the shell's commits.
+    pub uid: u64,
+    /// The user's groups.
+    pub groups: Vec<String>,
+}
+
+impl User {
+    fn to_value(&self) -> Value {
+        let groups = self.groups.iter().map(|g| Value::from(g.as_str()));
+        Value::Record(alloc::vec![
+            ("name".to_string(), Value::from(self.name.as_str())),
+            ("uid".to_string(), Value::Int(self.uid as i64)),
+            ("groups".to_string(), Value::List(groups.collect())),
+        ])
+    }
 }
 
 /// Why a built-in that needs the shell's capability `cap` cannot run.
@@ -795,6 +835,10 @@ pub fn run_builtin(
             no_args(builtin, args)?;
             ctx.clear();
             Ok(Vec::new())
+        }
+        Builtin::Whoami => {
+            no_args(builtin, args)?;
+            Ok(alloc::vec![ctx.whoami()?.to_value()])
         }
     }
 }
@@ -1033,6 +1077,13 @@ mod tests {
         fn clear(&mut self) {
             self.cleared = true;
         }
+        fn whoami(&mut self) -> Result<User, String> {
+            Ok(User {
+                name: "alice".into(),
+                uid: 1000,
+                groups: vec!["staff".into()],
+            })
+        }
     }
 
     #[test]
@@ -1086,6 +1137,15 @@ mod tests {
         assert!(run_builtin(Builtin::Uptime, &[s("x")], vec![], &mut m).is_err());
         assert_eq!(run_builtin(Builtin::Clear, &[], vec![], &mut m), Ok(vec![]));
         assert!(m.cleared);
+        assert_eq!(
+            run_builtin(Builtin::Whoami, &[], vec![], &mut m),
+            Ok(vec![rec(&[
+                ("name", s("alice")),
+                ("uid", Value::Int(1000)),
+                ("groups", Value::List(vec![s("staff")])),
+            ])])
+        );
+        assert!(run_builtin(Builtin::Whoami, &[], vec![], &mut Fake).is_err());
     }
 
     #[test]
@@ -1124,7 +1184,7 @@ mod tests {
             help,
             vec![s(
                 "built-ins: where get select sort-by take first count each to-json from-json \
-                 describe help history cd pwd caps ps kill date uptime clear\nprograms: echo\n\
+                 describe help history cd pwd caps ps kill date uptime clear whoami\nprograms: echo\n\
                  `help <command>` shows one; `<pipeline> --json` prints JSON\n"
             )]
         );

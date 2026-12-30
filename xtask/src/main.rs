@@ -11,7 +11,7 @@
 //! - `run [--release] [--bios] [--debug] [--timeout SECS] [--cmdline STR]`: boot the image in QEMU
 //!   with serial on stdio. Uses KVM when `/dev/kvm` is usable, TCG otherwise.
 //!
-//! - `smoke [--release] [--timeout SECS] [--only NAME[,NAME...]]`: boot the UEFI, BIOS, hello, restart, console, shell, files, history, process, users, setup, blk
+//! - `smoke [--release] [--timeout SECS] [--only NAME[,NAME...]]`: boot the UEFI, BIOS, hello, restart, console, shell, files, history, process, users, setup, login, blk
 //!   (two boots on one fresh data disk), panic, double-fault, page-fault, stack-overflow and
 //!   out-of-memory scenarios in QEMU and check the serial output.
 //! - `docs-gate [--base REF] [--repo PATH]`: fail when code changed without matching documentation
@@ -143,6 +143,43 @@ const USERS_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3
      timed   memory=2M cpu=500us ports=0x70:2 serves=time console\n\
      vstore  memory=16M cpu=500us serves=vstore mint uses=blk,time console\n\
      authd   memory=40M cpu=2ms uses=vstore,rand programs=admin-password console restart=no\n";
+/// The services of the `login` smoke scenario and of `run --shell`: `authd` sets the admin up on
+/// first boot, asks for a name and a password and starts `sh` for the user (P7.2). Its memory
+/// covers its own copy of the programs, password hashing and one 48 MiB session, its CPU a
+/// session's 2 ms.
+const LOGIN_SERVICES: &str = "cons    memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
+     blkd    memory=8M cpu=500us pci=1af4:1042 serves=blk console\n\
+     randd   memory=4M cpu=250us pci=1af4:1044 serves=rand console\n\
+     timed   memory=2M cpu=250us ports=0x70:2 serves=time console\n\
+     vstore  memory=16M cpu=500us serves=vstore mint uses=blk,time console\n\
+     authd   memory=112M cpu=2500us console delegate login uses=vstore,rand,time,svc control \
+     programs=sh,echo,ls,cat,mkdir,rm,cp,mv,stat,touch,write,log,undo,snapshot,diff\n";
+/// What the `login` scenario types (P7.2's acceptance criterion): the first-boot password, six
+/// attempts as a user that does not exist (the fifth locks the name), a wrong password for
+/// `admin`, the right one, then in the shell `whoami`, a file in the home directory with the
+/// principal `log` names for it, and a path that would lead out of it.
+const LOGIN_INPUT: &[Typing] = &[
+    Typing {
+        after: "New password: ",
+        pause_secs: 0,
+        bytes: b"carve-0ut-a-test\rcarve-0ut-a-test\r",
+    },
+    Typing {
+        after: "login: ",
+        pause_secs: 0,
+        bytes: b"mallory\rcarve-0ut-1\rmallory\rcarve-0ut-2\rmallory\rcarve-0ut-3\r\
+            mallory\rcarve-0ut-4\rmallory\rcarve-0ut-5\rmallory\rcarve-0ut-6\r\
+            admin\rcarve-0ut-wrong\radmim\x7fn\rcarve-0ut-a-test\r",
+    },
+    Typing {
+        after: "sh: ready (14 programs",
+        pause_secs: 0,
+        bytes: b"whoami | to-json -c\recho hello | write note\rls | get name | to-json -c\r\
+            log note | where principal == 1 | count\rcat ../../system/users/admin\r\
+            caps | where name == \"uses svc\" | count\rps | where name == authd | get state\r\
+            echo \"login\" \"done\" | to-json -c\r",
+    },
+];
 /// The initrd file `authd` takes the first-boot admin password from (`authd::PASSWORD_FILE`).
 /// [`build_initrd`] adds it, holding [`TEST_ADMIN_PASSWORD`], only to images whose services
 /// name it: never to the default or a release image.
@@ -172,7 +209,8 @@ const SETUP_INPUT: &[Typing] = &[
 const CONSOLE_SERVICES: &str = "cons memory=4M cpu=1ms console-server ports=0x3f8:8 irq=4\n\
      chat1 binary=chatter arg=1 console restart=no\n\
      chat2 binary=chatter arg=2 console restart=no\n";
-/// The `shell` and `files` smoke scenarios' (and `run --shell`'s) `svcmgr.conf`: the console,
+/// The `svcmgr.conf` of the smoke scenarios that need a shell but no login (`shell`, `files`,
+/// `history`, `process`): the console,
 /// the object store `vstore` with `blkd` and `timed` under it, and `sh`, which may start `echo`
 /// (P6.3), the file coreutils (P6.5) and the history coreutils (P6.6) and pass on its console and capabilities derived from
 /// its `vstore` root. `sh` also holds `time` for `date` and `uptime`, and `svcmgr`'s own `svc`
@@ -227,7 +265,8 @@ const HISTORY_INPUT: &[Typing] = &[
 const PROCESS_INPUT: &[Typing] = &[
     Typing {
         after: "sh: ready (14 programs",
-        pause_secs: 0,
+        // `timed` counts whole seconds: on a fast host `uptime` is still 0 without this.
+        pause_secs: 2,
         bytes: b"caps
 caps | where name == console | get rights | to-json -c
 \
@@ -1105,7 +1144,7 @@ struct RunOpts {
     iso: Option<PathBuf>,
     /// Attach this data disk instead of `target/data.img`.
     disk: Option<PathBuf>,
-    /// Boot with [`SHELL_SERVICES`]: the console and the shell.
+    /// Boot with [`LOGIN_SERVICES`]: a login on the console, then the shell.
     shell: bool,
 }
 
@@ -1162,7 +1201,7 @@ fn run(args: &[String]) -> Result<(), String> {
             p.clone()
         }
         None if opts.shell => {
-            build_image_with(opts.release, &opts.cmdline, INIT_PACKAGE, SHELL_SERVICES)?
+            build_image_with(opts.release, &opts.cmdline, INIT_PACKAGE, LOGIN_SERVICES)?
         }
         None => build_image(opts.release, &opts.cmdline)?,
     };
@@ -1640,6 +1679,24 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         reboot: None,
     },
     Scenario {
+        name: "login",
+        bios: false,
+        cmdline: "",
+        root_task: INIT_PACKAGE,
+        services: LOGIN_SERVICES,
+        expect: &[
+            "authd: created admin (uid 1)",
+            "authd: too many failed logins: wait ",
+            "authd: admin logged in (uid 1)",
+            "sh: ready (14 programs",
+            "{\"name\":\"admin\",\"uid\":1,\"groups\":[\"admin\"]}",
+            "[\"login\",\"done\"]",
+        ],
+        input: LOGIN_INPUT,
+        check: Some(check_login),
+        reboot: None,
+    },
+    Scenario {
         name: "panic",
         bios: false,
         cmdline: "panic-test",
@@ -1901,6 +1958,40 @@ fn check_users(log: &str) -> Result<(), String> {
     let (_, second) = log.split_once(REBOOT_MARK).ok_or("no second boot")?;
     if second.contains("authd: created") {
         return Err("the second boot set the accounts up again".into());
+    }
+    Ok(())
+}
+
+/// The `login` scenario's further check: six wrong passwords refused before one is accepted, the
+/// name locked after five of them, and a session that acts for its user in its home only.
+fn check_login(log: &str) -> Result<(), String> {
+    check_no_password(log)?;
+    let (before, session) = log
+        .split_once("authd: admin logged in")
+        .ok_or("nobody logged in")?;
+    let refused = before.matches("Login incorrect").count();
+    let locked = before.matches("authd: too many failed logins").count();
+    // Five wrong for mallory (the fifth locks), the sixth not even checked, one for admin.
+    if (refused, locked) != (6, 2) {
+        return Err(format!(
+            "{refused} logins refused and {locked} lock messages, not 6 and 2"
+        ));
+    }
+    let lines: Vec<&str> = session.lines().map(str::trim).collect();
+    let printed = |want: &str| lines.iter().filter(|l| **l == want).count();
+    // `ls` shows the user's own home and nothing else.
+    if printed("[\"note\"]") + printed("\"note\"") == 0 {
+        return Err("`ls` did not list exactly the home directory".into());
+    }
+    // `log note` has one commit by uid 1, and the admin's shell holds `svc` once.
+    if printed("1") != 2 {
+        return Err("`log` did not name uid 1, or the shell has no `svc`".into());
+    }
+    if printed("cat: ../../system/users/admin: a path cannot lead upwards (cd .. first)") != 1 {
+        return Err("a path out of the home directory was not refused".into());
+    }
+    if printed("running") != 1 {
+        return Err("`ps` did not show authd running".into());
     }
     Ok(())
 }
@@ -2899,7 +2990,7 @@ fn test(args: &[String]) -> Result<(), String> {
     }
     if opts.integration {
         results.push((
-            "boot smoke (UEFI, BIOS, hello, restart, console, shell, files, history, process, blk, rand, date, vstore, users, setup, panic, double fault, page fault, stack overflow, OOM)",
+            "boot smoke (UEFI, BIOS, hello, restart, console, shell, files, history, process, blk, rand, date, vstore, users, setup, login, panic, double fault, page fault, stack overflow, OOM)",
             run_smoke(opts.release, opts.timeout, None, &[])
                 .map(|()| format!("{} scenarios passed", SMOKE_SCENARIOS.len())),
         ));
@@ -3296,7 +3387,12 @@ mod tests {
     #[test]
     fn only_test_images_carry_an_admin_password() {
         assert!(USERS_SERVICES.contains(ADMIN_PASSWORD_FILE));
-        for services in [DEFAULT_SERVICES, SHELL_SERVICES, SETUP_SERVICES] {
+        for services in [
+            DEFAULT_SERVICES,
+            SHELL_SERVICES,
+            SETUP_SERVICES,
+            LOGIN_SERVICES,
+        ] {
             assert!(!services.contains(ADMIN_PASSWORD_FILE));
         }
         let shown = format!("authd: {TEST_ADMIN_PASSWORD}");

@@ -1,6 +1,6 @@
 [package]
 name = "authd"
-description = "CarvOS user account service: user records in vstore, Argon2id password hashes, first-boot admin setup (P7.1)"
+description = "CarvOS user account service: user records in vstore, Argon2id password hashes, first-boot admin setup (P7.1), login (P7.2)"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
@@ -12,6 +12,7 @@ build = "build.rs"
 # Argon2id. Only the raw hashing function: records keep salt, hash and cost as typed fields, so
 # neither PHC strings nor the crate's own allocation or random numbers are needed.
 argon2 = { version = "0.6.0", default-features = false, features = ["zeroize"] }
+carv-abi = { path = "../../crates/carv-abi" }
 carv-value = { path = "../../crates/carv-value" }
 # Clears passwords from memory once they are used.
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
@@ -22,6 +23,7 @@ carv-initrd = { path = "../../crates/carv-initrd" }
 carv-rt = { path = "../../crates/carv-rt" }
 randd = { path = "../randd" }
 svcmgr = { path = "../svcmgr" }
+timed = { path = "../timed" }
 vstore = { path = "../vstore" }
 
 [build-dependencies]

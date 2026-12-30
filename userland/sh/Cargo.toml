@@ -19,6 +19,8 @@ carv-rtc = { path = "../../crates/carv-rtc" }
 svcmgr = { path = "../../services/svcmgr" }
 
 [target.'cfg(target_os = "none")'.dependencies]
+# Whose shell this is: the session record `authd` maps in at login (P7.2).
+authd = { path = "../../services/authd" }
 carv-rt = { path = "../../crates/carv-rt" }
 # The working directory: `vstore` directory capabilities for `cd` and the programs (P6.5).
 carv-fs = { path = "../../crates/carv-fs" }

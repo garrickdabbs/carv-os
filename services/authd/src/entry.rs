@@ -1,4 +1,4 @@
-//! Reading a password from raw console input: nothing typed is ever echoed.
+//! Reading a login name or a password from raw console input. A password is never echoed.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -84,6 +84,27 @@ impl Entry {
         }
     }
 
+    /// [`feed`](Self::feed) for a line that may be seen (a login name): adds what to show for
+    /// the byte to `echo`.
+    pub fn feed_visible(&mut self, byte: u8, echo: &mut Vec<u8>) -> Option<Typed> {
+        let before = self.chars();
+        let grown = self.line.len();
+        let typed = self.feed(byte);
+        if typed.is_none() {
+            if self.line.len() > grown {
+                echo.push(byte);
+            }
+            for _ in self.chars()..before {
+                echo.extend(b"\x08 \x08");
+            }
+        }
+        typed
+    }
+
+    fn chars(&self) -> usize {
+        self.line.iter().filter(|&&b| b & 0xc0 != 0x80).count()
+    }
+
     fn finish(&mut self) -> Typed {
         let typed = match core::str::from_utf8(&self.line) {
             Ok(s) if !self.too_long => Typed::Line(Zeroizing::new(String::from(s))),
@@ -138,6 +159,20 @@ mod tests {
             [Typed::Cancelled, line("right")]
         );
         assert_eq!(typed(b"a\x1b\x01b\r"), [line("ab")]);
+    }
+
+    #[test]
+    fn visible_lines_echo_what_is_kept() {
+        let shown = |bytes: &[u8]| {
+            let (mut e, mut echo) = (Entry::new(), Vec::new());
+            for &b in bytes {
+                e.feed_visible(b, &mut echo);
+            }
+            echo
+        };
+        assert_eq!(shown(b"al\x1bice\r"), b"alice");
+        assert_eq!(shown(b"ab\x7f\x7f\x7fc"), b"ab\x08 \x08\x08 \x08c");
+        assert_eq!(shown(b"ab\x15"), b"ab\x08 \x08\x08 \x08");
     }
 
     #[test]

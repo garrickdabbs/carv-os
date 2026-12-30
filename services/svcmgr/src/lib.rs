@@ -32,6 +32,7 @@
 //! | `programs=<file>[,<file>…]` | programs the service may start itself (the shell, P6.3), or other initrd files it reads (`authd`'s `admin-password` in test images, P7.1): `svcmgr` packs those initrd files into an archive of their own (`carv-initrd`), adds [`USES_FILE`], maps it read-only at `carv_abi::init::INITRD_BASE` and passes its length as the start argument (not with `arg=`); the service gets [`PROGRAMS_CSPACE_SLOTS`] slots for its children's capabilities | none |
 //! | `delegate` | its console and `uses=` capabilities come with `GRANT`, so it can pass them on to programs it starts (the shell, P6.3) | off |
 //! | `control` | with `uses=svc`: it may also stop services through [`SVC`], not only list them (the shell's `kill`, P6.7) | off |
+//! | `login` | it may ask a minting server for capabilities that act for any user (`vstore`'s `DERIVE_FOR`): only `authd`, which checks passwords (P7.2) | off |
 //! | `restart=no` | leave the service stopped when it ends (for programs that finish) | restart |
 //! | `kill-once` | test hook: kill the service once after it reports ready, to exercise restarts | off |
 //!
@@ -74,9 +75,10 @@ pub const BINARY: &str = "svcmgr";
 /// thread, address space and CSpace.
 pub const CSPACE_SLOTS: u64 = 256;
 /// Memory `init` carves out for `svcmgr`, which pays for its own image, initrd copy and heap and
-/// for every service's budget. 160 MiB since P6.5: the initrd carries the shell's coreutils,
-/// and `svcmgr` holds both the initrd and the shell's program archive.
-pub const MEMORY_BYTES: u64 = 160 << 20;
+/// for every service's budget. 224 MiB since P7.2: the initrd carries the shell's coreutils,
+/// `svcmgr` holds both the initrd and the shell's program archive, and `authd` pays for a copy of
+/// that archive and for a user's session.
+pub const MEMORY_BYTES: u64 = 224 << 20;
 /// CPU time per 10 ms period `init` carves out for `svcmgr` (services' CPU comes out of it).
 pub const CPU_NS: u64 = 6_000_000;
 /// Of [`CPU_NS`], what `svcmgr` keeps for itself so it can always run to supervise; services
@@ -183,6 +185,8 @@ pub struct Service<'a> {
     pub delegate: bool,
     /// It may stop services through [`SVC`] (`control`).
     pub control: bool,
+    /// It may act for any user it has logged in (`login`).
+    pub login: bool,
 }
 
 /// Which PCI function a `pci=` setting names.
@@ -219,6 +223,7 @@ impl<'a> Service<'a> {
             programs: Vec::new(),
             delegate: false,
             control: false,
+            login: false,
         }
     }
 }
@@ -337,6 +342,7 @@ pub fn parse_config(text: &str) -> Result<Vec<Service<'_>>, ConfigError<'_>> {
                 None if word == "mint" => service.mint = true,
                 None if word == "delegate" => service.delegate = true,
                 None if word == "control" => service.control = true,
+                None if word == "login" => service.login = true,
                 Some(("programs", v)) => {
                     for file in v.split(',') {
                         if !is_name(file) {
@@ -386,6 +392,13 @@ pub fn parse_config(text: &str) -> Result<Vec<Service<'_>>, ConfigError<'_>> {
                 line,
                 word: "control",
                 reason: "control stops services through svc: it needs uses=svc",
+            });
+        }
+        if service.login && service.uses.is_empty() {
+            return Err(ConfigError {
+                line,
+                word: "login",
+                reason: "login acts for users at the servers it uses: it needs uses=",
             });
         }
         reserved += service.cpu_ns;
@@ -508,7 +521,8 @@ fn parse_cpu(v: &str) -> Option<u64> {
 /// |---|---|
 /// | 0..8 | badge |
 /// | 8..16 | principal (uid) |
-/// | 16..24 | budget id: the service's index in [`CONFIG_FILE`] plus 1, the same across restarts |
+/// | 16..20 | budget id: the service's index in [`CONFIG_FILE`] plus 1, the same across restarts |
+/// | 20..24 | flags: [`LOGIN`](identity::LOGIN) (P7.2) |
 /// | 24..32 | storage limit in bytes (0 = none) |
 /// | 32..64 | BLAKE3 of the binary |
 ///
@@ -521,6 +535,9 @@ pub mod identity {
     /// Entries in the table: services past this many get none.
     pub const ENTRIES: usize = TABLE_BYTES / ENTRY_BYTES;
 
+    /// Flag: the run may act for any user (`login` in [`CONFIG_FILE`](super::CONFIG_FILE)).
+    pub const LOGIN: u32 = 1;
+
     /// One badge's identity.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Identity {
@@ -528,8 +545,10 @@ pub mod identity {
         pub badge: u64,
         /// The user it acts for.
         pub principal: u64,
-        /// The budget its storage is charged to.
+        /// The budget its storage is charged to (at most 32 bits).
         pub budget: u64,
+        /// It may ask for capabilities that act for any user ([`LOGIN`]).
+        pub login: bool,
         /// Storage its principal may use, in bytes (0 = no limit).
         pub storage_bytes: u64,
         /// BLAKE3 of the program's binary, as `svcmgr` verified it.
@@ -540,7 +559,9 @@ pub mod identity {
         /// The entry's bytes.
         pub fn encode(&self) -> [u8; ENTRY_BYTES] {
             let mut out = [0; ENTRY_BYTES];
-            for (i, w) in [self.badge, self.principal, self.budget, self.storage_bytes]
+            let flags = if self.login { LOGIN } else { 0 };
+            let budget = (self.budget & u64::from(u32::MAX)) | u64::from(flags) << 32;
+            for (i, w) in [self.badge, self.principal, budget, self.storage_bytes]
                 .into_iter()
                 .enumerate()
             {
@@ -562,7 +583,8 @@ pub mod identity {
             let id = Self {
                 badge: word(0),
                 principal: word(1),
-                budget: word(2),
+                budget: word(2) & u64::from(u32::MAX),
+                login: (word(2) >> 32) as u32 & LOGIN != 0,
                 storage_bytes: word(3),
                 program,
             };
@@ -847,6 +869,7 @@ pub fn identity_of(
         badge,
         principal: service.principal,
         budget: index as u64 + 1,
+        login: service.login,
         storage_bytes: service.storage_bytes,
         program,
     }
@@ -1062,11 +1085,17 @@ mod tests {
                 badge: 42,
                 principal: 7,
                 budget: 2,
+                login: false,
                 storage_bytes: 1 << 20,
                 program: [9; 32],
             }
         );
         assert_eq!(identity::Identity::decode(&id.encode()), Some(id));
+        let authd = parse_config("s serves=vstore\na uses=vstore login\n").unwrap();
+        let login = identity_of(&authd[1], 1, 43, [9; 32]);
+        assert!(login.login && !identity_of(&authd[0], 0, 44, [9; 32]).login);
+        assert_eq!(identity::Identity::decode(&login.encode()), Some(login));
+        assert!(parse_config("a login\n").is_err());
         assert_eq!(
             identity::Identity::decode(&[0; identity::ENTRY_BYTES]),
             None,
