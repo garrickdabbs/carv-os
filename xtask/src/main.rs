@@ -265,7 +265,8 @@ const HISTORY_INPUT: &[Typing] = &[
 const PROCESS_INPUT: &[Typing] = &[
     Typing {
         after: "sh: ready (14 programs",
-        pause_secs: 0,
+        // `timed` counts whole seconds: on a fast host `uptime` is still 0 without this.
+        pause_secs: 2,
         bytes: b"caps
 caps | where name == console | get rights | to-json -c
 \

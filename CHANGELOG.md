@@ -12,6 +12,8 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   `PciTransport`, whose constructor is now `unsafe` (#199).
 
 ### Fixed
+- The `process` smoke scenario waits two seconds before it types: `uptime` counts whole seconds, so
+  a fast host could ask within the first one, get a correct 0 and fail the check (#106).
 - CI: the docs gate exempts a Dependabot PR by its author instead of `github.actor`, so pressing
   "Update branch" on one no longer makes the gate fail (#196). Dependabot now ignores `zerocopy`
   0.8.64 and later until the next toolchain bump: it had widened the `<0.8.64` bound that keeps
