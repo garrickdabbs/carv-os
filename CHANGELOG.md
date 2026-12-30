@@ -38,6 +38,17 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P7.2: login (#106, ADR-0011).
+  - `authd` asks for a name and a password on the console and starts `sh` for the user, on a budget
+    with the user's own limits. The shell's `/` is the user's home directory; an admin's shell also
+    gets `svc`. When it ends, `authd` asks again.
+  - Five wrong passwords in a row lock a name for 60 seconds. Names without an account behave the
+    same.
+  - `whoami` shell built-in: name, uid and groups.
+  - `vstore` request `DERIVE_FOR` and the `svcmgr.conf` flag `login`: a login service can derive a
+    directory capability that acts for a user, so `log` names the user and `sh`'s hash.
+  - `cargo xtask run --shell` now starts with the login (first boot asks for an admin password), and
+    `cargo xtask smoke` gains the scenario `login`. `svcmgr`'s memory limit is 224 MiB (was 160).
 - P7.1: `authd`, the user account service (#105, ADR-0010).
   - Each user is one record in `/system/users`: name, uid, groups, home, default budget and an
     Argon2id password hash. Uids are never reused.

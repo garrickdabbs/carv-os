@@ -229,6 +229,7 @@ fn every_operator_has_a_golden_file() {
                 | Builtin::Date
                 | Builtin::Uptime
                 | Builtin::Clear
+                | Builtin::Whoami
         );
         assert_eq!(
             CASES.iter().any(|(op, _)| *op == b.name()),

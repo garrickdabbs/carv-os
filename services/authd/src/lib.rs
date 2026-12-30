@@ -1,5 +1,6 @@
-//! `authd`, the CarvOS user account service (P7.1): user records, password hashes and password
-//! entry, pure and unit-tested on the host. The program is `main.rs`; the design is ADR-0010.
+//! `authd`, the CarvOS user account and login service (P7.1, P7.2): user records, password hashes,
+//! password entry, lockout and session records, pure and unit-tested on the host. The program is
+//! `main.rs`; the design is ADR-0010 (accounts) and ADR-0011 (login).
 //!
 //! # Accounts in `vstore`
 //!
@@ -18,6 +19,20 @@
 //! is asked for on the console, or taken from the file [`PASSWORD_FILE`] in the `programs=`
 //! archive `svcmgr` maps, which only test images carry. If the directory exists, setup never
 //! runs again, whatever it holds.
+//!
+//! # Login
+//!
+//! With `sh` in its `programs=` archive, `authd` owns the console between sessions: it asks for a
+//! name and a password, and after [`MAX_FAILURES`](lockout::MAX_FAILURES) wrong ones in a row
+//! refuses that name for a while ([`lockout`]). A right one starts the user's shell on a budget
+//! of the user's size, holding only:
+//!
+//! - the console, and `time`;
+//! - a `vstore` capability for the user's home directory, which the shell shows as `/`, acting
+//!   for the user's uid under the user's storage limit (`vstore`'s `DERIVE_FOR`);
+//! - for members of the group [`ADMIN`], `svc`: listing and stopping services.
+//!
+//! When the shell ends, everything its budget paid for is destroyed and `authd` asks again.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -30,7 +45,9 @@ extern crate alloc;
 extern crate std;
 
 pub mod entry;
+pub mod lockout;
 pub mod password;
+pub mod session;
 pub mod user;
 
 pub use password::{Cost, PasswordHash};

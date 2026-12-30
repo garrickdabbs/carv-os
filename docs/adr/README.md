@@ -20,3 +20,4 @@ Format (Michael Nygard's): **Context** — what forces the decision; **Decision*
 | [0008](0008-vstore-v1-gc-and-allocation-rules.md) | vstore v1 writer rules for GC, snapshots and space (P5.4) | Proposed |
 | [0009](0009-vstore-service-capabilities-and-provenance.md) | vstore service: directory capabilities, provenance from `svcmgr`'s identity table, storage charges (P5.5) | Proposed |
 | [0010](0010-user-accounts-and-authd.md) | User accounts in vstore, Argon2id hashes and first-boot setup (P7.1) | Proposed |
+| [0011](0011-login-and-sessions.md) | Login, user sessions and acting for a user in vstore (P7.2) | Proposed |

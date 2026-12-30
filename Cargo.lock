@@ -39,12 +39,14 @@ name = "authd"
 version = "0.1.1"
 dependencies = [
  "argon2",
+ "carv-abi",
  "carv-fs",
  "carv-initrd",
  "carv-rt",
  "carv-value",
  "randd",
  "svcmgr",
+ "timed",
  "vstore",
  "zeroize",
 ]
@@ -890,6 +892,7 @@ dependencies = [
 name = "sh"
 version = "0.1.1"
 dependencies = [
+ "authd",
  "carv-elf",
  "carv-fs",
  "carv-initrd",

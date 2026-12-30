@@ -23,6 +23,10 @@
 //!   copy. A derived capability keeps the identity of the one it came from. Paths can only lead downwards
 //!   (`.` and `..` are refused), so a subtree capability never reaches outside its directory,
 //!   and no capability can remove, move or replace its own directory.
+//! - [`DERIVE_FOR`] is `DERIVE` for someone else: the new capability acts for the principal,
+//!   storage limit and program hash in the request. Only a service `svcmgr.conf` marks `login`
+//!   may ask, through the capability `svcmgr` gave it: `authd`, once it has checked the
+//!   user's password (P7.2, ADR-0011). What it derives cannot ask again.
 //! - A capability names a directory, not a path: once a commit removes or renames that
 //!   directory (or one above it), every capability minted for it is forgotten, with its open
 //!   transaction, and its badge is refused from then on. Whatever takes the path later is a
@@ -78,6 +82,7 @@
 //! | [`ABORT`] | — | — | — | — |
 //! | [`LOG`] | path len, commits to skip | path | records returned, more (0/1) | [`LogRecord`]s |
 //! | [`DERIVE`] | path len, rights ([`RIGHT_WRITE`], [`RIGHT_HISTORY`]) | path | — (carries the new capability) | — |
+//! | [`DERIVE_FOR`] | path len, rights, principal, storage limit | path, program hash (32 bytes) | — (carries the new capability) | — |
 //! | [`READ_AT`] | path len, offset, [`At`] how, time | path, commit ID¹ | bytes read, file size | the bytes |
 //! | [`STAT_AT`] | path len, [`At`] how, time | path, commit ID¹ | kind, size, mtime | — |
 //! | [`LIST_AT`] | path len, first entry, [`At`] how, time | path, commit ID¹ | entries returned, entries in all | [`ListRecord`]s |
@@ -167,6 +172,9 @@ pub const UNDO: u64 = 19;
 pub const SNAPSHOT: u64 = 20;
 /// Request: the volume's snapshots.
 pub const SNAPSHOTS: u64 = 21;
+/// Request: a narrower capability that acts for a given user ([`DERIVE`] by a `login` service,
+/// P7.2).
+pub const DERIVE_FOR: u64 = 22;
 /// Reply: done.
 pub const OK: u64 = 0x100;
 /// Reply: failed; word 0 is a [`Status`].
@@ -268,7 +276,7 @@ pub enum Status {
     /// The disk failed or the volume is damaged.
     IoError = 17,
     /// The request needs a capability for the volume's root that reaches its whole history
-    /// ([`SNAPSHOT`], [`SNAPSHOTS`]).
+    /// ([`SNAPSHOT`], [`SNAPSHOTS`]), or one of a `login` service ([`DERIVE_FOR`]).
     NotPermitted = 18,
 }
 
@@ -921,9 +929,35 @@ impl<D: BlockDevice> Vstore<D> {
                 let more = entries.len() > per_call;
                 ok(&[count, u64::from(more)])
             }
-            DERIVE => {
-                let rel = text(buffer, 0, w(0)?)?;
+            DERIVE | DERIVE_FOR => {
+                let len = w(0)?;
+                let rel = text(buffer, 0, len)?;
                 let rights = w(1)?;
+                let identity = if request.label == DERIVE_FOR {
+                    // Never through a minted capability, whoever it was derived from: that one
+                    // can be passed on.
+                    if badge & MINTED != 0 || !cap.identity.login {
+                        return Err(Status::NotPermitted);
+                    }
+                    let principal = w(2)?;
+                    if principal == 0 {
+                        // The system itself is not a user who can log in.
+                        return Err(Status::BadRequest);
+                    }
+                    let program = bytes(buffer, len, 32)?;
+                    Identity {
+                        principal,
+                        storage_bytes: w(3)?,
+                        program: program.try_into().map_err(|_| Status::BadRequest)?,
+                        login: false,
+                        ..cap.identity
+                    }
+                } else {
+                    Identity {
+                        login: false,
+                        ..cap.identity
+                    }
+                };
                 if rights & !(RIGHT_WRITE | RIGHT_HISTORY) != 0 {
                     return Err(Status::BadRequest);
                 }
@@ -942,7 +976,7 @@ impl<D: BlockDevice> Vstore<D> {
                 let new = Cap {
                     root,
                     writable,
-                    identity: cap.identity,
+                    identity,
                     history_after: if rights & RIGHT_HISTORY != 0 {
                         cap.history_after
                     } else {

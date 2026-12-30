@@ -132,6 +132,11 @@ impl Dir {
         Ok(m.words[2] != 0)
     }
 
+    /// The uid this capability acts for: whom its commits name.
+    pub fn principal(&mut self) -> Result<u64, Status> {
+        Ok(self.call(vstore::INFO, &[], &[])?.words[0])
+    }
+
     /// `path`'s metadata.
     pub fn stat(&mut self, path: &str) -> Result<Stat, Status> {
         let m = self.path(vstore::STAT, path)?;
@@ -285,6 +290,34 @@ impl Dir {
             vstore::DERIVE,
             &[path.as_bytes()],
             &[path.len() as u64, rights],
+        )?;
+        if m.info.caps() != 1 {
+            return Err(Status::BadRequest);
+        }
+        Ok(m.caps[0])
+    }
+}
+
+/// Whom a capability from [`Dir::derive_for`] acts for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Session {
+    /// The user's uid (not 0).
+    pub uid: u64,
+    /// The user's storage limit in bytes (0 = none).
+    pub storage_bytes: u64,
+    /// BLAKE3 of the program that will hold it (the user's shell).
+    pub program: [u8; 32],
+}
+
+impl Dir {
+    /// A writable capability for the directory `path`, with its whole history, that acts for
+    /// `who` (only for a `login` service, P7.2); returns the slot it landed in.
+    pub fn derive_for(&mut self, path: &str, who: &Session) -> Result<u64, Status> {
+        let rights = vstore::RIGHT_WRITE | vstore::RIGHT_HISTORY;
+        let m = self.call(
+            vstore::DERIVE_FOR,
+            &[path.as_bytes(), &who.program],
+            &[path.len() as u64, rights, who.uid, who.storage_bytes],
         )?;
         if m.info.caps() != 1 {
             return Err(Status::BadRequest);

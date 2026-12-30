@@ -4,6 +4,8 @@ use std::vec;
 
 const ALICE: u64 = 7;
 const BOB: u64 = 9;
+/// The service that logs users in.
+const AUTHD: u64 = 11;
 
 fn identity(badge: u64) -> Option<Identity> {
     match badge {
@@ -11,6 +13,7 @@ fn identity(badge: u64) -> Option<Identity> {
             badge,
             principal: 1000,
             budget: 3,
+            login: false,
             storage_bytes: 0,
             program: [0xa1; 32],
         }),
@@ -18,8 +21,17 @@ fn identity(badge: u64) -> Option<Identity> {
             badge,
             principal: 1001,
             budget: 4,
+            login: false,
             storage_bytes: 64 << 10,
             program: [0xb0; 32],
+        }),
+        AUTHD => Some(Identity {
+            badge,
+            principal: 0,
+            budget: 5,
+            login: true,
+            storage_bytes: 0,
+            program: [0xad; 32],
         }),
         _ => None,
     }
@@ -159,6 +171,63 @@ impl Harness {
             Outcome::Attach => panic!("attach"),
         }
     }
+}
+
+/// A logged-in user's capability: its commits carry the user and the shell's hash, it stays in
+/// the home directory and under the user's storage limit, and only `login` may ask for one.
+#[test]
+fn a_login_service_derives_capabilities_that_act_for_a_user() {
+    let mut h = Harness::new();
+    h.mkdir(AUTHD, "home");
+    h.mkdir(AUTHD, "home/carol");
+    let ask = |h: &mut Harness, badge, uid| {
+        let path = b"home/carol";
+        let words = [
+            path.len() as u64,
+            RIGHT_WRITE | RIGHT_HISTORY,
+            uid,
+            32 << 10,
+        ];
+        h.call(badge, DERIVE_FOR, &[path, &[0x5e; 32]], &words)
+    };
+    let refused = |o: Outcome| match o {
+        Outcome::Reply(m) => reply(&m).unwrap_err(),
+        other => panic!("{other:?}"),
+    };
+    let o = ask(&mut h, ALICE, 1002);
+    assert_eq!(refused(o), Status::NotPermitted);
+    let o = ask(&mut h, AUTHD, 0);
+    assert_eq!(refused(o), Status::BadRequest);
+    // Not even through a capability derived from the login service's own.
+    let own = h.derive(AUTHD, "", RIGHT_WRITE).unwrap();
+    let o = ask(&mut h, own, 1002);
+    assert_eq!(refused(o), Status::NotPermitted);
+
+    let Outcome::Mint { badge: carol } = ask(&mut h, AUTHD, 1002) else {
+        panic!("not minted")
+    };
+    let info = h.ok(carol, INFO, &[], &[]);
+    assert_eq!((info.words[0], info.words[4]), (1002, 32 << 10));
+    h.write(carol, "note", b"hello", REPLACE).unwrap();
+    let log = h.log(carol, "note");
+    assert_eq!((log[0].principal, log[0].program), (1002, [0x5e; 32]));
+    assert_eq!(h.read(AUTHD, "home/carol/note").unwrap(), b"hello");
+    assert_eq!(h.read(carol, "../x"), Err(Status::InvalidPath));
+    let big = [7; 3000];
+    h.ok(carol, BEGIN, &[], &[]);
+    for i in 0..12u8 {
+        let name = [b'a' + i];
+        let mut data = big;
+        data[0] = i;
+        let path = core::str::from_utf8(&name).unwrap();
+        h.write(carol, path, &data, REPLACE).unwrap();
+    }
+    assert_eq!(h.status(carol, COMMIT, &[], &[0]), Status::OverQuota);
+    // Its own derived capabilities (the shell's programs) still act for the user.
+    let sub = h.derive(carol, "", RIGHT_WRITE).unwrap();
+    assert_eq!(h.ok(sub, INFO, &[], &[]).words[0], 1002);
+    let o = ask(&mut h, carol, 1);
+    assert_eq!(refused(o), Status::NotPermitted);
 }
 
 /// The P5.5 acceptance check: a file written by user A shows A's principal and the writing

@@ -23,6 +23,7 @@ mod shell {
     use alloc::string::{String, ToString};
     use alloc::vec::Vec;
 
+    use authd::session::{self, Session};
     use carv_fs::client::{self, Dir};
     use carv_fs::{CAP_READ, CAP_WRITE, CWD_SLOT, EntryKind};
     use carv_initrd::Initrd;
@@ -33,7 +34,7 @@ mod shell {
     use carv_rt::{console, println, runtime, sys};
     use carv_value::schema::Schema;
     use carv_value::{Value, cbor};
-    use sh::{Builtin, CapRow, Context, LineEditor, PROMPT, Stage};
+    use sh::{Builtin, CapRow, Context, LineEditor, PROMPT, Stage, User};
     use svcmgr::control;
 
     /// The console capability (`svcmgr::CONSOLE_SLOT`), with `GRANT` under `delegate`.
@@ -75,6 +76,8 @@ mod shell {
         owed: Option<Message>,
         /// The `vstore` root capability `svcmgr` gave (`uses=vstore`), if any.
         root: Option<Dir>,
+        /// Who logged in, if `authd` started this shell.
+        session: Option<Session>,
         /// The working directory, absolute (`/home`).
         cwd: String,
         /// Capabilities derived for directories programs worked in, by path below the root
@@ -92,7 +95,7 @@ mod shell {
             self.archive
                 .files()
                 .map(|f| f.name.to_string())
-                .filter(|n| !n.starts_with('.'))
+                .filter(|n| is_command(n))
                 .collect()
         }
 
@@ -188,6 +191,21 @@ mod shell {
             // Cursor home, then erase the whole screen (ANSI).
             let _ = console::write_now(b"\x1b[H\x1b[2J");
         }
+
+        fn whoami(&mut self) -> Result<User, String> {
+            let (Some(session), Some(root)) = (&self.session, &mut self.root) else {
+                return Err(String::from("whoami: nobody is logged in to this shell"));
+            };
+            // The uid that counts is the one `vstore` records for this shell's changes.
+            let uid = root
+                .principal()
+                .map_err(|e| carv_fs::failure("whoami", "vstore", e))?;
+            Ok(User {
+                name: session.name.clone(),
+                uid,
+                groups: session.groups.clone(),
+            })
+        }
     }
 
     impl Shell {
@@ -241,9 +259,15 @@ mod shell {
             .unwrap_or_default()
     }
 
-    /// A program image from the archive (not the `.uses` manifest).
+    /// Whether an archive file is a program to run: not the `.uses` manifest, nor the shell
+    /// itself, which is in the archive `authd` starts users' shells from.
+    fn is_command(name: &str) -> bool {
+        !name.starts_with('.') && name != "sh"
+    }
+
+    /// A program image from the archive ([`is_command`]).
     fn program<'a>(archive: &Initrd<'a>, name: &str) -> Option<&'a [u8]> {
-        if name.starts_with('.') {
+        if !is_command(name) {
             return None;
         }
         archive.find(name).map(|f| f.data)
@@ -252,7 +276,7 @@ mod shell {
     /// Sets up, then reads and runs lines forever.
     pub fn main() {
         console::set_console_cap(CONSOLE);
-        let len = runtime::start_arg();
+        let (len, session_len) = session::split_arg(runtime::start_arg());
         if len == 0 || len > init::INITRD_MAX_BYTES {
             println!("sh: no program archive (start me with programs=)");
             return;
@@ -274,11 +298,30 @@ mod shell {
             println!("sh: {} fails its BLAKE3 check; stopping", f.name);
             return;
         }
-        let uses: Vec<String> = archive
-            .find(svcmgr::USES_FILE)
-            .and_then(|f| core::str::from_utf8(f.data).ok())
-            .map(|t| t.lines().map(ToString::to_string).collect())
-            .unwrap_or_default();
+        let session = if session_len == 0 {
+            None
+        } else {
+            // SAFETY: `authd` mapped `session_len` bytes read-only at SESSION_VA before
+            // starting us and nothing unmaps or writes them while we run; the range lies
+            // between the archive and the heap, so no Rust object aliases it.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(session::SESSION_VA as *const u8, session_len as usize)
+            };
+            let Some(s) = Session::decode(bytes) else {
+                println!("sh: damaged session record");
+                return;
+            };
+            Some(s)
+        };
+        // A user's shell holds what its session lists; the archive's manifest is authd's.
+        let uses: Vec<String> = match &session {
+            Some(s) => s.uses.clone(),
+            None => archive
+                .find(svcmgr::USES_FILE)
+                .and_then(|f| core::str::from_utf8(f.data).ok())
+                .map(|t| t.lines().map(ToString::to_string).collect())
+                .unwrap_or_default(),
+        };
         let mut slots = SlotAllocator::new(FIRST_OWN_SLOT, (SLOTS - FIRST_OWN_SLOT) as usize);
         let (Some(endpoint), Some(exits), Some(watcher)) = (
             create(&mut slots, ObjectType::Endpoint),
@@ -303,6 +346,7 @@ mod shell {
             archive,
             uses,
             root,
+            session,
             cwd: String::from("/"),
             dir_caps: BTreeMap::new(),
             editor: LineEditor::new(),
