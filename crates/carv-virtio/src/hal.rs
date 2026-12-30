@@ -116,8 +116,12 @@ pub fn open(slot: u64) -> Result<PciTransport, OpenError> {
         device: 0,
         function: 0,
     };
-    let mut transport =
-        PciTransport::new::<CarvHal, _>(&mut root, function).map_err(OpenError::Virtio)?;
+    // SAFETY: this process creates one transport at most: a second `open` fails at
+    // `pci_dma_map` above, because the kernel refuses to map over the bounce pool, which stays
+    // mapped until the process ends. Nothing else here touches the device while a driver uses
+    // the transport: `root` goes unused, and the command register is written before it returns.
+    let mut transport = unsafe { PciTransport::new::<CarvHal, _>(&mut root, function) }
+        .map_err(OpenError::Virtio)?;
     // Virtio 1.2 §4.1.4.3.1: after writing 0 to `device_status` the driver waits until it
     // reads back 0, which means the reset (and any DMA it stops) is complete.
     transport.set_status(DeviceStatus::empty());
@@ -143,9 +147,14 @@ pub struct CarvHal;
 // SAFETY: `dma_alloc` returns pages the kernel just mapped for this process alone, zeroed, page
 // aligned and physically contiguous, at addresses never handed out twice; `mmio_phys_to_virt`
 // only returns addresses inside BARs mapped by `open`; `share` hands the device a bounce range
-// no other buffer uses until `unshare` returns it.
+// no other buffer uses until `unshare` returns it. `access_platform` changes nothing: CarvOS
+// programs no IOMMU, so the device uses physical addresses either way.
 unsafe impl Hal for CarvHal {
-    fn dma_alloc(pages: usize, _direction: BufferDirection) -> (PhysAddr, NonNull<u8>) {
+    fn dma_alloc(
+        pages: usize,
+        _direction: BufferDirection,
+        _access_platform: bool,
+    ) -> (PhysAddr, NonNull<u8>) {
         with_device(|d| {
             let va = d.next_dma;
             let phys = sys::pci_dma_map(d.slot, va, pages as u64, Space::Own)
@@ -158,7 +167,12 @@ unsafe impl Hal for CarvHal {
         })
     }
 
-    unsafe fn dma_dealloc(_paddr: PhysAddr, _vaddr: NonNull<u8>, _pages: usize) -> i32 {
+    unsafe fn dma_dealloc(
+        _paddr: PhysAddr,
+        _vaddr: NonNull<u8>,
+        _pages: usize,
+        _access_platform: bool,
+    ) -> i32 {
         // DMA pages stay mapped until the process ends (the kernel refuses to unmap them while
         // the device might write to them); devices are set up once per run, so nothing grows.
         0
@@ -180,7 +194,11 @@ unsafe impl Hal for CarvHal {
         })
     }
 
-    unsafe fn share(buffer: NonNull<[u8]>, direction: BufferDirection) -> PhysAddr {
+    unsafe fn share(
+        buffer: NonNull<[u8]>,
+        direction: BufferDirection,
+        _access_platform: bool,
+    ) -> PhysAddr {
         let len = buffer.len();
         with_device(|d| {
             let offset = d
@@ -200,7 +218,12 @@ unsafe impl Hal for CarvHal {
         })
     }
 
-    unsafe fn unshare(paddr: PhysAddr, buffer: NonNull<[u8]>, direction: BufferDirection) {
+    unsafe fn unshare(
+        paddr: PhysAddr,
+        buffer: NonNull<[u8]>,
+        direction: BufferDirection,
+        _access_platform: bool,
+    ) {
         let len = buffer.len();
         with_device(|d| {
             let offset = (paddr - d.pool_phys) as usize;
