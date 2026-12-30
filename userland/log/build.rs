@@ -6,6 +6,9 @@ use carv_value::schema::{Arg, Schema, Type};
 /// working directory.
 const CAP_READ: &str = "vstore:read";
 
+/// `authd::request::CAP_NAMES`: the shell passes on its capability to look up user names.
+const CAP_NAMES: &str = "auth:names";
+
 /// The command schema `carv_rt::entry!` embeds in the `.carv_schema` section (P6.2).
 fn schema() -> Schema {
     Schema::new(
@@ -20,13 +23,15 @@ fn schema() -> Schema {
     .with_output(Type::Table(vec![
         ("commit".into(), Type::Str),
         ("time".into(), Type::Time),
-        ("principal".into(), Type::Int),
+        // The user's name, or the uid if nobody has it (any more).
+        ("principal".into(), Type::Any),
         ("program".into(), Type::Str),
         ("kind".into(), Type::Str),
         ("size".into(), Type::Size),
         ("new_bytes".into(), Type::Size),
     ]))
     .with_cap(CAP_READ)
+    .with_cap(CAP_NAMES)
 }
 
 fn main() {

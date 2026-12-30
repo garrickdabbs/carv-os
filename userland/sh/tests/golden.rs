@@ -230,6 +230,11 @@ fn every_operator_has_a_golden_file() {
                 | Builtin::Uptime
                 | Builtin::Clear
                 | Builtin::Whoami
+                | Builtin::UserAdd
+                | Builtin::UserDel
+                | Builtin::Passwd
+                | Builtin::Groups
+                | Builtin::Logout
         );
         assert_eq!(
             CASES.iter().any(|(op, _)| *op == b.name()),

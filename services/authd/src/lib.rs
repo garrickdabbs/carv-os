@@ -1,6 +1,6 @@
-//! `authd`, the CarvOS user account and login service (P7.1, P7.2): user records, password hashes,
-//! password entry, lockout and session records, pure and unit-tested on the host. The program is
-//! `main.rs`; the design is ADR-0010 (accounts) and ADR-0011 (login).
+//! `authd`, the CarvOS user account and login service (P7.1 to P7.3): user records, password hashes,
+//! password entry, lockout, session records and account commands, pure and unit-tested on the host. The program is
+//! `main.rs`; the design is ADR-0010 (accounts), ADR-0011 (login) and ADR-0012 (account commands).
 //!
 //! # Accounts in `vstore`
 //!
@@ -30,9 +30,11 @@
 //! - the console, and `time`;
 //! - a `vstore` capability for the user's home directory, which the shell shows as `/`, acting
 //!   for the user's uid under the user's storage limit (`vstore`'s `DERIVE_FOR`);
+//! - `auth`, this service, for the account commands ([`request`]), and a capability that only
+//!   turns uids into names;
 //! - for members of the group [`ADMIN`], `svc`: listing and stopping services.
 //!
-//! When the shell ends, everything its budget paid for is destroyed and `authd` asks again.
+//! While the shell runs, `authd` serves those commands. When it ends, everything its budget paid for is destroyed and `authd` asks again.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -47,6 +49,7 @@ extern crate std;
 pub mod entry;
 pub mod lockout;
 pub mod password;
+pub mod request;
 pub mod session;
 pub mod user;
 

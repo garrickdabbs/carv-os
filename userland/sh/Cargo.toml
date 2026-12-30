@@ -17,10 +17,11 @@ carv-elf = { path = "../../crates/carv-elf" }
 carv-rtc = { path = "../../crates/carv-rtc" }
 # `ps` and `kill` speak svcmgr's `svc` protocol (P6.7); also its slot numbers.
 svcmgr = { path = "../../services/svcmgr" }
+# The account commands (P7.3), and whose shell this is: the session record `authd` maps in at
+# login (P7.2).
+authd = { path = "../../services/authd" }
 
 [target.'cfg(target_os = "none")'.dependencies]
-# Whose shell this is: the session record `authd` maps in at login (P7.2).
-authd = { path = "../../services/authd" }
 carv-rt = { path = "../../crates/carv-rt" }
 # The working directory: `vstore` directory capabilities for `cd` and the programs (P6.5).
 carv-fs = { path = "../../crates/carv-fs" }

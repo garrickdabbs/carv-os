@@ -1,6 +1,6 @@
 [package]
 name = "authd"
-description = "CarvOS user account service: user records in vstore, Argon2id password hashes, first-boot admin setup (P7.1), login (P7.2)"
+description = "CarvOS user account service: user records in vstore, Argon2id password hashes, first-boot admin setup (P7.1), login (P7.2), account commands (P7.3)"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
@@ -13,6 +13,8 @@ build = "build.rs"
 # neither PHC strings nor the crate's own allocation or random numbers are needed.
 argon2 = { version = "0.6.0", default-features = false, features = ["zeroize"] }
 carv-abi = { path = "../../crates/carv-abi" }
+# How a command travels in messages (`pipe`'s pure half).
+carv-rt = { path = "../../crates/carv-rt" }
 carv-value = { path = "../../crates/carv-value" }
 # Clears passwords from memory once they are used.
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
@@ -20,7 +22,6 @@ zeroize = { version = "1", default-features = false, features = ["alloc"] }
 [target.'cfg(target_os = "none")'.dependencies]
 carv-fs = { path = "../../crates/carv-fs" }
 carv-initrd = { path = "../../crates/carv-initrd" }
-carv-rt = { path = "../../crates/carv-rt" }
 randd = { path = "../randd" }
 svcmgr = { path = "../svcmgr" }
 timed = { path = "../timed" }

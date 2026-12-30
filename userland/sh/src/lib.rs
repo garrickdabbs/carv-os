@@ -12,7 +12,9 @@
 //!   process coreutils (P6.7): `caps` lists the shell's own capabilities ([`CapRow`]), `ps` and
 //!   `kill` list and stop services through `svcmgr`'s `svc` endpoint, `date` and `uptime` ask
 //!   `timed`, and `clear` clears the screen. They are built in because each acts with a
-//!   capability the shell itself holds.
+//!   capability the shell itself holds. So are the user commands: `whoami` (P7.2), and `useradd`,
+//!   `userdel`, `passwd`, `groups` and `logout` (P7.3), which ask `authd`
+//!   (`authd::request::Command`); `authd` reads any password itself.
 //! - [`output`]: what a pipeline's values look like at the end: rendered by
 //!   `carv_value::render`, or JSON with `--json`.
 //!
@@ -37,6 +39,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
+use authd::request::{AUTH, Command, MAX_GROUPS};
+use authd::user::is_name;
 use carv_value::schema::{Arg, Schema, Type};
 use carv_value::{Value, json, render};
 use svcmgr::control::Row;
@@ -420,11 +424,21 @@ pub enum Builtin {
     Clear,
     /// `whoami`: the logged-in user (P7.2).
     Whoami,
+    /// `useradd <name> [<group>…]`: add a user (P7.3).
+    UserAdd,
+    /// `userdel <name> [-r]`: delete a user (P7.3).
+    UserDel,
+    /// `passwd [<name>]`: change a password (P7.3).
+    Passwd,
+    /// `groups [<name>]`: a user's groups (P7.3).
+    Groups,
+    /// `logout`: end the session (P7.3).
+    Logout,
 }
 
 impl Builtin {
     /// Every built-in.
-    pub const ALL: [Builtin; 22] = [
+    pub const ALL: [Builtin; 27] = [
         Builtin::Where,
         Builtin::Get,
         Builtin::Select,
@@ -447,6 +461,11 @@ impl Builtin {
         Builtin::Uptime,
         Builtin::Clear,
         Builtin::Whoami,
+        Builtin::UserAdd,
+        Builtin::UserDel,
+        Builtin::Passwd,
+        Builtin::Groups,
+        Builtin::Logout,
     ];
 
     /// The built-in called `name`.
@@ -479,6 +498,11 @@ impl Builtin {
             Builtin::Uptime => "uptime",
             Builtin::Clear => "clear",
             Builtin::Whoami => "whoami",
+            Builtin::UserAdd => "useradd",
+            Builtin::UserDel => "userdel",
+            Builtin::Passwd => "passwd",
+            Builtin::Groups => "groups",
+            Builtin::Logout => "logout",
         }
     }
 
@@ -545,6 +569,43 @@ impl Builtin {
                         Type::List(alloc::boxed::Box::new(Type::Str))
                     ),
                 ])),
+            Builtin::UserAdd => Schema::new(
+                "useradd",
+                "Add a user; authd asks for the password (admins only)",
+            )
+            .with_arg(Arg::positional("name", Type::Str, "The new user").required())
+            .with_arg(Arg::positional(
+                "groups",
+                Type::Str,
+                "Groups to put the user in (`admin` makes an administrator)",
+            ))
+            .with_cap(AUTH)
+            .with_output(Type::Str),
+            Builtin::UserDel => Schema::new(
+                "userdel",
+                "Delete a user, keeping the files as /home/<name>.<uid> (admins only)",
+            )
+            .with_arg(Arg::positional("name", Type::Str, "The user").required())
+            .with_arg(Arg::switch("remove", "Delete the user's files too (or -r)"))
+            .with_cap(AUTH)
+            .with_output(Type::Str),
+            Builtin::Passwd => Schema::new("passwd", "Change a password; authd asks for it")
+                .with_arg(Arg::positional(
+                    "name",
+                    Type::Str,
+                    "The user (default: you; others: admins only)",
+                ))
+                .with_cap(AUTH)
+                .with_output(Type::Str),
+            Builtin::Groups => Schema::new("groups", "List the groups a user is in")
+                .with_arg(Arg::positional(
+                    "name",
+                    Type::Str,
+                    "The user (default: you; others: admins only)",
+                ))
+                .with_cap(AUTH)
+                .with_output(Type::List(alloc::boxed::Box::new(Type::Str))),
+            Builtin::Logout => Schema::new("logout", "End this session"),
             op => ops::schema(op.name()).unwrap_or_else(|| Schema::new(op.name(), "")),
         }
     }
@@ -593,6 +654,14 @@ pub trait Context {
     /// The user logged in to this shell.
     fn whoami(&mut self) -> Result<User, String> {
         Err(String::from("whoami: nobody is logged in to this shell"))
+    }
+    /// Has `authd` run an account command.
+    fn account(&mut self, command: &Command) -> Result<Value, String> {
+        Err(no_cap(command.verb(), AUTH))
+    }
+    /// Ends the shell once this line is done.
+    fn logout(&mut self) -> Result<(), String> {
+        Err(String::from("logout: nobody is logged in to this shell"))
     }
 }
 
@@ -840,7 +909,65 @@ pub fn run_builtin(
             no_args(builtin, args)?;
             Ok(alloc::vec![ctx.whoami()?.to_value()])
         }
+        Builtin::UserAdd | Builtin::UserDel | Builtin::Passwd | Builtin::Groups => {
+            let command = account_command(builtin, args)?;
+            match ctx.account(&command)? {
+                Value::List(values) => Ok(values),
+                v => Ok(alloc::vec![v]),
+            }
+        }
+        Builtin::Logout => {
+            no_args(builtin, args)?;
+            ctx.logout()?;
+            Ok(Vec::new())
+        }
     }
+}
+
+/// The account command a line asks for.
+fn account_command(builtin: Builtin, args: &[Value]) -> Result<Command, String> {
+    let verb = builtin.name();
+    let mut names = Vec::new();
+    let mut remove_home = false;
+    for a in args {
+        match a {
+            Value::Str(s) if builtin == Builtin::UserDel && (s == "-r" || s == "--remove") => {
+                remove_home = true;
+            }
+            Value::Str(s) if is_name(s) => names.push(s.clone()),
+            other => {
+                let shown = render::render(other);
+                return Err(alloc::format!(
+                    "{verb}: {}: not a name (lower-case letters, digits, - and _, a letter first)",
+                    shown.trim_end()
+                ));
+            }
+        }
+    }
+    let mut names = names.into_iter();
+    let first = names.next();
+    let rest: Vec<String> = names.collect();
+    let most = if builtin == Builtin::UserAdd {
+        MAX_GROUPS
+    } else {
+        0
+    };
+    if rest.len() > most {
+        return Err(alloc::format!("{verb}: too many names"));
+    }
+    let which = || alloc::format!("{verb}: which user?");
+    Ok(match builtin {
+        Builtin::UserAdd => Command::UserAdd {
+            name: first.ok_or_else(which)?,
+            groups: rest,
+        },
+        Builtin::UserDel => Command::UserDel {
+            name: first.ok_or_else(which)?,
+            remove_home,
+        },
+        Builtin::Passwd => Command::Passwd { name: first },
+        _ => Command::Groups { name: first },
+    })
 }
 
 fn no_args(builtin: Builtin, args: &[Value]) -> Result<(), String> {
@@ -1031,6 +1158,8 @@ mod tests {
     struct Machine {
         killed: Vec<String>,
         cleared: bool,
+        asked: Vec<Command>,
+        left: bool,
     }
 
     impl Context for Machine {
@@ -1076,6 +1205,17 @@ mod tests {
         }
         fn clear(&mut self) {
             self.cleared = true;
+        }
+        fn account(&mut self, command: &Command) -> Result<Value, String> {
+            self.asked.push(command.clone());
+            Ok(match command {
+                Command::Groups { .. } => Value::List(vec![s("staff"), s("ops")]),
+                _ => s("done"),
+            })
+        }
+        fn logout(&mut self) -> Result<(), String> {
+            self.left = true;
+            Ok(())
         }
         fn whoami(&mut self) -> Result<User, String> {
             Ok(User {
@@ -1184,7 +1324,8 @@ mod tests {
             help,
             vec![s(
                 "built-ins: where get select sort-by take first count each to-json from-json \
-                 describe help history cd pwd caps ps kill date uptime clear whoami\nprograms: echo\n\
+                 describe help history cd pwd caps ps kill date uptime clear whoami \
+                 useradd userdel passwd groups logout\nprograms: echo\n\
                  `help <command>` shows one; `<pipeline> --json` prints JSON\n"
             )]
         );
@@ -1248,6 +1389,58 @@ mod tests {
         assert!(run_builtin(Builtin::Pwd, &[s("x")], vec![], &mut d).is_err());
         // Without a store, cd says so.
         assert!(run_builtin(Builtin::Cd, &[s("x")], vec![], &mut Fake).is_err());
+    }
+
+    #[test]
+    fn user_commands_become_requests_to_authd() {
+        let mut m = Machine::default();
+        let mut run = |line: &str| {
+            let stage = parse(line).unwrap().stages.remove(0);
+            let b = Builtin::named(&stage.name).unwrap();
+            run_builtin(b, &stage.args, vec![], &mut m)
+        };
+        assert_eq!(run("useradd alice staff ops"), Ok(vec![s("done")]));
+        assert_eq!(run("userdel -r alice"), Ok(vec![s("done")]));
+        assert_eq!(run("passwd"), Ok(vec![s("done")]));
+        // One value per group, so `groups | count` counts them.
+        assert_eq!(run("groups alice"), Ok(vec![s("staff"), s("ops")]));
+        assert_eq!(run("logout"), Ok(vec![]));
+        for bad in [
+            "useradd",
+            "useradd Alice",
+            "useradd 7",
+            "useradd alice -r",
+            "userdel -r",
+            "userdel alice bob",
+            "passwd alice bob",
+            "groups ../x",
+            "logout now",
+        ] {
+            assert!(run(bad).is_err(), "{bad}");
+        }
+        let alice = || String::from("alice");
+        assert_eq!(
+            m.asked,
+            vec![
+                Command::UserAdd {
+                    name: alice(),
+                    groups: vec!["staff".into(), "ops".into()]
+                },
+                Command::UserDel {
+                    name: alice(),
+                    remove_home: true
+                },
+                Command::Passwd { name: None },
+                Command::Groups {
+                    name: Some(alice())
+                },
+            ]
+        );
+        assert!(m.left);
+        // Without a login there is nobody to ask.
+        let no = run_builtin(Builtin::Groups, &[], vec![], &mut Fake);
+        assert!(no.unwrap_err().contains("no auth capability"));
+        assert!(run_builtin(Builtin::Logout, &[], vec![], &mut Fake).is_err());
     }
 
     #[test]

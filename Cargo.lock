@@ -599,6 +599,7 @@ dependencies = [
 name = "log"
 version = "0.1.1"
 dependencies = [
+ "authd",
  "carv-fs",
  "carv-rt",
  "carv-value",
@@ -796,7 +797,6 @@ dependencies = [
  "carv-rt",
  "carv-value",
  "carv-vstore-core",
- "vstore",
 ]
 
 [[package]]
