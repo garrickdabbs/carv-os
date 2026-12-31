@@ -5,7 +5,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use carv_value::Value;
+use carv_value::{Value, duration_seconds};
 use vstore::{ListRecord, LogRecord, SnapshotRecord};
 
 use crate::{EntryKind, kind_name};
@@ -71,20 +71,6 @@ pub fn parse_to(v: &Value) -> Result<When, String> {
         ));
     }
     Ok(When::Commit(text))
-}
-
-/// Whole seconds in `90s`, `10m`, `2h` or `1d`.
-fn duration_seconds(text: &str) -> Option<u64> {
-    let split = text.find(|c: char| !c.is_ascii_digit())?;
-    let (number, unit) = text.split_at(split);
-    let factor = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86_400,
-        _ => return None,
-    };
-    number.parse::<u64>().ok()?.checked_mul(factor)
 }
 
 /// Unix seconds of `2026-12-20` or `2026-12-20T10:30:00` (UTC).

@@ -187,6 +187,7 @@ fn a_login_service_derives_capabilities_that_act_for_a_user() {
             RIGHT_WRITE | RIGHT_HISTORY,
             uid,
             32 << 10,
+            0,
         ];
         h.call(badge, DERIVE_FOR, &[path, &[0x5e; 32]], &words)
     };
@@ -228,6 +229,61 @@ fn a_login_service_derives_capabilities_that_act_for_a_user() {
     assert_eq!(h.ok(sub, INFO, &[], &[]).words[0], 1002);
     let o = ask(&mut h, carol, 1);
     assert_eq!(refused(o), Status::NotPermitted);
+}
+
+/// A capability granted for a while (P7.4): refused from its expiry on, with what was derived from
+/// it and what it had staged, until the login service extends it.
+#[test]
+fn a_grant_expires_and_takes_what_was_derived_from_it_along() {
+    let mut h = Harness::new();
+    h.mkdir(AUTHD, "policy");
+    let until = h.now as u64 + 10;
+    let grant = |h: &mut Harness, until: u64| {
+        let words = [6, RIGHT_WRITE | RIGHT_HISTORY, 1002, 0, until];
+        match h.call(AUTHD, DERIVE_FOR, &[b"policy", &[0x5e; 32]], &words) {
+            Outcome::Mint { badge } => badge,
+            other => panic!("{other:?}"),
+        }
+    };
+    let cap = grant(&mut h, until);
+    assert!(h.v.expires(cap) && !h.v.expires(AUTHD));
+    h.write(cap, "rules", b"one", REPLACE).unwrap();
+    let sub = h.derive(cap, "", 0).unwrap();
+    assert_eq!(h.read(sub, "rules").unwrap(), b"one");
+    h.ok(cap, BEGIN, &[], &[]);
+    h.write(cap, "rules", b"two", REPLACE).unwrap();
+
+    h.now = until as i64 - 1; // The next request comes a second later.
+    for badge in [cap, sub] {
+        assert_eq!(h.status(badge, INFO, &[], &[]), Status::Expired);
+        assert_eq!(h.read(badge, "rules"), Err(Status::Expired));
+        assert_eq!(h.derive(badge, "", 0), Err(Status::Expired));
+    }
+    assert_eq!(h.status(cap, COMMIT, &[], &[0]), Status::Expired);
+    assert_eq!(h.read(AUTHD, "policy/rules").unwrap(), b"one");
+
+    // Only the login service moves the expiry, and only of a capability that has one.
+    let later = h.now as u64 + 100;
+    assert_eq!(
+        h.status(ALICE, EXTEND, &[], &[cap, later]),
+        Status::NotPermitted
+    );
+    h.ok(AUTHD, EXTEND, &[], &[cap, later]);
+    h.write(cap, "rules", b"three", REPLACE).unwrap();
+    // What was derived before keeps the old expiry, and the staged change is gone.
+    assert_eq!(h.read(sub, "rules"), Err(Status::Expired));
+    assert_eq!(h.status(cap, ABORT, &[], &[]), Status::NoTransaction);
+    assert_eq!(
+        h.status(cap, EXTEND, &[], &[cap, later + 1]),
+        Status::NotPermitted
+    );
+    let lasting = grant(&mut h, 0);
+    for (badge, status) in [
+        (lasting, Status::BadRequest),
+        (MINTED | 999, Status::UnknownCapability),
+    ] {
+        assert_eq!(h.status(AUTHD, EXTEND, &[], &[badge, later]), status);
+    }
 }
 
 /// The P5.5 acceptance check: a file written by user A shows A's principal and the writing

@@ -26,7 +26,10 @@
 //! - [`DERIVE_FOR`] is `DERIVE` for someone else: the new capability acts for the principal,
 //!   storage limit and program hash in the request. Only a service `svcmgr.conf` marks `login`
 //!   may ask, through the capability `svcmgr` gave it: `authd`, once it has checked the
-//!   user's password (P7.2, ADR-0011). What it derives cannot ask again.
+//!   user's password (P7.2, ADR-0011). What it derives cannot ask again. The request may name a
+//!   time from which the capability is refused ([`Status::Expired`]), which whatever is derived
+//!   from it inherits; [`EXTEND`] moves that time (P7.4, ADR-0013). So a grant ends whether or
+//!   not its holder lets go of it.
 //! - A capability names a directory, not a path: once a commit removes or renames that
 //!   directory (or one above it), every capability minted for it is forgotten, with its open
 //!   transaction, and its badge is refused from then on. Whatever takes the path later is a
@@ -44,7 +47,7 @@
 //! to the newest head, in order, and fails if they no longer apply; an [`APPEND`] adds to the
 //! file as it is then, so it never drops what another commit appended meanwhile. When
 //! [`MAX_TRANSACTIONS`] are open, a new one first takes the places of transactions whose
-//! capability no longer exists (a client run that ended, a revoked capability).
+//! capability no longer works (a client run that ended, a revoked or expired capability).
 //!
 //! # Storage
 //!
@@ -82,7 +85,8 @@
 //! | [`ABORT`] | — | — | — | — |
 //! | [`LOG`] | path len, commits to skip | path | records returned, more (0/1) | [`LogRecord`]s |
 //! | [`DERIVE`] | path len, rights ([`RIGHT_WRITE`], [`RIGHT_HISTORY`]) | path | — (carries the new capability) | — |
-//! | [`DERIVE_FOR`] | path len, rights, principal, storage limit | path, program hash (32 bytes) | — (carries the new capability) | — |
+//! | [`DERIVE_FOR`] | path len, rights, principal, storage limit, expiry (Unix seconds, 0 = never) | path, program hash (32 bytes) | the new badge (carries the new capability) | — |
+//! | [`EXTEND`] | badge, expiry (Unix seconds) | — | — | — |
 //! | [`READ_AT`] | path len, offset, [`At`] how, time | path, commit ID¹ | bytes read, file size | the bytes |
 //! | [`STAT_AT`] | path len, [`At`] how, time | path, commit ID¹ | kind, size, mtime | — |
 //! | [`LIST_AT`] | path len, first entry, [`At`] how, time | path, commit ID¹ | entries returned, entries in all | [`ListRecord`]s |
@@ -175,6 +179,8 @@ pub const SNAPSHOTS: u64 = 21;
 /// Request: a narrower capability that acts for a given user ([`DERIVE`] by a `login` service,
 /// P7.2).
 pub const DERIVE_FOR: u64 = 22;
+/// Request: move the expiry of a capability [`DERIVE_FOR`] made with one (P7.4).
+pub const EXTEND: u64 = 23;
 /// Reply: done.
 pub const OK: u64 = 0x100;
 /// Reply: failed; word 0 is a [`Status`].
@@ -276,8 +282,11 @@ pub enum Status {
     /// The disk failed or the volume is damaged.
     IoError = 17,
     /// The request needs a capability for the volume's root that reaches its whole history
-    /// ([`SNAPSHOT`], [`SNAPSHOTS`]), or one of a `login` service ([`DERIVE_FOR`]).
+    /// ([`SNAPSHOT`], [`SNAPSHOTS`]), or one of a `login` service ([`DERIVE_FOR`],
+    /// [`EXTEND`]).
     NotPermitted = 18,
+    /// The capability was granted for a time that is over ([`DERIVE_FOR`]).
+    Expired = 19,
 }
 
 impl Status {
@@ -302,6 +311,7 @@ impl Status {
             16 => Self::Busy,
             17 => Self::IoError,
             18 => Self::NotPermitted,
+            19 => Self::Expired,
             _ => return None,
         })
     }
@@ -586,6 +596,14 @@ pub struct Cap {
     /// minted), so a capability never shows what its path held before it was granted, say a
     /// directory renamed away and replaced. `None` for one `svcmgr` granted (the whole volume).
     pub history_after: Option<i64>,
+    /// The time (Unix seconds) from which it is refused, if it was granted for a while.
+    pub expires: Option<i64>,
+}
+
+impl Cap {
+    fn expired(&self, now: i64) -> bool {
+        self.expires.is_some_and(|t| now >= t)
+    }
 }
 
 /// One staged change of a transaction, with absolute paths.
@@ -743,7 +761,14 @@ impl<D: BlockDevice> Vstore<D> {
             writable: true,
             identity,
             history_after: None,
+            expires: None,
         })
+    }
+
+    /// Whether `badge` names a capability with an expiry, so that every request through it
+    /// needs the time.
+    pub fn expires(&self, badge: u64) -> bool {
+        self.minted.get(&badge).is_some_and(|c| c.expires.is_some())
     }
 
     /// Handles one request from `badge`. `buffer` holds the capability's buffer contents (the
@@ -759,6 +784,11 @@ impl<D: BlockDevice> Vstore<D> {
         let Some(cap) = self.cap(badge, ids) else {
             return Outcome::Reply(error(Status::UnknownCapability));
         };
+        if cap.expired(now) {
+            // What it had staged can never be committed: free its place.
+            self.staged.remove(&badge);
+            return Outcome::Reply(error(Status::Expired));
+        }
         match self.dispatch(badge, &cap, ids, request, buffer, now) {
             Ok(outcome) => outcome,
             Err(status) => Outcome::Reply(error(status)),
@@ -869,7 +899,7 @@ impl<D: BlockDevice> Vstore<D> {
                         .staged
                         .keys()
                         .copied()
-                        .filter(|b| self.cap(*b, ids).is_none())
+                        .filter(|b| self.cap(*b, ids).is_none_or(|c| c.expired(now)))
                         .collect();
                     for b in dead {
                         self.staged.remove(&b);
@@ -933,6 +963,7 @@ impl<D: BlockDevice> Vstore<D> {
                 let len = w(0)?;
                 let rel = text(buffer, 0, len)?;
                 let rights = w(1)?;
+                let mut expires = cap.expires;
                 let identity = if request.label == DERIVE_FOR {
                     // Never through a minted capability, whoever it was derived from: that one
                     // can be passed on.
@@ -944,6 +975,10 @@ impl<D: BlockDevice> Vstore<D> {
                         // The system itself is not a user who can log in.
                         return Err(Status::BadRequest);
                     }
+                    expires = match w(4)? {
+                        0 => None,
+                        t => Some(i64::try_from(t).map_err(|_| Status::BadRequest)?),
+                    };
                     let program = bytes(buffer, len, 32)?;
                     Identity {
                         principal,
@@ -982,6 +1017,7 @@ impl<D: BlockDevice> Vstore<D> {
                     } else {
                         cap.history_after.max(Some(self.store.head_commit().time))
                     },
+                    expires,
                 };
                 // Counted over the run, not over the live ones: a revoked capability still
                 // keeps its slot.
@@ -992,6 +1028,22 @@ impl<D: BlockDevice> Vstore<D> {
                 self.next_minted += 1;
                 self.minted.insert(badge, new);
                 Ok(Outcome::Mint { badge })
+            }
+            EXTEND => {
+                if badge & MINTED != 0 || !cap.identity.login {
+                    return Err(Status::NotPermitted);
+                }
+                let until = i64::try_from(w(1)?).map_err(|_| Status::BadRequest)?;
+                let target = self
+                    .minted
+                    .get_mut(&w(0)?)
+                    .ok_or(Status::UnknownCapability)?;
+                match &mut target.expires {
+                    Some(t) => *t = until,
+                    // One made to last (a home directory) stays that way.
+                    None => return Err(Status::BadRequest),
+                }
+                ok(&[])
             }
             READ_AT => {
                 let len = w(0)?;

@@ -1,7 +1,7 @@
-//! `authd`, the CarvOS user account and login service (P7.1 to P7.3); see the library half
+//! `authd`, the CarvOS user account and login service (P7.1 to P7.4); see the library half
 //! (`lib.rs`) for the records it keeps and what a session gets. This half creates the admin user
 //! on first boot, checks the accounts it finds on later ones, logs users in on the console and
-//! serves the account commands of the session that runs.
+//! serves the account commands of the session that runs, `grant` among them.
 //! On host targets it builds as an empty stub so workspace host checks can include the crate.
 
 #![cfg_attr(target_os = "none", no_std)]
@@ -28,6 +28,7 @@ mod service {
     use authd::entry::{Entry, Typed};
     use authd::lockout::Lockout;
     use authd::password::{self, HashError, SALT_BYTES};
+    use authd::policy::{self, GRANTS_DIR, POLICY_DIR, RULES_FILE};
     use authd::request::{self, Command, Conversation, allowed};
     use authd::session::{self, Session};
     use authd::user::{decode_next_uid, encode_next_uid, is_name};
@@ -36,7 +37,7 @@ mod service {
     };
     use carv_fs::client::{self, Dir};
     use carv_initrd::Initrd;
-    use carv_rt::carv_abi::{Message, ObjectType, Rights, init, map, thread_state};
+    use carv_rt::carv_abi::{Message, MessageInfo, ObjectType, Rights, init, map, thread_state};
     use carv_rt::console::{self, MAX_CHUNK};
     use carv_rt::slots::SlotAllocator;
     use carv_rt::spawn::{self, Grant, Region, Spec, SysKernel};
@@ -64,6 +65,9 @@ mod service {
     const EXTRA_STACK_PAGES: u64 = 28;
     /// Stack of the thread that waits for a session's shell to end.
     const WATCHER_STACK_BYTES: usize = 16 << 10;
+    /// Most capabilities for `grant` one run makes: each holds a slot here and in `vstore` for
+    /// good, and logging in needs some too.
+    const MAX_GRANTS: usize = 64;
     /// Where the root capability's buffer is mapped.
     const ROOT_BUFFER: u64 = 0x30_0000_0000;
 
@@ -109,6 +113,7 @@ mod service {
             check_admin(&mut root, p)?;
         }
         let names = report(&mut root)?;
+        create_policy_dirs(&mut root)?;
         let mut login = match shell {
             Some((bytes, a)) => Some(Login::new(root, bytes, &a, names)?),
             None => None,
@@ -174,6 +179,43 @@ mod service {
         check_admin(root, password)
     }
 
+    /// Creates the directories for the policy and the record of grants where they are missing:
+    /// on a new volume, and on one from before P7.4.
+    fn create_policy_dirs(root: &mut Dir) -> Result<(), String> {
+        let mut missing = Vec::new();
+        for dir in [POLICY_DIR, GRANTS_DIR] {
+            if !root.is_dir(dir).map_err(at(dir))? {
+                missing.push(dir);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        commit(root, "authd: create the policy directories", |root| {
+            missing
+                .iter()
+                .try_for_each(|dir| root.mkdir(dir).map_err(at(dir)))
+        })
+    }
+
+    /// The rules in force now, saying on the console what is wrong with the file, if anything.
+    fn rules(root: &mut Dir) -> Result<Vec<policy::Rule>, String> {
+        let file = match root.stat(RULES_FILE) {
+            // Too long already: `in_force` refuses it, so there is no need to read it all.
+            Ok(s) if s.size > policy::MAX_RULES_BYTES as u64 => {
+                Some(alloc::vec![b'#'; policy::MAX_RULES_BYTES + 1])
+            }
+            Ok(_) => Some(root.read_all(RULES_FILE).map_err(at(RULES_FILE))?),
+            Err(Status::NotFound) => None,
+            Err(e) => return Err(at(RULES_FILE)(e)),
+        };
+        let (rules, wrong) = policy::in_force(file.as_deref());
+        if let Some(e) = wrong {
+            println!("authd: /{RULES_FILE} is not in force: {e}");
+        }
+        Ok(rules)
+    }
+
     /// Checks `password` against the admin's stored record.
     fn check_admin(root: &mut Dir, password: &str) -> Result<(), String> {
         let stored = read_user(root, ADMIN)?.password;
@@ -213,12 +255,12 @@ mod service {
         message: &str,
         change: impl FnOnce(&mut Dir) -> Result<(), String>,
     ) -> Result<(), String> {
-        root.begin().map_err(at(USERS_DIR))?;
+        root.begin().map_err(at(message))?;
         if let Err(e) = change(root) {
             let _ = root.abort();
             return Err(e);
         }
-        root.commit(message).map_err(at(USERS_DIR))
+        root.commit(message).map_err(at(message))
     }
 
     fn write_user(root: &mut Dir, user: &User) -> Result<(), String> {
@@ -362,6 +404,26 @@ mod service {
         /// Home directory capabilities by user and storage limit, kept for the user's next
         /// login: ABI v1 cannot delete a capability, so each keeps its slot for good.
         homes: BTreeMap<(u64, u64), u64>,
+        /// Capabilities made for `grant`, kept for the same reason and extended when asked for
+        /// again: by user, directory and whether they may write.
+        grants: BTreeMap<(u64, String, bool), Granted>,
+        /// How many of them this run has made.
+        grants_made: usize,
+    }
+
+    /// A capability made for `grant`.
+    #[derive(Clone, Copy)]
+    struct Granted {
+        slot: u64,
+        /// What `vstore` knows it by.
+        badge: u64,
+    }
+
+    /// What to attach to a command's last reply, and what the session has been given already.
+    #[derive(Default)]
+    struct Handover {
+        attach: Option<u64>,
+        given: Vec<u64>,
     }
 
     impl Login {
@@ -407,6 +469,8 @@ mod service {
                 names,
                 lockout: Lockout::new(),
                 homes: BTreeMap::new(),
+                grants: BTreeMap::new(),
+                grants_made: 0,
             })
         }
 
@@ -549,6 +613,7 @@ mod service {
         /// Answers what `user`'s session asks until its shell's `thread` is dead.
         fn serve(&mut self, user: &User, thread: u64) -> Result<(), String> {
             let mut conversation = Conversation::new();
+            let mut handover = Handover::default();
             let mut m = Message::default();
             let mut received = match self.owed.take() {
                 Some(reply) => {
@@ -575,7 +640,13 @@ mod service {
                         None => pipe::bare_reply(pipe::REFUSED),
                     }
                 } else if from == user.uid {
-                    conversation.reply(&m, |command| self.run(user, command))
+                    let mut reply =
+                        conversation.reply(&m, |command| self.run(user, command, &mut handover));
+                    if let Some(slot) = handover.attach.take() {
+                        reply.caps[0] = slot;
+                        reply.info = MessageInfo::new(reply.info.words(), 1).unwrap_or_default();
+                    }
+                    reply
                 } else {
                     pipe::bare_reply(pipe::REFUSED)
                 };
@@ -585,7 +656,12 @@ mod service {
         }
 
         /// Runs an account command for the session of `user`.
-        fn run(&mut self, user: &User, command: Command) -> Result<Value, String> {
+        fn run(
+            &mut self,
+            user: &User,
+            command: Command,
+            handover: &mut Handover,
+        ) -> Result<Value, String> {
             // As the account is now: its groups may have changed since the login.
             let caller = find_user(&mut self.root, &user.name)?
                 .filter(|u| u.uid == user.uid)
@@ -602,6 +678,78 @@ mod service {
                     };
                     Ok(Value::List(groups.into_iter().map(Value::Str).collect()))
                 }
+                Command::Offers => Ok(policy::offers(&rules(&mut self.root)?, &caller)),
+                Command::Grant { path, write, secs } => {
+                    self.grant(&caller, path, write, secs, handover)
+                }
+            }
+        }
+
+        /// Gives `caller` the directory `path` for a while, if the policy allows it. The record
+        /// is written first, so nobody holds a grant the history does not show.
+        fn grant(
+            &mut self,
+            caller: &User,
+            path: String,
+            write: bool,
+            secs: Option<u64>,
+            handover: &mut Handover,
+        ) -> Result<Value, String> {
+            let access = policy::access_name(write);
+            let rules = rules(&mut self.root)?;
+            let secs = policy::decide(&rules, caller, &path, write, secs)
+                .ok_or_else(|| format!("the policy does not let you {access} /{path}"))?;
+            if !self.root.is_dir(&path).map_err(at(&path))? {
+                return Err(format!("/{path} is not a directory"));
+            }
+            let now = ask_timed(&mut timed::request())?;
+            let until = now.saturating_add_unsigned(secs);
+            let value = policy::grant_value(caller, &path, write, until);
+            let file = policy::record_path(&caller.name);
+            let message = format!(
+                "authd: granted {} {access} /{path} for {secs}s",
+                caller.name
+            );
+            commit(&mut self.root, &message, |root| {
+                root.write(&file, &policy::record(&value), false)
+                    .map_err(at(&file))
+            })?;
+            let key = (caller.uid, path, write);
+            if let Some(held) = self.grants.get(&key).copied() {
+                match self.root.extend(held.badge, until) {
+                    Ok(()) => {
+                        handover.give(held.slot);
+                        return Ok(value);
+                    }
+                    // `vstore` forgot it: it restarted, or the directory was replaced.
+                    Err(Status::UnknownCapability) => {}
+                    Err(e) => return Err(at(&key.1)(e)),
+                }
+                self.grants.remove(&key);
+            }
+            if self.grants_made >= MAX_GRANTS {
+                return Err(String::from(
+                    "no room for another grant until authd restarts",
+                ));
+            }
+            let who = self.acting_for(caller);
+            let (slot, badge) = self
+                .root
+                .derive_for(&key.1, write, &who, Some(until))
+                .map_err(at(&key.1))?;
+            self.grants_made += 1;
+            reserve_taken(&mut self.slots);
+            self.grants.insert(key, Granted { slot, badge });
+            handover.give(slot);
+            Ok(value)
+        }
+
+        /// Whom a capability for `user`'s session acts for.
+        fn acting_for(&self, user: &User) -> client::Session {
+            client::Session {
+                uid: user.uid,
+                storage_bytes: user.limits.storage_bytes,
+                program: self.shell_hash,
             }
         }
 
@@ -709,19 +857,25 @@ mod service {
                 }
                 self.homes.remove(&key);
             }
-            let who = client::Session {
-                uid: user.uid,
-                storage_bytes: user.limits.storage_bytes,
-                program: self.shell_hash,
-            };
-            let cap = self
+            let who = self.acting_for(user);
+            let (cap, _) = self
                 .root
-                .derive_for(&user.home, &who)
+                .derive_for(&user.home, true, &who, None)
                 .map_err(at(&user.home))?;
             // It landed in the first empty slot, as buffers `vstore` sends do.
             reserve_taken(&mut self.slots);
             self.homes.insert(key, cap);
             Ok(cap)
+        }
+    }
+
+    impl Handover {
+        /// Attaches the capability in `slot` to the reply unless this session has it already.
+        fn give(&mut self, slot: u64) {
+            if !self.given.contains(&slot) {
+                self.given.push(slot);
+                self.attach = Some(slot);
+            }
         }
     }
 
@@ -786,9 +940,12 @@ mod service {
 
     /// Seconds on `timed`'s clock that only counts up.
     fn uptime() -> Result<i64, String> {
-        let mut m = timed::uptime_request();
-        sys::call(TIME, &mut m).map_err(|e| format!("timed: {e:?}"))?;
-        timed::decode_reply(&m).map_err(|e| format!("timed: {e:?}"))
+        ask_timed(&mut timed::uptime_request())
+    }
+
+    fn ask_timed(m: &mut Message) -> Result<i64, String> {
+        sys::call(TIME, m).map_err(|e| format!("timed: {e:?}"))?;
+        timed::decode_reply(m).map_err(|e| format!("timed: {e:?}"))
     }
 
     fn at(path: &str) -> impl Fn(Status) -> String + '_ {

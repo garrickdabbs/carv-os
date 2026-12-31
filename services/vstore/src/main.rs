@@ -305,11 +305,11 @@ mod service {
     fn uses_buffer(label: u64) -> bool {
         !matches!(
             label,
-            vstore::INFO | vstore::ATTACH | vstore::BEGIN | vstore::ABORT
+            vstore::INFO | vstore::ATTACH | vstore::BEGIN | vstore::ABORT | vstore::EXTEND
         )
     }
 
-    /// Requests that commit (or may) and so need the time.
+    /// Requests that need the time whatever the capability: most commit, or may.
     fn needs_time(label: u64) -> bool {
         matches!(
             label,
@@ -318,6 +318,8 @@ mod service {
                 | vstore::REMOVE
                 | vstore::RENAME
                 | vstore::COMMIT
+                // Makes room by dropping what expired capabilities staged.
+                | vstore::BEGIN
                 | vstore::RESTORE
                 | vstore::UNDO
                 | vstore::SNAPSHOT
@@ -382,7 +384,7 @@ mod service {
                     );
                 }
             }
-            let now = if needs_time(request.label) {
+            let now = if needs_time(request.label) || self.v.expires(badge) {
                 match clock() {
                     Some(t) => t,
                     // Refused before anything is staged or committed.
@@ -423,9 +425,10 @@ mod service {
                 self.v.forget(badge);
                 return vstore::error(Status::Busy);
             }
-            let mut reply = vstore::message(vstore::OK, &[]);
+            // The badge names it in a later EXTEND; it is no use to anyone else.
+            let mut reply = vstore::message(vstore::OK, &[badge]);
             reply.caps[0] = slot;
-            reply.info = MessageInfo::new(0, 1).expect("one capability");
+            reply.info = MessageInfo::new(1, 1).expect("one word, one capability");
             reply
         }
 

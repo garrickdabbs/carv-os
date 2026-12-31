@@ -234,6 +234,7 @@ fn every_operator_has_a_golden_file() {
                 | Builtin::UserDel
                 | Builtin::Passwd
                 | Builtin::Groups
+                | Builtin::Grant
                 | Builtin::Logout
         );
         assert_eq!(

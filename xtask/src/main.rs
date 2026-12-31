@@ -11,7 +11,7 @@
 //! - `run [--release] [--bios] [--debug] [--timeout SECS] [--cmdline STR]`: boot the image in QEMU
 //!   with serial on stdio. Uses KVM when `/dev/kvm` is usable, TCG otherwise.
 //!
-//! - `smoke [--release] [--timeout SECS] [--only NAME[,NAME...]]`: boot the UEFI, BIOS, hello, restart, console, shell, files, history, process, users, setup, login, accounts, blk
+//! - `smoke [--release] [--timeout SECS] [--only NAME[,NAME...]]`: boot the UEFI, BIOS, hello, restart, console, shell, files, history, process, users, setup, login, accounts, grant, blk
 //!   (two boots on one fresh data disk), panic, double-fault, page-fault, stack-overflow and
 //!   out-of-memory scenarios in QEMU and check the serial output.
 //! - `docs-gate [--base REF] [--repo PATH]`: fail when code changed without matching documentation
@@ -257,6 +257,82 @@ const ACCOUNTS_INPUT: &[Typing] = &[
         after: "login: ",
         pause_secs: 0,
         bytes: b"alice\rcarve-0ut-alice\r",
+    },
+];
+/// What the `grant` scenario types on its first boot (P7.4's acceptance criterion): without a rule
+/// `alice` is refused the policy directory. Two boots, because starting a session takes 16 s
+/// when QEMU emulates the CPU.
+const GRANT_REFUSED_INPUT: &[Typing] = &[
+    Typing {
+        after: "New password: ",
+        pause_secs: 0,
+        bytes: b"carve-0ut-a-test\rcarve-0ut-a-test\r",
+    },
+    Typing {
+        after: "login: ",
+        pause_secs: 0,
+        bytes: b"admin\rcarve-0ut-a-test\r",
+    },
+    Typing {
+        after: "sh: ready",
+        pause_secs: 0,
+        bytes: b"useradd alice\r",
+    },
+    Typing {
+        after: "New password: ",
+        pause_secs: 0,
+        bytes: b"carve-0ut-alice\rcarve-0ut-alice\r",
+    },
+    Typing {
+        after: "added alice (uid 1000)",
+        pause_secs: 0,
+        bytes: b"logout\r",
+    },
+    Typing {
+        after: "login: ",
+        pause_secs: 0,
+        bytes: b"alice\rcarve-0ut-alice\r",
+    },
+    Typing {
+        after: "sh: ready",
+        pause_secs: 0,
+        bytes: b"cd /system/policy\rgrant | count\rgrant /system/policy write\r",
+    },
+];
+/// What it types on the second: the admin gets the policy directory, adds a rule for `alice` and
+/// reads the record of grants; `alice` gets 20 s, writes a file, is refused 20 s later, and
+/// can read the file once she has asked again.
+const GRANT_INPUT: &[Typing] = &[
+    Typing {
+        after: "login: ",
+        pause_secs: 0,
+        bytes: b"admin\rcarve-0ut-a-test\r",
+    },
+    Typing {
+        after: "sh: ready",
+        pause_secs: 0,
+        bytes: b"cd /system/policy\rgrant /system/policy write\rcd /system/policy\r\
+            echo \"allow alice /system/policy write 1m\" | write rules\r\
+            grant /system/users\rgrant /system/grants\rcd /system/grants\r\
+            log admin | count\rcat admin\rlogout\r",
+    },
+    Typing {
+        after: "login: ",
+        pause_secs: 0,
+        bytes: b"alice\rcarve-0ut-alice\r",
+    },
+    Typing {
+        after: "sh: ready",
+        pause_secs: 0,
+        bytes: b"grant /home/admin\rgrant /system/policy write 20s | get access | to-json -c\r\
+            cd /system/policy\recho early | write note\recho \"in\" \"time\" | to-json -c\r",
+    },
+    Typing {
+        after: "[\"in\",\"time\"]",
+        pause_secs: 20,
+        bytes: b"echo late | write note\rls\rcd /system/policy\rgrant /system/policy write\r\
+            cat note | to-json -c\rlog note | get principal | to-json -c\r\
+            echo \"all\" \"done\" | to-json -c\r",
     },
 ];
 /// The initrd file `authd` takes the first-boot admin password from (`authd::PASSWORD_FILE`).
@@ -1426,7 +1502,15 @@ struct Scenario {
     check: Option<LogCheck>,
     /// Boot a second time, on the same fresh data disk, and expect these there. The log of a
     /// rebooting scenario is both boots' output, separated by [`REBOOT_MARK`].
-    reboot: Option<&'static [&'static str]>,
+    reboot: Option<Reboot>,
+}
+
+/// The second boot of a rebooting [`Scenario`].
+struct Reboot {
+    /// As [`Scenario::expect`].
+    expect: &'static [&'static str],
+    /// As [`Scenario::input`].
+    input: &'static [Typing],
 }
 
 /// One step of what a scenario types: `bytes`, once `after` has appeared on the console since
@@ -1656,10 +1740,13 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         ],
         input: &[],
         check: None,
-        reboot: Some(&[
-            "blkcheck: read back pattern 1 from sector 2048",
-            "blkcheck: wrote pattern 2 to sector 2048",
-        ]),
+        reboot: Some(Reboot {
+            expect: &[
+                "blkcheck: read back pattern 1 from sector 2048",
+                "blkcheck: wrote pattern 2 to sector 2048",
+            ],
+            input: &[],
+        }),
     },
     Scenario {
         name: "rand",
@@ -1674,10 +1761,13 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         ],
         input: &[],
         check: Some(check_rand_samples),
-        reboot: Some(&[
-            "randcheck: 1024 bytes from rand: ",
-            "randcheck: sample looks random",
-        ]),
+        reboot: Some(Reboot {
+            expect: &[
+                "randcheck: 1024 bytes from rand: ",
+                "randcheck: sample looks random",
+            ],
+            input: &[],
+        }),
     },
     Scenario {
         name: "date",
@@ -1711,13 +1801,16 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         ],
         input: &[],
         check: Some(check_vstore_provenance),
-        reboot: Some(&[
-            "vstore: volume up (run 1)",
-            "vstorecheck: read back generation 1",
-            "vstorecheck: committed generation 2",
-            "vstorecheck: log home/a/note: 2 commits, newest principal=1000 program=",
-            "vstorecheck: done",
-        ]),
+        reboot: Some(Reboot {
+            expect: &[
+                "vstore: volume up (run 1)",
+                "vstorecheck: read back generation 1",
+                "vstorecheck: committed generation 2",
+                "vstorecheck: log home/a/note: 2 commits, newest principal=1000 program=",
+                "vstorecheck: done",
+            ],
+            input: &[],
+        }),
     },
     Scenario {
         name: "users",
@@ -1733,11 +1826,14 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         ],
         input: &[],
         check: Some(check_users),
-        reboot: Some(&[
-            "authd: the stored admin password verifies",
-            "authd: accounts up: 1 (next uid 1000)",
-            "authd: done",
-        ]),
+        reboot: Some(Reboot {
+            expect: &[
+                "authd: the stored admin password verifies",
+                "authd: accounts up: 1 (next uid 1000)",
+                "authd: done",
+            ],
+            input: &[],
+        }),
     },
     Scenario {
         name: "setup",
@@ -1791,6 +1887,29 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         input: ACCOUNTS_INPUT,
         check: Some(check_accounts),
         reboot: None,
+    },
+    Scenario {
+        name: "grant",
+        bios: false,
+        cmdline: "",
+        root_task: INIT_PACKAGE,
+        services: LOGIN_SERVICES,
+        expect: &[
+            "added alice (uid 1000)",
+            "authd: alice logged in (uid 1000)",
+            "grant: the policy does not let you write /system/policy",
+        ],
+        input: GRANT_REFUSED_INPUT,
+        check: Some(check_grant),
+        reboot: Some(Reboot {
+            expect: &[
+                "authd: alice logged in (uid 1000)",
+                "[\"in\",\"time\"]",
+                "write: note: the grant has expired",
+                "[\"all\",\"done\"]",
+            ],
+            input: GRANT_INPUT,
+        }),
     },
     Scenario {
         name: "panic",
@@ -2142,6 +2261,51 @@ fn check_accounts(log: &str) -> Result<(), String> {
     }
 }
 
+/// The `grant` scenario's further check, over both boots: who got what, that it ended and that
+/// it was recorded.
+fn check_grant(log: &str) -> Result<(), String> {
+    check_no_password(log)?;
+    let sessions: Vec<&str> = log.split(" logged in (uid ").skip(1).collect();
+    let [_, before, admin, alice] = sessions.as_slice() else {
+        return Err(format!("{} sessions instead of four", sessions.len()));
+    };
+    for (text, wants) in [
+        (
+            before,
+            &["cd: /system/policy: no such file or directory", "0"][..],
+        ),
+        (
+            admin,
+            &[
+                "cd: /system/policy: no such file or directory",
+                "grant: the policy does not let you read /system/users",
+                // Both grants are in the record's history, the later one in the file.
+                "2",
+                "{\"user\":\"admin\",\"uid\":1,\"path\":\"/system/grants\",\"access\":\"read\",",
+            ],
+        ),
+        (
+            alice,
+            &[
+                "grant: the policy does not let you read /home/admin",
+                "\"write\"",
+                "sh: ls: /system/policy: the grant has expired",
+                "cd: /system/policy: the grant has expired",
+                // Written in time, not overwritten later.
+                "\"early\"",
+                "\"alice\"",
+            ],
+        ),
+    ] {
+        for want in wants {
+            if !text.lines().any(|l| l.starts_with(want)) {
+                return Err(format!("a session never printed {want:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `authd` must never show a password, typed or supplied.
 fn check_no_password(log: &str) -> Result<(), String> {
     match log.contains("carve-0ut") {
@@ -2360,10 +2524,11 @@ fn run_smoke(
             .copied()
             .filter(|e| !output.contains(e))
             .collect();
-        if let (true, Some(again)) = (satisfied, sc.reboot) {
+        if let (true, Some(again)) = (satisfied, &sc.reboot) {
             let mut cmd = qemu_command(&iso, &opts)?;
-            let (second, ok) = run_qemu_capture(&mut cmd, timeout, again, &[])?;
+            let (second, ok) = run_qemu_capture(&mut cmd, timeout, again.expect, again.input)?;
             missing = again
+                .expect
                 .iter()
                 .copied()
                 .filter(|e| !second.contains(e))
@@ -3136,7 +3301,7 @@ fn test(args: &[String]) -> Result<(), String> {
     }
     if opts.integration {
         results.push((
-            "boot smoke (UEFI, BIOS, hello, restart, console, shell, files, history, process, blk, rand, date, vstore, users, setup, login, accounts, panic, double fault, page fault, stack overflow, OOM)",
+            "boot smoke (UEFI, BIOS, hello, restart, console, shell, files, history, process, blk, rand, date, vstore, users, setup, login, accounts, grant, panic, double fault, page fault, stack overflow, OOM)",
             run_smoke(opts.release, opts.timeout, None, &[])
                 .map(|()| format!("{} scenarios passed", SMOKE_SCENARIOS.len())),
         ));
