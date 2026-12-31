@@ -65,6 +65,7 @@ pub fn status_text(status: Status) -> &'static str {
         Status::TransactionOpen => "a transaction is already open",
         Status::Busy => "vstore is busy",
         Status::IoError => "I/O error",
+        Status::Expired => "the grant has expired (grant asks again)",
         Status::NotPermitted => "needs the whole volume (cd / first)",
     }
 }

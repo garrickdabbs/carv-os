@@ -255,3 +255,17 @@ impl From<bool> for Value {
         Value::Bool(b)
     }
 }
+
+/// Whole seconds in `90s`, `10m`, `2h` or `1d`.
+pub fn duration_seconds(text: &str) -> Option<u64> {
+    let split = text.find(|c: char| !c.is_ascii_digit())?;
+    let (number, unit) = text.split_at(split);
+    let factor = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => return None,
+    };
+    number.parse::<u64>().ok()?.checked_mul(factor)
+}

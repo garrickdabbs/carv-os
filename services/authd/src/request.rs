@@ -1,5 +1,5 @@
 //! What a session may ask `authd` for (P7.3): the account commands behind the shell's
-//! `useradd`, `userdel`, `passwd` and `groups`, and the names behind the uids `log` prints.
+//! `useradd`, `userdel`, `passwd` and `groups`, `grant` (P7.4), and the names behind the uids `log` prints.
 //!
 //! `authd` starts a shell with two capabilities to one endpoint of its own, told apart by badge:
 //!
@@ -26,6 +26,7 @@ use carv_abi::{Message, MessageInfo};
 use carv_rt::pipe::{self, Assembler, Request};
 use carv_value::{Value, cbor};
 
+use crate::policy::{access_name, access_word, volume_path};
 use crate::user::{MAX_NAME_BYTES, is_name};
 use crate::{ADMIN, User};
 
@@ -73,6 +74,19 @@ pub enum Command {
         /// The user, if not the caller.
         name: Option<String>,
     },
+    /// Hand over a capability for a directory for a while, if the policy allows it
+    /// ([`crate::policy`]). It comes with the reply to the request's last chunk, unless this
+    /// session was given it before: then that one works again.
+    Grant {
+        /// The directory, below the volume's root.
+        path: String,
+        /// To change it, not only read it.
+        write: bool,
+        /// For how many seconds, if the caller says.
+        secs: Option<u64>,
+    },
+    /// List what the policy lets the caller ask for.
+    Offers,
 }
 
 impl Command {
@@ -83,11 +97,13 @@ impl Command {
             Command::UserDel { .. } => "userdel",
             Command::Passwd { .. } => "passwd",
             Command::Groups { .. } => "groups",
+            Command::Grant { .. } | Command::Offers => "grant",
         }
     }
 
     /// Its bytes.
     pub fn encode(&self) -> Vec<u8> {
+        let (full, time);
         let mut words = Vec::from([self.verb()]);
         match self {
             Command::UserAdd { name, groups } => {
@@ -101,12 +117,21 @@ impl Command {
                 }
             }
             Command::Passwd { name } | Command::Groups { name } => words.extend(name.as_deref()),
+            Command::Grant { path, write, secs } => {
+                full = format!("/{path}");
+                words.extend([full.as_str(), access_name(*write)]);
+                if let Some(secs) = secs {
+                    time = format!("{secs}");
+                    words.push(&time);
+                }
+            }
+            Command::Offers => {}
         }
         cbor::encode(&Value::List(words.into_iter().map(Value::from).collect()))
     }
 
-    /// Reads a command back; `None` unless it is well formed and every name in it is one
-    /// ([`is_name`]).
+    /// Reads a command back; `None` unless it is well formed and every name and path in it is
+    /// one ([`is_name`], [`volume_path`]).
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let Value::List(values) = cbor::decode(bytes).ok()? else {
             return None;
@@ -132,6 +157,16 @@ impl Command {
                     _ => return None,
                 },
             }),
+            ["grant"] => Some(Self::Offers),
+            ["grant", path, access, rest @ ..] => Some(Self::Grant {
+                path: volume_path(path)?,
+                write: access_word(access)?,
+                secs: match rest {
+                    [] => None,
+                    [n] => Some(n.parse().ok()?),
+                    _ => return None,
+                },
+            }),
             [verb @ ("passwd" | "groups"), rest @ ..] => {
                 let name = match rest {
                     [] => None,
@@ -150,7 +185,7 @@ impl Command {
 
 /// Whether `caller` may run `command`, or why not. Members of the group [`ADMIN`] look after
 /// accounts; everybody else only has their own. Nobody can delete themselves, so there is always
-/// an administrator left.
+/// an administrator left. What `grant` gives out is up to the policy, not decided here.
 pub fn allowed(caller: &User, command: &Command) -> Result<(), String> {
     let admin = caller.groups.iter().any(|g| g == ADMIN);
     let own = |name: &Option<String>| name.as_ref().is_none_or(|n| *n == caller.name);
@@ -354,6 +389,17 @@ mod tests {
             Command::Passwd { name: alice() },
             Command::Groups { name: None },
             Command::Groups { name: alice() },
+            Command::Grant {
+                path: "system/policy".into(),
+                write: true,
+                secs: Some(60),
+            },
+            Command::Grant {
+                path: "home/shared".into(),
+                write: false,
+                secs: None,
+            },
+            Command::Offers,
         ])
     }
 
@@ -381,6 +427,11 @@ mod tests {
             &["passwd", "alice", "bob"],
             &["groups", ""],
             &["reboot"],
+            &["grant", "system/policy", "read"],
+            &["grant", "/a/../b", "read"],
+            &["grant", "/a"],
+            &["grant", "/a", "all"],
+            &["grant", "/a", "read", "soon"],
         ] {
             assert_eq!(Command::decode(&list(bad)), None, "{bad:?}");
         }
@@ -392,8 +443,8 @@ mod tests {
         let (admin, alice) = (user("root2", &["admin"]), user("alice", &["staff"]));
         for c in commands() {
             assert_eq!(allowed(&admin, &c), Ok(()), "{c:?}");
-            let own = matches!(&c, Command::Passwd { .. } | Command::Groups { .. });
-            assert_eq!(allowed(&alice, &c).is_ok(), own, "{c:?}");
+            let others = matches!(&c, Command::UserAdd { .. } | Command::UserDel { .. });
+            assert_eq!(allowed(&alice, &c).is_ok(), !others, "{c:?}");
         }
         let bob = Some(String::from("bob"));
         for c in [

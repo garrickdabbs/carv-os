@@ -77,16 +77,52 @@ mod shell {
         owed: Option<Message>,
         /// The `vstore` root capability `svcmgr` gave (`uses=vstore`), if any.
         root: Option<Dir>,
+        /// Directories `authd` granted for a while (P7.4), the latest last. Each is in the
+        /// place its path names, in front of whatever the shell's own store has there.
+        mounts: Vec<Mount>,
+        /// How many pages after [`client::CWD_BUFFER`] hold a capability's buffer.
+        buffers: u64,
         /// Who logged in, if `authd` started this shell.
         session: Option<Session>,
         /// `logout` was typed: end after this line.
         leaving: bool,
         /// The working directory, absolute (`/home`).
         cwd: String,
-        /// Capabilities derived for directories programs worked in, by path below the root
-        /// and whether they may write; kept because ABI v1 cannot delete a capability, so
+        /// Capabilities derived for directories programs worked in, by the capability they came
+        /// from (the root's or a mount's), path below that and whether they may write; kept because ABI v1 cannot delete a capability, so
         /// each new one holds a slot for good.
-        dir_caps: BTreeMap<(String, bool), u64>,
+        dir_caps: BTreeMap<(u64, String, bool), u64>,
+    }
+
+    /// A granted directory.
+    struct Mount {
+        /// From the volume's top, without the `/`.
+        path: String,
+        write: bool,
+        dir: Dir,
+    }
+
+    /// The capability that `path` (absolute, normalized) is reached through and the path below
+    /// it: of the mounts the deepest, then latest, one it lies in, or else the root.
+    fn reach<'a>(
+        root: Option<&'a mut Dir>,
+        mounts: &'a mut [Mount],
+        path: &str,
+    ) -> Option<(&'a mut Dir, String)> {
+        let path = path.trim_start_matches('/');
+        let below = |m: &Mount| {
+            let rest = path.strip_prefix(m.path.as_str())?;
+            (rest.is_empty() || rest.starts_with('/'))
+                .then(|| rest.trim_start_matches('/').to_string())
+        };
+        let mount = mounts
+            .iter_mut()
+            .filter_map(|m| below(m).map(|rest| (m, rest)))
+            .max_by_key(|(m, _)| m.path.len());
+        match mount {
+            Some((m, rest)) => Some((&mut m.dir, rest)),
+            None => root.map(|r| (r, path.to_string())),
+        }
     }
 
     impl Context for Shell {
@@ -111,12 +147,17 @@ mod shell {
         }
 
         fn change_dir(&mut self, dir: &str) -> Result<(), String> {
-            let root = self.root.as_mut().ok_or_else(|| {
-                String::from("cd: the shell holds no vstore capability (start it with uses=vstore)")
-            })?;
-            let rel = dir.trim_start_matches('/');
-            if !rel.is_empty() {
-                match root.stat(rel) {
+            let (base, rel) =
+                reach(self.root.as_mut(), &mut self.mounts, dir).ok_or_else(|| {
+                    String::from(
+                        "cd: the shell holds no vstore capability (start it with uses=vstore)",
+                    )
+                })?;
+            if rel.is_empty() {
+                // Always there, unless it is a grant that is over.
+                base.info().map_err(|e| carv_fs::failure("cd", dir, e))?;
+            } else {
+                match base.stat(&rel) {
                     Ok(s) if s.kind == EntryKind::Dir => {}
                     Ok(_) => return Err(alloc::format!("cd: {dir}: not a directory")),
                     Err(e) => return Err(carv_fs::failure("cd", dir, e)),
@@ -137,7 +178,7 @@ mod shell {
                     };
                     let name = match names.get(&slot) {
                         Some(n) => n.clone(),
-                        // Only `vstore` sends the shell capabilities: its buffer pages.
+                        // The only others sent to the shell are `vstore`'s buffer pages.
                         None if d.object_type == Some(ObjectType::Frame) => {
                             String::from("vstore buffer")
                         }
@@ -217,9 +258,25 @@ mod shell {
                 .ok_or_else(|| sh::no_cap(verb, request::AUTH))?;
             // `authd` may ask for passwords on the console before it answers; we do not read
             // from it meanwhile.
-            request::ask(command, |m| sys::call(auth, m).ok().map(|_| ()))
+            let mut received = None;
+            let answer = request::ask(command, |m| {
+                sys::call(auth, m).ok()?;
+                if m.info.caps() == 1 {
+                    received = Some(m.caps[0]);
+                }
+                Some(())
+            });
+            if let Some(cap) = received {
+                // It landed in our first empty slot; keep the allocator from handing that out.
+                self.slots.reserve(cap);
+            }
+            let value = answer
                 .ok_or_else(|| alloc::format!("{verb}: authd did not answer"))?
-                .map_err(|e| alloc::format!("{verb}: {e}"))
+                .map_err(|e| alloc::format!("{verb}: {e}"))?;
+            if let Command::Grant { path, write, .. } = command {
+                self.mount(path, *write, received);
+            }
+            Ok(value)
         }
 
         fn logout(&mut self) -> Result<(), String> {
@@ -236,6 +293,29 @@ mod shell {
         fn uses_slot(&self, name: &str) -> Option<u64> {
             let i = self.uses.iter().position(|u| u == name)?;
             Some(svcmgr::USES_SLOT + i as u64)
+        }
+
+        /// Puts a granted directory in its place: the capability that came with the grant, or the
+        /// one that came with an earlier grant of the same, which works again.
+        fn mount(&mut self, path: &str, write: bool, cap: Option<u64>) {
+            let same = |m: &Mount| m.path == path && m.write == write;
+            let old = self.mounts.iter().position(same);
+            let old = old.map(|i| self.mounts.remove(i));
+            let mount = match cap {
+                Some(cap) => {
+                    self.buffers += 1;
+                    Mount {
+                        path: path.to_string(),
+                        write,
+                        dir: Dir::new(cap, client::CWD_BUFFER + self.buffers * 4096),
+                    }
+                }
+                None => match old {
+                    Some(m) => m,
+                    None => return,
+                },
+            };
+            self.mounts.push(mount);
         }
 
         /// Sends `timed` the request `m` through the shell's `time` capability.
@@ -268,9 +348,22 @@ mod shell {
             name(self.endpoint, "pipeline endpoint".into());
             name(self.exits, "program exits".into());
             name(self.watcher, "exit watcher thread".into());
-            for ((dir, write), &slot) in &self.dir_caps {
-                let right = if *write { "write" } else { "read" };
-                name(slot, alloc::format!("vstore /{dir} ({right})"));
+            let right = |write: bool| if write { "write" } else { "read" };
+            for m in &self.mounts {
+                let (path, right) = (&m.path, right(m.write));
+                name(m.dir.cap(), alloc::format!("granted /{path} ({right})"));
+            }
+            for ((base, dir, write), &slot) in &self.dir_caps {
+                let mount = self.mounts.iter().find(|m| m.dir.cap() == *base);
+                let top = match mount {
+                    Some(m) => alloc::format!("/{}", m.path),
+                    None => String::new(),
+                };
+                let path = match dir.is_empty() && !top.is_empty() {
+                    true => top,
+                    false => alloc::format!("{top}/{dir}"),
+                };
+                name(slot, alloc::format!("vstore {path} ({})", right(*write)));
             }
             names
         }
@@ -370,6 +463,8 @@ mod shell {
             archive,
             uses,
             root,
+            mounts: Vec::new(),
+            buffers: 0,
             session,
             leaving: false,
             cwd: String::from("/"),
@@ -615,26 +710,27 @@ mod shell {
         }
 
         /// A capability for the working directory, writable or read-only: the root itself for
-        /// `/` with `write`, otherwise derived from the root (once per directory and right,
-        /// and again if `vstore` forgot it because the directory was removed or moved). It
+        /// `/` with `write` (or a granted directory's own, in it), otherwise derived (once per directory and right,
+        /// and again if `vstore` forgot it because the directory was removed or moved, or if it
+        /// came from a grant that has expired and was renewed). It
         /// keeps the root's reach into history (`RIGHT_HISTORY`), so `log`, `undo` and `diff`
         /// see the working directory's whole history, as the shell itself can (P6.6).
         fn cwd_cap(&mut self, name: &str, write: bool) -> Result<u64, String> {
             let Shell {
                 root,
+                mounts,
                 cwd,
                 dir_caps,
                 slots,
                 ..
             } = self;
-            let root = root.as_mut().ok_or_else(|| {
+            let (base, rel) = reach(root.as_mut(), mounts, cwd).ok_or_else(|| {
                 alloc::format!("sh: {name}: needs files, but the shell holds no vstore capability")
             })?;
-            let rel = cwd.trim_start_matches('/').to_string();
             if rel.is_empty() && write {
-                return Ok(root.cap());
+                return Ok(base.cap());
             }
-            let key = (rel, write);
+            let key = (base.cap(), rel, write);
             if let Some(&cap) = dir_caps.get(&key) {
                 // INFO needs no buffer; it fails once vstore has forgotten the capability.
                 if Dir::new(cap, 0).info().is_ok() {
@@ -642,8 +738,8 @@ mod shell {
                 }
                 dir_caps.remove(&key);
             }
-            let cap = root
-                .derive(&key.0, write, true)
+            let cap = base
+                .derive(&key.1, write, true)
                 .map_err(|e| carv_fs::failure(&alloc::format!("sh: {name}"), cwd, e))?;
             // It landed in our first empty slot; keep the allocator from handing that out.
             slots.reserve(cap);

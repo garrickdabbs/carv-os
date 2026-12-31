@@ -13,7 +13,7 @@
 //!   `kill` list and stop services through `svcmgr`'s `svc` endpoint, `date` and `uptime` ask
 //!   `timed`, and `clear` clears the screen. They are built in because each acts with a
 //!   capability the shell itself holds. So are the user commands: `whoami` (P7.2), and `useradd`,
-//!   `userdel`, `passwd`, `groups` and `logout` (P7.3), which ask `authd`
+//!   `userdel`, `passwd`, `groups` and `logout` (P7.3), and `grant` (P7.4), which ask `authd`
 //!   (`authd::request::Command`); `authd` reads any password itself.
 //! - [`output`]: what a pipeline's values look like at the end: rendered by
 //!   `carv_value::render`, or JSON with `--json`.
@@ -39,6 +39,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
+use authd::policy::{access_word, volume_path};
 use authd::request::{AUTH, Command, MAX_GROUPS};
 use authd::user::is_name;
 use carv_value::schema::{Arg, Schema, Type};
@@ -432,13 +433,15 @@ pub enum Builtin {
     Passwd,
     /// `groups [<name>]`: a user's groups (P7.3).
     Groups,
+    /// `grant [<dir> [read|write] [<time>]]`: ask for a directory for a while (P7.4).
+    Grant,
     /// `logout`: end the session (P7.3).
     Logout,
 }
 
 impl Builtin {
     /// Every built-in.
-    pub const ALL: [Builtin; 27] = [
+    pub const ALL: [Builtin; 28] = [
         Builtin::Where,
         Builtin::Get,
         Builtin::Select,
@@ -465,6 +468,7 @@ impl Builtin {
         Builtin::UserDel,
         Builtin::Passwd,
         Builtin::Groups,
+        Builtin::Grant,
         Builtin::Logout,
     ];
 
@@ -502,6 +506,7 @@ impl Builtin {
             Builtin::UserDel => "userdel",
             Builtin::Passwd => "passwd",
             Builtin::Groups => "groups",
+            Builtin::Grant => "grant",
             Builtin::Logout => "logout",
         }
     }
@@ -605,6 +610,34 @@ impl Builtin {
                 ))
                 .with_cap(AUTH)
                 .with_output(Type::List(alloc::boxed::Box::new(Type::Str))),
+            Builtin::Grant => Schema::new(
+                "grant",
+                "Get a directory outside your home for a while, if the policy lets you; \
+                 then `cd` there (alone: list what you may ask for)",
+            )
+            .with_arg(Arg::positional(
+                "dir",
+                Type::Path,
+                "The directory, as a rule in /system/policy/rules names it",
+            ))
+            .with_arg(Arg::positional(
+                "access",
+                Type::Str,
+                "`read` or `write` (default: read)",
+            ))
+            .with_arg(Arg::positional(
+                "time",
+                Type::Str,
+                "For how long: 90s, 10m, 2h (default: 5m, or the rule's time if shorter)",
+            ))
+            .with_cap(AUTH)
+            .with_output(Type::Record(alloc::vec![
+                ("user".to_string(), Type::Str),
+                ("uid".to_string(), Type::Int),
+                ("path".to_string(), Type::Path),
+                ("access".to_string(), Type::Str),
+                ("until".to_string(), Type::Time),
+            ])),
             Builtin::Logout => Schema::new("logout", "End this session"),
             op => ops::schema(op.name()).unwrap_or_else(|| Schema::new(op.name(), "")),
         }
@@ -916,12 +949,54 @@ pub fn run_builtin(
                 v => Ok(alloc::vec![v]),
             }
         }
+        Builtin::Grant => {
+            let command = grant_command(&ctx.cwd(), args)?;
+            match ctx.account(&command)? {
+                Value::List(values) => Ok(values),
+                v => Ok(alloc::vec![v]),
+            }
+        }
         Builtin::Logout => {
             no_args(builtin, args)?;
             ctx.logout()?;
             Ok(Vec::new())
         }
     }
+}
+
+/// What `grant <args>` asks for from the working directory `cwd`: the access and the time may
+/// each be left out.
+fn grant_command(cwd: &str, args: &[Value]) -> Result<Command, String> {
+    let Some((dir, rest)) = args.split_first() else {
+        return Ok(Command::Offers);
+    };
+    let (Value::Str(dir) | Value::Path(dir)) = dir else {
+        return Err(String::from("grant: which directory?"));
+    };
+    let path = volume_path(&resolve_dir(cwd, dir))
+        .ok_or_else(|| alloc::format!("grant: {dir}: not a directory you can ask for"))?;
+    let words = rest
+        .iter()
+        .map(|a| match a {
+            Value::Str(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>();
+    let usage = "grant: say `grant <dir> [read|write] [<time>]`, the time like 90s, 10m or 2h";
+    let (write, time) = match words.as_deref() {
+        Some([]) => (false, None),
+        Some([one]) => match access_word(one) {
+            Some(write) => (write, None),
+            None => (false, Some(*one)),
+        },
+        Some([access, time]) => (access_word(access).ok_or(usage)?, Some(*time)),
+        _ => return Err(String::from(usage)),
+    };
+    let secs = match time {
+        Some(t) => Some(carv_value::duration_seconds(t).ok_or(usage)?),
+        None => None,
+    };
+    Ok(Command::Grant { path, write, secs })
 }
 
 /// The account command a line asks for.
@@ -1325,7 +1400,7 @@ mod tests {
             vec![s(
                 "built-ins: where get select sort-by take first count each to-json from-json \
                  describe help history cd pwd caps ps kill date uptime clear whoami \
-                 useradd userdel passwd groups logout\nprograms: echo\n\
+                 useradd userdel passwd groups grant logout\nprograms: echo\n\
                  `help <command>` shows one; `<pipeline> --json` prints JSON\n"
             )]
         );
@@ -1404,6 +1479,15 @@ mod tests {
         assert_eq!(run("passwd"), Ok(vec![s("done")]));
         // One value per group, so `groups | count` counts them.
         assert_eq!(run("groups alice"), Ok(vec![s("staff"), s("ops")]));
+        for line in [
+            "grant",
+            "grant /system/policy",
+            "grant system/policy write",
+            "grant /system/x/../policy 2h",
+            "grant /system/policy write 15s",
+        ] {
+            assert_eq!(run(line), Ok(vec![s("done")]), "{line}");
+        }
         assert_eq!(run("logout"), Ok(vec![]));
         for bad in [
             "useradd",
@@ -1414,11 +1498,33 @@ mod tests {
             "userdel alice bob",
             "passwd alice bob",
             "groups ../x",
+            "grant /",
+            "grant 7",
+            "grant /x all 1m",
+            "grant /x write 15",
+            "grant /x write soon",
+            "grant /x write 1m more",
             "logout now",
         ] {
             assert!(run(bad).is_err(), "{bad}");
         }
         let alice = || String::from("alice");
+        let grant = |write, secs| Command::Grant {
+            path: "system/policy".into(),
+            write,
+            secs,
+        };
+        let asked = m.asked.split_off(4);
+        assert_eq!(
+            asked,
+            vec![
+                Command::Offers,
+                grant(false, None),
+                grant(true, None),
+                grant(false, Some(7200)),
+                grant(true, Some(15)),
+            ]
+        );
         assert_eq!(
             m.asked,
             vec![

@@ -45,7 +45,7 @@ pub fn working_dir() -> Dir {
 fn uses_buffer(label: u64) -> bool {
     !matches!(
         label,
-        vstore::INFO | vstore::ATTACH | vstore::BEGIN | vstore::ABORT
+        vstore::INFO | vstore::ATTACH | vstore::BEGIN | vstore::ABORT | vstore::EXTEND
     )
 }
 
@@ -330,19 +330,43 @@ pub struct Session {
 }
 
 impl Dir {
-    /// A writable capability for the directory `path`, with its whole history, that acts for
-    /// `who` (only for a `login` service, P7.2); returns the slot it landed in.
-    pub fn derive_for(&mut self, path: &str, who: &Session) -> Result<u64, Status> {
-        let rights = vstore::RIGHT_WRITE | vstore::RIGHT_HISTORY;
+    /// A capability for the directory `path`, with its whole history, that acts for `who` and
+    /// is refused from `expires` on (Unix seconds), if given; only for a `login` service (P7.2).
+    /// Returns the slot it landed in and its badge, for [`extend`](Self::extend).
+    pub fn derive_for(
+        &mut self,
+        path: &str,
+        write: bool,
+        who: &Session,
+        expires: Option<i64>,
+    ) -> Result<(u64, u64), Status> {
+        let mut rights = vstore::RIGHT_HISTORY;
+        if write {
+            rights |= vstore::RIGHT_WRITE;
+        }
+        // 0 would mean never.
+        let expires = expires.map_or(0, |t| t.max(1) as u64);
         let m = self.call(
             vstore::DERIVE_FOR,
             &[path.as_bytes(), &who.program],
-            &[path.len() as u64, rights, who.uid, who.storage_bytes],
+            &[
+                path.len() as u64,
+                rights,
+                who.uid,
+                who.storage_bytes,
+                expires,
+            ],
         )?;
-        if m.info.caps() != 1 {
+        if m.info.caps() != 1 || m.info.words() != 1 {
             return Err(Status::BadRequest);
         }
-        Ok(m.caps[0])
+        Ok((m.caps[0], m.words[0]))
+    }
+
+    /// Moves the expiry of the capability [`derive_for`](Self::derive_for) made with `badge`.
+    pub fn extend(&mut self, badge: u64, expires: i64) -> Result<(), Status> {
+        self.call(vstore::EXTEND, &[], &[badge, expires.max(1) as u64])
+            .map(|_| ())
     }
 }
 

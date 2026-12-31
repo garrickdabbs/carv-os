@@ -22,3 +22,4 @@ Format (Michael Nygard's): **Context** — what forces the decision; **Decision*
 | [0010](0010-user-accounts-and-authd.md) | User accounts in vstore, Argon2id hashes and first-boot setup (P7.1) | Proposed |
 | [0011](0011-login-and-sessions.md) | Login, user sessions and acting for a user in vstore (P7.2) | Proposed |
 | [0012](0012-account-commands.md) | Account commands, served by authd to running sessions (P7.3) | Proposed |
+| [0013](0013-grants-and-policy.md) | Time-limited grants under a policy file (P7.4) | Proposed |

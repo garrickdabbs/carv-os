@@ -40,6 +40,12 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P7.4: `grant` (#108, ADR-0013) gives a user a directory outside their home for a while, if a rule in
+  `/system/policy/rules` (`allow alice /system/policy write 10m`) allows it. `grant` alone lists
+  what you may ask for. Members of `admin` can always ask for the policy itself and for the record
+  of grants in `/system/grants`; no rule can allow the accounts. `vstore` refuses an expired
+  capability and everything derived from it, and gains the request `EXTEND`. New smoke scenario
+  `grant`; a rebooting scenario can now type on its second boot too.
 - P7.3: user commands (#107, ADR-0012), as shell built-ins that ask `authd`.
   - `useradd NAME [GROUP…]` and `userdel NAME [-r]` for members of `admin`; `passwd [NAME]` and
     `groups [NAME]` for yourself, or for anyone if you are an admin; `logout`.

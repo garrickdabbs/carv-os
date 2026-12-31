@@ -1,6 +1,8 @@
-//! `authd`, the CarvOS user account and login service (P7.1 to P7.3): user records, password hashes,
-//! password entry, lockout, session records and account commands, pure and unit-tested on the host. The program is
-//! `main.rs`; the design is ADR-0010 (accounts), ADR-0011 (login) and ADR-0012 (account commands).
+//! `authd`, the CarvOS user account and login service (P7.1 to P7.4): user records, password hashes,
+//! password entry, lockout, session records, account commands
+//! and the policy for grants, pure and unit-tested on the host. The program is
+//! `main.rs`; the design is ADR-0010 (accounts), ADR-0011 (login), ADR-0012 (account commands) and ADR-0013
+//! (grants).
 //!
 //! # Accounts in `vstore`
 //!
@@ -8,6 +10,8 @@
 //! |---|---|
 //! | [`USERS_DIR`]`/<name>` | one [`User`] record, the `carv-value` CBOR of a record value |
 //! | [`USERS_DIR`]`/`[`NEXT_UID_FILE`] | the uid the next new user gets, a CBOR integer |
+//! | [`policy::RULES_FILE`] | who may ask for which directory, and for how long ([`policy`]) |
+//! | [`policy::GRANTS_DIR`]`/<name>` | the last grant that user got; `log` has the earlier ones |
 //!
 //! Every account change is one `vstore` transaction, so `log system/users` lists who changed
 //! accounts and when, and no crash leaves half a user. Uids are never handed out twice, even
@@ -49,6 +53,7 @@ extern crate std;
 pub mod entry;
 pub mod lockout;
 pub mod password;
+pub mod policy;
 pub mod request;
 pub mod session;
 pub mod user;
