@@ -23,6 +23,7 @@ mod shell {
     use alloc::string::{String, ToString};
     use alloc::vec::Vec;
 
+    use authd::request::{self, Command};
     use authd::session::{self, Session};
     use carv_fs::client::{self, Dir};
     use carv_fs::{CAP_READ, CAP_WRITE, CWD_SLOT, EntryKind};
@@ -78,6 +79,8 @@ mod shell {
         root: Option<Dir>,
         /// Who logged in, if `authd` started this shell.
         session: Option<Session>,
+        /// `logout` was typed: end after this line.
+        leaving: bool,
         /// The working directory, absolute (`/home`).
         cwd: String,
         /// Capabilities derived for directories programs worked in, by path below the root
@@ -206,6 +209,26 @@ mod shell {
                 groups: session.groups.clone(),
             })
         }
+
+        fn account(&mut self, command: &Command) -> Result<Value, String> {
+            let verb = command.verb();
+            let auth = self
+                .uses_slot(request::AUTH)
+                .ok_or_else(|| sh::no_cap(verb, request::AUTH))?;
+            // `authd` may ask for passwords on the console before it answers; we do not read
+            // from it meanwhile.
+            request::ask(command, |m| sys::call(auth, m).ok().map(|_| ()))
+                .ok_or_else(|| alloc::format!("{verb}: authd did not answer"))?
+                .map_err(|e| alloc::format!("{verb}: {e}"))
+        }
+
+        fn logout(&mut self) -> Result<(), String> {
+            if self.session.is_none() {
+                return Err(String::from("logout: nobody is logged in to this shell"));
+            }
+            self.leaving = true;
+            Ok(())
+        }
     }
 
     impl Shell {
@@ -239,6 +262,7 @@ mod shell {
             for (i, u) in self.uses.iter().enumerate() {
                 name(svcmgr::USES_SLOT + i as u64, alloc::format!("uses {u}"));
             }
+            name(request::NAMES_SLOT, "user names".into());
             name(RUNNER, "shell thread".into());
             name(RUNNER_ENDED, "shell thread end".into());
             name(self.endpoint, "pipeline endpoint".into());
@@ -347,6 +371,7 @@ mod shell {
             uses,
             root,
             session,
+            leaving: false,
             cwd: String::from("/"),
             dir_caps: BTreeMap::new(),
             editor: LineEditor::new(),
@@ -411,6 +436,10 @@ mod shell {
             let _ = console::write_now(PROMPT.as_bytes());
             let line = read_line(&mut shell.editor, &mut ahead);
             shell.run(&line);
+            if shell.leaving {
+                // The start thread sees this one end and ends too, which ends the session.
+                runtime::exit_thread(RUNNER);
+            }
         }
     }
 
@@ -543,6 +572,14 @@ mod shell {
                 grants.push(Grant {
                     slot: self.cwd_cap(name, write)?,
                     to: CWD_SLOT,
+                    rights: Rights::WRITE,
+                    badge: 0,
+                });
+            }
+            if self.session.is_some() && caps.iter().any(|c| c == request::CAP_NAMES) {
+                grants.push(Grant {
+                    slot: request::NAMES_SLOT,
+                    to: request::NAMES_SLOT,
                     rights: Rights::WRITE,
                     badge: 0,
                 });

@@ -9,6 +9,8 @@ publish = false
 build = "build.rs"
 
 [target.'cfg(target_os = "none")'.dependencies]
+# Turns the uids in commits into user names (P7.3).
+authd = { path = "../../services/authd" }
 carv-fs = { path = "../../crates/carv-fs" }
 carv-rt = { path = "../../crates/carv-rt" }
 carv-value = { path = "../../crates/carv-value" }

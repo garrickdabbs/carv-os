@@ -40,6 +40,16 @@ Every PR adds a line under *Unreleased*; the release PR moves them under a versi
   intra-doc links, so they resolve on both targets (#67).
 
 ### Added
+- P7.3: user commands (#107, ADR-0012), as shell built-ins that ask `authd`.
+  - `useradd NAME [GROUP…]` and `userdel NAME [-r]` for members of `admin`; `passwd [NAME]` and
+    `groups [NAME]` for yourself, or for anyone if you are an admin; `logout`.
+  - `authd` asks for passwords on the console itself, so no shell or program sees one.
+  - `userdel` keeps the files as `/home/<name>.<uid>` unless `-r` is given.
+  - `log` shows the user's name as the principal instead of the uid, through a capability that can
+    only look up names.
+  - A session's default CPU share is 1.5 ms per 10 ms (was 2 ms), so `authd` can hash passwords
+    while it runs.
+  - `cargo xtask smoke` gains the scenario `accounts`.
 - P7.2: login (#106, ADR-0011).
   - `authd` asks for a name and a password on the console and starts `sh` for the user, on a budget
     with the user's own limits. The shell's `/` is the user's home directory; an admin's shell also

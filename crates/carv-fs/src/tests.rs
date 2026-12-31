@@ -210,7 +210,10 @@ mod history {
             kind: 0,
             size: 0,
         };
-        let v = log_entry(&r);
+        let named = log_entry(&r, Some("alice"));
+        assert_eq!(named.field("principal"), Some(&s("alice")));
+        let v = log_entry(&r, None);
+        assert_eq!(v.field("principal"), Some(&Value::Int(1000)));
         assert_eq!(v.field("commit"), Some(&s("1212121212121212")));
         assert_eq!(v.field("program"), Some(&s("abababababababab")));
         assert_eq!(v.field("kind"), Some(&s("removed")));

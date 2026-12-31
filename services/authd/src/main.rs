@@ -1,6 +1,7 @@
-//! `authd`, the CarvOS user account and login service (P7.1, P7.2); see the library half
+//! `authd`, the CarvOS user account and login service (P7.1 to P7.3); see the library half
 //! (`lib.rs`) for the records it keeps and what a session gets. This half creates the admin user
-//! on first boot, checks the accounts it finds on later ones, and logs users in on the console.
+//! on first boot, checks the accounts it finds on later ones, logs users in on the console and
+//! serves the account commands of the session that runs.
 //! On host targets it builds as an empty stub so workspace host checks can include the crate.
 
 #![cfg_attr(target_os = "none", no_std)]
@@ -18,6 +19,7 @@ carv_rt::entry!(service::main);
 mod service {
     extern crate alloc;
 
+    use alloc::boxed::Box;
     use alloc::collections::BTreeMap;
     use alloc::format;
     use alloc::string::{String, ToString};
@@ -26,6 +28,7 @@ mod service {
     use authd::entry::{Entry, Typed};
     use authd::lockout::Lockout;
     use authd::password::{self, HashError, SALT_BYTES};
+    use authd::request::{self, Command, Conversation, allowed};
     use authd::session::{self, Session};
     use authd::user::{decode_next_uid, encode_next_uid, is_name};
     use authd::{
@@ -33,11 +36,13 @@ mod service {
     };
     use carv_fs::client::{self, Dir};
     use carv_initrd::Initrd;
-    use carv_rt::carv_abi::{ObjectType, Rights, init, map, thread_state};
+    use carv_rt::carv_abi::{Message, ObjectType, Rights, init, map, thread_state};
     use carv_rt::console::{self, MAX_CHUNK};
     use carv_rt::slots::SlotAllocator;
     use carv_rt::spawn::{self, Grant, Region, Spec, SysKernel};
-    use carv_rt::{println, runtime, sys};
+    use carv_rt::sync::SpinLock;
+    use carv_rt::{pipe, println, runtime, sys};
+    use carv_value::Value;
     use svcmgr::{CONSOLE_SLOT, READY_SLOT, USES_SLOT};
     use vstore::Status;
     use zeroize::Zeroizing;
@@ -57,6 +62,8 @@ mod service {
     /// Stack pages to add below the four every program starts with: hashing a password while
     /// checking a login needs more than 16 KiB.
     const EXTRA_STACK_PAGES: u64 = 28;
+    /// Stack of the thread that waits for a session's shell to end.
+    const WATCHER_STACK_BYTES: usize = 16 << 10;
     /// Where the root capability's buffer is mapped.
     const ROOT_BUFFER: u64 = 0x30_0000_0000;
 
@@ -101,9 +108,9 @@ mod service {
             // A test image on a volume already set up: check the stored hash against it.
             check_admin(&mut root, p)?;
         }
-        report(&mut root)?;
+        let names = report(&mut root)?;
         let mut login = match shell {
-            Some((bytes, a)) => Some(Login::new(root, bytes, &a)?),
+            Some((bytes, a)) => Some(Login::new(root, bytes, &a, names)?),
             None => None,
         };
         sys::signal(READY_SLOT).map_err(|e| format!("cannot signal svcmgr: {e:?}"))?;
@@ -156,22 +163,13 @@ mod service {
                 missing.push(dir);
             }
         }
-        root.begin().map_err(at(USERS_DIR))?;
-        let staged = (|| {
+        commit(root, "authd: create admin", |root| {
             for dir in missing {
                 root.mkdir(dir).map_err(at(dir))?;
             }
-            let next = format!("{USERS_DIR}/{NEXT_UID_FILE}");
-            root.write(&next, &encode_next_uid(FIRST_USER_UID), false)
-                .map_err(at(&next))?;
-            let path = User::path(&user.name);
-            root.write(&path, &user.encode(), false).map_err(at(&path))
-        })();
-        if let Err(e) = staged {
-            let _ = root.abort();
-            return Err(e);
-        }
-        root.commit("authd: create admin").map_err(at(USERS_DIR))?;
+            write_next_uid(root, FIRST_USER_UID)?;
+            write_user(root, &user)
+        })?;
         println!("authd: created {} (uid {})", user.name, user.uid);
         check_admin(root, password)
     }
@@ -187,20 +185,51 @@ mod service {
         }
     }
 
-    /// Reads every account and says how many there are; a damaged one is an error.
-    fn report(root: &mut Dir) -> Result<(), String> {
-        let mut users = 0;
+    /// Reads every account, says how many there are and returns their names by uid; a damaged
+    /// one is an error.
+    fn report(root: &mut Dir) -> Result<BTreeMap<u64, String>, String> {
+        let mut users = BTreeMap::new();
         for entry in root.list(USERS_DIR).map_err(at(USERS_DIR))? {
             if is_name(&entry.name) {
-                read_user(root, &entry.name)?;
-                users += 1;
+                let user = read_user(root, &entry.name)?;
+                users.insert(user.uid, user.name);
             }
         }
-        let next = format!("{USERS_DIR}/{NEXT_UID_FILE}");
-        let bytes = root.read_all(&next).map_err(at(&next))?;
-        let next = decode_next_uid(&bytes).ok_or_else(|| format!("{next} is damaged"))?;
-        println!("authd: accounts up: {users} (next uid {next})");
-        Ok(())
+        let next = next_uid(root)?;
+        println!("authd: accounts up: {} (next uid {next})", users.len());
+        Ok(users)
+    }
+
+    /// The uid the next new user gets.
+    fn next_uid(root: &mut Dir) -> Result<u64, String> {
+        let path = format!("{USERS_DIR}/{NEXT_UID_FILE}");
+        let bytes = root.read_all(&path).map_err(at(&path))?;
+        decode_next_uid(&bytes).ok_or_else(|| format!("{path} is damaged"))
+    }
+
+    /// Makes `change` one commit with `message`, or no change at all.
+    fn commit(
+        root: &mut Dir,
+        message: &str,
+        change: impl FnOnce(&mut Dir) -> Result<(), String>,
+    ) -> Result<(), String> {
+        root.begin().map_err(at(USERS_DIR))?;
+        if let Err(e) = change(root) {
+            let _ = root.abort();
+            return Err(e);
+        }
+        root.commit(message).map_err(at(USERS_DIR))
+    }
+
+    fn write_user(root: &mut Dir, user: &User) -> Result<(), String> {
+        let path = User::path(&user.name);
+        root.write(&path, &user.encode(), false).map_err(at(&path))
+    }
+
+    fn write_next_uid(root: &mut Dir, uid: u64) -> Result<(), String> {
+        let path = format!("{USERS_DIR}/{NEXT_UID_FILE}");
+        root.write(&path, &encode_next_uid(uid), false)
+            .map_err(at(&path))
     }
 
     fn read_user(root: &mut Dir, name: &str) -> Result<User, String> {
@@ -225,20 +254,9 @@ mod service {
         console::set_raw(true).map_err(fail)?;
         let mut keyboard = Keyboard::new();
         let chosen = loop {
-            let Some(first) = keyboard.ask("New password: ", false).map_err(fail)? else {
-                continue;
-            };
-            if let Err(e) = password::check_new(&first) {
-                println!("authd: {e}");
-                continue;
+            if let Some(chosen) = keyboard.ask_new().map_err(fail)? {
+                break chosen;
             }
-            let Some(second) = keyboard.ask("Repeat it: ", false).map_err(fail)? else {
-                continue;
-            };
-            if first == second {
-                break first;
-            }
-            println!("authd: the two passwords differ");
         };
         console::set_raw(false).map_err(fail)?;
         Ok(chosen)
@@ -260,6 +278,27 @@ mod service {
                 len: 0,
                 used: 0,
                 entry: Entry::new(),
+            }
+        }
+
+        /// Asks for a new password twice, until both agree and it meets the rules; `None` if
+        /// that was cancelled.
+        fn ask_new(&mut self) -> carv_rt::Result<Option<Zeroizing<String>>> {
+            loop {
+                let Some(first) = self.ask("New password: ", false)? else {
+                    return Ok(None);
+                };
+                if let Err(e) = password::check_new(&first) {
+                    println!("authd: {e}");
+                    continue;
+                }
+                let Some(second) = self.ask("Repeat it: ", false)? else {
+                    return Ok(None);
+                };
+                if first == second {
+                    return Ok(Some(first));
+                }
+                println!("authd: the two passwords differ");
             }
         }
 
@@ -313,6 +352,12 @@ mod service {
         slots: SlotAllocator,
         /// Signalled when a session's shell ends.
         ended: u64,
+        /// What sessions call, badged with their user's uid ([`request`]); unbadged for us.
+        endpoint: u64,
+        /// The answer to the watcher thread's last call, sent with the next receive.
+        owed: Option<Message>,
+        /// Every user's name by uid.
+        names: BTreeMap<u64, String>,
         lockout: Lockout,
         /// Home directory capabilities by user and storage limit, kept for the user's next
         /// login: ABI v1 cannot delete a capability, so each keeps its slot for good.
@@ -320,7 +365,12 @@ mod service {
     }
 
     impl Login {
-        fn new(root: Dir, archive: &'static [u8], files: &Initrd<'static>) -> Result<Self, String> {
+        fn new(
+            root: Dir,
+            archive: &'static [u8],
+            files: &Initrd<'static>,
+            names: BTreeMap<u64, String>,
+        ) -> Result<Self, String> {
             let uses = files
                 .find(svcmgr::USES_FILE)
                 .and_then(|f| core::str::from_utf8(f.data).ok())
@@ -334,9 +384,17 @@ mod service {
                 (svcmgr::PROGRAMS_CSPACE_SLOTS - FIRST_OWN_SLOT) as usize,
             );
             reserve_taken(&mut slots);
-            let ended = slots.allocate().ok_or("no free slot")?;
-            sys::budget_create(init::ROOT_BUDGET, ObjectType::Notification, ended, 0, 0)
-                .map_err(|e| format!("cannot create a notification: {e:?}"))?;
+            let mut create = |ty| {
+                let slot = slots.allocate().ok_or("no free slot")?;
+                sys::budget_create(init::ROOT_BUDGET, ty, slot, 0, 0)
+                    .map_err(|e| format!("cannot create a {ty:?}: {e:?}"))?;
+                Ok::<_, String>(slot)
+            };
+            let ended = create(ObjectType::Notification)?;
+            let endpoint = create(ObjectType::Endpoint)?;
+            let thread = create(ObjectType::Thread)?;
+            start_watcher(thread, endpoint, ended)
+                .map_err(|e| format!("cannot start its watcher thread: {e:?}"))?;
             Ok(Self {
                 root,
                 archive,
@@ -344,6 +402,9 @@ mod service {
                 shell_hash: shell.hash,
                 slots,
                 ended,
+                endpoint,
+                owed: None,
+                names,
                 lockout: Lockout::new(),
                 homes: BTreeMap::new(),
             })
@@ -379,7 +440,8 @@ mod service {
             Ok(())
         }
 
-        /// The user called `name`, if `password` is right and the name is not locked.
+        /// The user called `name`, if `password` is right and the name is not locked; says on
+        /// the console why not.
         fn check(&mut self, name: &str, password: &str) -> Result<Option<User>, String> {
             // Without the time there is no lockout, so no login either.
             let now = uptime()?;
@@ -404,39 +466,51 @@ mod service {
                 return Ok(user);
             }
             println!("Login incorrect");
+            // The session's own password asked again (`passwd`) counts the same.
             if let Some(secs) = self.lockout.failed(name, user.is_some(), uptime()?) {
                 println!("authd: too many failed logins: wait {secs} s");
             }
             Ok(None)
         }
 
-        /// Starts `user`'s shell, waits for it to end and destroys what is left of it.
+        /// Starts `user`'s shell, serves its commands until it ends and destroys what is left
+        /// of it.
         fn session(&mut self, user: &User) -> Result<(), String> {
             let home = self.home(user)?;
             let admin = user.groups.iter().any(|g| g == ADMIN);
-            let mut held = Vec::from([("vstore", home), ("time", TIME)]);
+            // Name, our slot, and the badge to add (0: as it is).
+            let mut held = Vec::from([
+                ("vstore", home, 0),
+                ("time", TIME, 0),
+                (request::AUTH, self.endpoint, user.uid),
+            ]);
             if admin {
-                held.push((svcmgr::SVC, SVC));
+                held.push((svcmgr::SVC, SVC, 0));
             }
             let record = Session {
                 name: user.name.clone(),
                 groups: user.groups.clone(),
-                uses: held.iter().map(|(name, _)| name.to_string()).collect(),
+                uses: held.iter().map(|(name, ..)| name.to_string()).collect(),
             }
             .encode();
             // The shell passes these on to the programs it starts, so they come with GRANT.
             let rights = Rights::WRITE | Rights::GRANT;
-            let caps = core::iter::once((CONSOLE_SLOT, CONSOLE_SLOT)).chain(
-                held.iter()
-                    .enumerate()
-                    .map(|(i, (_, slot))| (*slot, USES_SLOT + i as u64)),
-            );
-            let grants: Vec<Grant> = caps
-                .map(|(slot, to)| Grant {
+            let fixed = [
+                (CONSOLE_SLOT, CONSOLE_SLOT, 0),
+                (self.endpoint, request::NAMES_SLOT, request::NAMES_BADGE),
+            ];
+            let uses = held
+                .iter()
+                .enumerate()
+                .map(|(i, (_, slot, badge))| (*slot, USES_SLOT + i as u64, *badge));
+            let grants: Vec<Grant> = fixed
+                .into_iter()
+                .chain(uses)
+                .map(|(slot, to, badge)| Grant {
                     slot,
                     to,
                     rights,
-                    badge: 0,
+                    badge,
                 })
                 .collect();
             let regions = [
@@ -464,14 +538,165 @@ mod service {
             println!("authd: {} logged in (uid {})", user.name, user.uid);
             let child = spawn::spawn(&mut SysKernel, init::ROOT_BUDGET, &mut self.slots, &spec)
                 .map_err(|e| format!("{e:?}"))?;
-            while sys::thread_read(child.thread).is_ok_and(|s| s.state != thread_state::DEAD) {
-                sys::wait(self.ended).map_err(|e| format!("lost its notification: {e:?}"))?;
-            }
+            let served = self.serve(user, child.thread);
             child
                 .reclaim(&mut SysKernel, &mut self.slots)
                 .map_err(|e| format!("cannot reclaim the last one: {e:?}"))?;
             println!("authd: {} logged out", user.name);
-            Ok(())
+            served
+        }
+
+        /// Answers what `user`'s session asks until its shell's `thread` is dead.
+        fn serve(&mut self, user: &User, thread: u64) -> Result<(), String> {
+            let mut conversation = Conversation::new();
+            let mut m = Message::default();
+            let mut received = match self.owed.take() {
+                Some(reply) => {
+                    m = reply;
+                    sys::reply_recv(self.endpoint, &mut m)
+                }
+                None => sys::recv(self.endpoint, &mut m),
+            };
+            loop {
+                let from = received
+                    .map_err(|e| format!("lost its endpoint: {e:?}"))?
+                    .badge;
+                let reply = if from == WATCHER {
+                    if !sys::thread_read(thread).is_ok_and(|s| s.state != thread_state::DEAD) {
+                        // Answered with the next receive, in the next session.
+                        self.owed = Some(Message::default());
+                        return Ok(());
+                    }
+                    Message::default()
+                } else if from == request::NAMES_BADGE {
+                    match request::parse_name_request(&m) {
+                        Some(0) => request::name_reply(Some(request::SYSTEM)),
+                        Some(uid) => request::name_reply(self.names.get(&uid).map(String::as_str)),
+                        None => pipe::bare_reply(pipe::REFUSED),
+                    }
+                } else if from == user.uid {
+                    conversation.reply(&m, |command| self.run(user, command))
+                } else {
+                    pipe::bare_reply(pipe::REFUSED)
+                };
+                m = reply;
+                received = sys::reply_recv(self.endpoint, &mut m);
+            }
+        }
+
+        /// Runs an account command for the session of `user`.
+        fn run(&mut self, user: &User, command: Command) -> Result<Value, String> {
+            // As the account is now: its groups may have changed since the login.
+            let caller = find_user(&mut self.root, &user.name)?
+                .filter(|u| u.uid == user.uid)
+                .ok_or("your account is gone")?;
+            allowed(&caller, &command)?;
+            match command {
+                Command::UserAdd { name, groups } => self.add(&caller, &name, groups),
+                Command::UserDel { name, remove_home } => self.delete(&caller, &name, remove_home),
+                Command::Passwd { name } => self.passwd(&caller, name.as_deref()),
+                Command::Groups { name } => {
+                    let groups = match name {
+                        Some(n) => self.existing(&n)?.groups,
+                        None => caller.groups,
+                    };
+                    Ok(Value::List(groups.into_iter().map(Value::Str).collect()))
+                }
+            }
+        }
+
+        fn existing(&mut self, name: &str) -> Result<User, String> {
+            find_user(&mut self.root, name)?.ok_or_else(|| format!("no user called {name}"))
+        }
+
+        fn add(&mut self, caller: &User, name: &str, groups: Vec<String>) -> Result<Value, String> {
+            let home = User::home_of(name);
+            if name == request::SYSTEM || find_user(&mut self.root, name)?.is_some() {
+                return Err(format!("the name {name} is taken"));
+            }
+            match self.root.stat(&home) {
+                Err(Status::NotFound) => {}
+                // Whatever it holds is not the new user's.
+                Ok(_) => return Err(format!("/{home} already exists")),
+                Err(e) => return Err(at(&home)(e)),
+            }
+            let password = new_password(&mut Keyboard::new())?;
+            let hash = PasswordHash::new(&password, salt()?, Cost::DEFAULT).map_err(hashing)?;
+            let uid = next_uid(&mut self.root)?;
+            let user = User::new(name, uid, groups, hash);
+            let message = format!("authd: {} added {name}", caller.name);
+            commit(&mut self.root, &message, |root| {
+                write_next_uid(root, uid + 1)?;
+                write_user(root, &user)?;
+                root.mkdir(&home).map_err(at(&home))
+            })?;
+            self.names.insert(uid, String::from(name));
+            // Failures from before the account existed are not its owner's.
+            self.lockout.succeeded(name);
+            Ok(Value::Str(format!("added {name} (uid {uid})")))
+        }
+
+        fn delete(
+            &mut self,
+            caller: &User,
+            name: &str,
+            remove_home: bool,
+        ) -> Result<Value, String> {
+            let user = self.existing(name)?;
+            let home = &user.home;
+            let has_home = self.root.is_dir(home).map_err(at(home))?;
+            let doomed = match has_home && remove_home {
+                true => self.root.tree(home).map_err(|(p, e)| at(&p)(e))?,
+                false => Vec::new(),
+            };
+            let kept = user.retired_home();
+            let message = format!("authd: {} deleted {name}", caller.name);
+            // Taking the directory away also ends every capability `vstore` minted for it.
+            commit(&mut self.root, &message, |root| {
+                let path = User::path(name);
+                root.remove(&path).map_err(at(&path))?;
+                for p in &doomed {
+                    root.remove(p).map_err(at(p))?;
+                }
+                match has_home && !remove_home {
+                    true => root.rename(home, &kept).map_err(at(home)),
+                    false => Ok(()),
+                }
+            })?;
+            self.names.remove(&user.uid);
+            self.lockout.succeeded(name);
+            Ok(Value::Str(match has_home && !remove_home {
+                true => format!("deleted {name}; the files are in /{kept}"),
+                false => format!("deleted {name}"),
+            }))
+        }
+
+        /// Changes the password of `name`, or the caller's own, which must be typed first.
+        fn passwd(&mut self, caller: &User, name: Option<&str>) -> Result<Value, String> {
+            let name = name.unwrap_or(&caller.name);
+            let own = name == caller.name;
+            // One keyboard for all three questions, so nothing typed ahead is lost.
+            let mut keyboard = Keyboard::new();
+            if own {
+                let current = keyboard
+                    .ask("Current password: ", false)
+                    .map_err(|e| format!("no console input: {e:?}"))?
+                    .ok_or("cancelled")?;
+                if self.check(name, &current)?.is_none() {
+                    return Err(String::from("the password is unchanged"));
+                }
+            }
+            let mut user = self.existing(name)?;
+            let password = new_password(&mut keyboard)?;
+            user.password =
+                PasswordHash::new(&password, salt()?, Cost::DEFAULT).map_err(hashing)?;
+            let message = match own {
+                true => format!("authd: {name} changed their password"),
+                false => format!("authd: {} set the password of {name}", caller.name),
+            };
+            commit(&mut self.root, &message, |root| write_user(root, &user))?;
+            self.lockout.succeeded(name);
+            Ok(Value::Str(format!("changed the password of {name}")))
         }
 
         /// A capability for `user`'s home that acts for them.
@@ -498,6 +723,46 @@ mod service {
             self.homes.insert(key, cap);
             Ok(cap)
         }
+    }
+
+    /// The badge of the watcher's calls: it uses the endpoint as created.
+    const WATCHER: u64 = 0;
+    /// The endpoint and notification the watcher thread uses, set before it starts.
+    static WATCHED: SpinLock<(u64, u64)> = SpinLock::new((0, 0));
+
+    /// Starts the thread that turns "the shell ended" notifications into calls on `endpoint`,
+    /// so one receive loop sees both a session's commands and its end.
+    fn start_watcher(thread: u64, endpoint: u64, ended: u64) -> carv_rt::Result<()> {
+        *WATCHED.lock() = (endpoint, ended);
+        // The stack lives as long as the process: leak it.
+        let stack = Box::leak(alloc::vec![0u8; WATCHER_STACK_BYTES].into_boxed_slice());
+        let top = (stack.as_ptr() as u64 + WATCHER_STACK_BYTES as u64) & !15;
+        sys::thread_start(
+            thread,
+            watcher as extern "C" fn(u64) -> ! as usize as u64,
+            top - 8,
+            thread,
+            None,
+        )
+    }
+
+    extern "C" fn watcher(thread: u64) -> ! {
+        let (endpoint, ended) = *WATCHED.lock();
+        loop {
+            if sys::wait(ended).is_err() {
+                runtime::exit_thread(thread);
+            }
+            let mut m = Message::default();
+            let _ = sys::call(endpoint, &mut m);
+        }
+    }
+
+    /// A new password typed at the console, for an account command.
+    fn new_password(keyboard: &mut Keyboard) -> Result<Zeroizing<String>, String> {
+        keyboard
+            .ask_new()
+            .map_err(|e| format!("no console input: {e:?}"))?
+            .ok_or_else(|| String::from("cancelled"))
     }
 
     /// Keeps `slots` from handing out slots that received capabilities have landed in.

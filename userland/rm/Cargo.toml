@@ -13,7 +13,6 @@ carv-fs = { path = "../../crates/carv-fs" }
 carv-rt = { path = "../../crates/carv-rt" }
 carv-value = { path = "../../crates/carv-value" }
 carv-vstore-core = { path = "../../crates/carv-vstore-core" }
-vstore = { path = "../../services/vstore" }
 
 [build-dependencies]
 # Encodes the program's command schema for `.carv_schema` (P6.2).

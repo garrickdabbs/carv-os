@@ -1,6 +1,7 @@
 //! `log` (P6.6): writes one record per commit that changed a path, newest first — `{commit,
 //! time, principal, program, kind, size, new_bytes}`: the commit's ID (16 hex digits, enough
-//! for `undo --to`), when, the user it acted for, the BLAKE3 of the program that made it, and
+//! for `undo --to`), when, the user it acted for (by name if
+//! `authd` knows the uid, P7.3), the BLAKE3 of the program that made it, and
 //! what the path was afterwards (`removed` if the commit took it away). For a directory, every
 //! commit that changed anything below it.
 //! Run by the shell, which grants it a capability for the working directory
@@ -21,10 +22,13 @@ carv_rt::entry!(program::main);
 mod program {
     extern crate alloc;
 
+    use alloc::collections::BTreeMap;
     use alloc::string::String;
     use alloc::vec::Vec;
 
+    use authd::request;
     use carv_fs::{Args, client, failure, history};
+    use carv_rt::sys;
     use carv_value::Value;
 
     /// Runs `log` on the arguments the shell passes.
@@ -41,9 +45,21 @@ mod program {
         };
         let mut dir = client::working_dir();
         let records = dir.log(&path).map_err(|e| failure("log", &path, e))?;
+        let mut names = BTreeMap::new();
         for r in &records {
-            client::emit("log", &history::log_entry(r))?;
+            let name = names
+                .entry(r.principal)
+                .or_insert_with(|| user_name(r.principal));
+            client::emit("log", &history::log_entry(r, name.as_deref()))?;
         }
         Ok(())
+    }
+
+    /// The name of the user with this uid; `None` if nobody has it, or if the shell gave us no
+    /// capability to ask with (nobody is logged in).
+    fn user_name(uid: u64) -> Option<String> {
+        let mut m = request::name_request(uid);
+        sys::call(request::NAMES_SLOT, &mut m).ok()?;
+        request::decode_name_reply(&m)
     }
 }

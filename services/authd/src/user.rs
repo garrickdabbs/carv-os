@@ -23,11 +23,17 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// The admin's: the shell's share in `svcmgr.conf`, and no storage limit.
+    /// The admin's, with no storage limit. The CPU share leaves `authd` a tenth of the CPU
+    /// while a session runs, to hash the passwords of `useradd` and `passwd`.
     pub const ADMIN: Self = Self {
         memory_bytes: 48 << 20,
-        cpu_ns: 2_000_000,
+        cpu_ns: 1_500_000,
         storage_bytes: 0,
+    };
+    /// Everybody else's: the same session, and a quarter of a default 64 MiB volume.
+    pub const USER: Self = Self {
+        storage_bytes: 16 << 20,
+        ..Self::ADMIN
     };
 }
 
@@ -59,6 +65,29 @@ impl User {
             limits: Limits::ADMIN,
             password,
         }
+    }
+
+    /// An account `useradd` creates.
+    pub fn new(name: &str, uid: u64, groups: Vec<String>, password: PasswordHash) -> Self {
+        Self {
+            name: String::from(name),
+            uid,
+            groups,
+            home: Self::home_of(name),
+            limits: Limits::USER,
+            password,
+        }
+    }
+
+    /// The home directory a user called `name` gets.
+    pub fn home_of(name: &str) -> String {
+        format!("home/{name}")
+    }
+
+    /// Where the home directory goes when the user is deleted but their files are kept. User
+    /// names have no `.` and uids are never reused, so nothing is ever there already.
+    pub fn retired_home(&self) -> String {
+        format!("{}.{}", self.home, self.uid)
     }
 
     /// The path of the record of the user called `name`.
@@ -192,6 +221,16 @@ mod tests {
         assert_eq!(read.password.verify(&password), Ok(true));
         assert_eq!(read.password.verify(&testing::password()), Ok(false));
         assert_eq!(User::path(&read.name), "system/users/admin");
+    }
+
+    #[test]
+    fn added_users_get_a_home_and_limits_of_their_own() {
+        let hash = admin().password;
+        let alice = User::new("alice", 1000, Vec::from(["staff".into()]), hash);
+        assert_eq!(User::decode("alice", &alice.encode()), Some(alice.clone()));
+        assert_eq!(alice.home, "home/alice");
+        assert_eq!(alice.retired_home(), "home/alice.1000");
+        assert!(alice.limits.storage_bytes > 0);
     }
 
     #[test]

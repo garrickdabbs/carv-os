@@ -144,8 +144,9 @@ pub fn find_commit(prefix: &str, ids: &[[u8; 32]]) -> Result<[u8; 32], String> {
 
 /// The record `log` writes for a commit that changed a path: `{commit, time, principal,
 /// program, kind, size, new_bytes}`, with the commit and program hashes shortened to
-/// [`SHORT_ID`] hex digits and `kind` `removed` when the commit took the path away.
-pub fn log_entry(r: &LogRecord) -> Value {
+/// [`SHORT_ID`] hex digits, the principal as the user's name if it is known and as the uid
+/// otherwise, and `kind` `removed` when the commit took the path away.
+pub fn log_entry(r: &LogRecord, principal: Option<&str>) -> Value {
     let kind = match r.kind {
         1 => "file",
         2 => "dir",
@@ -155,7 +156,10 @@ pub fn log_entry(r: &LogRecord) -> Value {
     Value::Record(alloc::vec![
         f("commit", Value::Str(hex(&r.commit)[..SHORT_ID].to_string())),
         f("time", Value::Time(r.time.saturating_mul(1_000_000_000))),
-        f("principal", Value::Int(r.principal as i64)),
+        f(
+            "principal",
+            principal.map_or(Value::Int(r.principal as i64), Value::from)
+        ),
         f(
             "program",
             Value::Str(hex(&r.program)[..SHORT_ID].to_string())

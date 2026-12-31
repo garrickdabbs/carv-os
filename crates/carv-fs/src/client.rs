@@ -247,6 +247,26 @@ impl Dir {
         }
     }
 
+    /// Everything below the directory `path` and then `path` itself, children before their
+    /// directory: the order to [`remove`](Self::remove) them in. An error names its path.
+    pub fn tree(&mut self, path: &str) -> Result<Vec<String>, (String, Status)> {
+        let mut order = Vec::new();
+        self.collect(path, &mut order)?;
+        Ok(order)
+    }
+
+    fn collect(&mut self, path: &str, order: &mut Vec<String>) -> Result<(), (String, Status)> {
+        for r in self.list(path).map_err(|e| (String::from(path), e))? {
+            let child = crate::join(path, &r.name);
+            match r.kind {
+                EntryKind::Dir => self.collect(&child, order)?,
+                EntryKind::File => order.push(child),
+            }
+        }
+        order.push(String::from(path));
+        Ok(())
+    }
+
     /// Opens a transaction: changes from now on are kept until [`Dir::commit`].
     ///
     /// Programs the shell starts share the capability (and so its transaction) with the

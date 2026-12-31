@@ -11,7 +11,7 @@
 //! - `run [--release] [--bios] [--debug] [--timeout SECS] [--cmdline STR]`: boot the image in QEMU
 //!   with serial on stdio. Uses KVM when `/dev/kvm` is usable, TCG otherwise.
 //!
-//! - `smoke [--release] [--timeout SECS] [--only NAME[,NAME...]]`: boot the UEFI, BIOS, hello, restart, console, shell, files, history, process, users, setup, login, blk
+//! - `smoke [--release] [--timeout SECS] [--only NAME[,NAME...]]`: boot the UEFI, BIOS, hello, restart, console, shell, files, history, process, users, setup, login, accounts, blk
 //!   (two boots on one fresh data disk), panic, double-fault, page-fault, stack-overflow and
 //!   out-of-memory scenarios in QEMU and check the serial output.
 //! - `docs-gate [--base REF] [--repo PATH]`: fail when code changed without matching documentation
@@ -175,9 +175,88 @@ const LOGIN_INPUT: &[Typing] = &[
         after: "sh: ready (14 programs",
         pause_secs: 0,
         bytes: b"whoami | to-json -c\recho hello | write note\rls | get name | to-json -c\r\
-            log note | where principal == 1 | count\rcat ../../system/users/admin\r\
+            log note | where principal == admin | count\rcat ../../system/users/admin\r\
             caps | where name == \"uses svc\" | count\rps | where name == authd | get state\r\
             echo \"login\" \"done\" | to-json -c\r",
+    },
+];
+/// What the `accounts` scenario types (P7.3's acceptance criterion): the admin writes a file, adds
+/// `alice` and `bob` and deletes `bob`; `alice` cannot reach that file or run the admin's
+/// commands, `log` names her for a file she writes, and she changes her password, which the next
+/// `passwd` accepts (then `^C`) while the login refuses the old one. Two sessions only: starting
+/// one takes 16 s when QEMU emulates the CPU.
+const ACCOUNTS_INPUT: &[Typing] = &[
+    Typing {
+        after: "New password: ",
+        pause_secs: 0,
+        bytes: b"carve-0ut-a-test\rcarve-0ut-a-test\r",
+    },
+    Typing {
+        after: "login: ",
+        pause_secs: 0,
+        bytes: b"admin\rcarve-0ut-a-test\r",
+    },
+    Typing {
+        after: "sh: ready",
+        pause_secs: 0,
+        bytes: b"echo private | write note\ruseradd alice staff\r",
+    },
+    Typing {
+        after: "New password: ",
+        pause_secs: 0,
+        bytes: b"carve-0ut-alice\rcarve-0ut-alice\r",
+    },
+    Typing {
+        after: "added alice (uid 1000)",
+        pause_secs: 0,
+        bytes: b"useradd bob\r",
+    },
+    Typing {
+        after: "New password: ",
+        pause_secs: 0,
+        bytes: b"carve-0ut-bob\rcarve-0ut-bob\r",
+    },
+    Typing {
+        after: "added bob (uid 1001)",
+        pause_secs: 0,
+        bytes: b"userdel admin\ruserdel bob\rgroups bob\rgroups alice | to-json -c\rlogout\r",
+    },
+    Typing {
+        after: "login: ",
+        pause_secs: 0,
+        bytes: b"alice\rcarve-0ut-alice\r",
+    },
+    Typing {
+        after: "sh: ready",
+        pause_secs: 0,
+        bytes: b"whoami | to-json -c\recho mine | write diary\rls | get name | to-json -c\r\
+            log diary | get principal | to-json -c\rcat /home/admin/note\rcd /home/admin\r\
+            useradd eve\rgroups admin\rgroups | to-json -c\rps\rpasswd\r",
+    },
+    Typing {
+        after: "Current password: ",
+        pause_secs: 0,
+        bytes: b"carve-0ut-alice\rcarve-0ut-new-1\rcarve-0ut-new-1\r",
+    },
+    Typing {
+        after: "changed the password of alice",
+        pause_secs: 0,
+        bytes: b"passwd\r",
+    },
+    Typing {
+        after: "Current password: ",
+        pause_secs: 0,
+        bytes: b"carve-0ut-new-1\r\x03",
+    },
+    Typing {
+        after: "passwd: cancelled",
+        pause_secs: 0,
+        bytes: b"logout\r",
+    },
+    Typing {
+        after: "login: ",
+        pause_secs: 0,
+        bytes: b"alice\rcarve-0ut-alice\r",
     },
 ];
 /// The initrd file `authd` takes the first-boot admin password from (`authd::PASSWORD_FILE`).
@@ -1697,6 +1776,23 @@ const SMOKE_SCENARIOS: &[Scenario] = &[
         reboot: None,
     },
     Scenario {
+        name: "accounts",
+        bios: false,
+        cmdline: "",
+        root_task: INIT_PACKAGE,
+        services: LOGIN_SERVICES,
+        expect: &[
+            "added alice (uid 1000)",
+            "authd: alice logged in (uid 1000)",
+            "changed the password of alice",
+            "authd: alice logged out",
+            "Login incorrect",
+        ],
+        input: ACCOUNTS_INPUT,
+        check: Some(check_accounts),
+        reboot: None,
+    },
+    Scenario {
         name: "panic",
         bios: false,
         cmdline: "panic-test",
@@ -1983,9 +2079,9 @@ fn check_login(log: &str) -> Result<(), String> {
     if printed("[\"note\"]") + printed("\"note\"") == 0 {
         return Err("`ls` did not list exactly the home directory".into());
     }
-    // `log note` has one commit by uid 1, and the admin's shell holds `svc` once.
+    // `log note` has one commit by admin, and the admin's shell holds `svc` once.
     if printed("1") != 2 {
-        return Err("`log` did not name uid 1, or the shell has no `svc`".into());
+        return Err("`log` did not name admin, or the shell has no `svc`".into());
     }
     if printed("cat: ../../system/users/admin: a path cannot lead upwards (cd .. first)") != 1 {
         return Err("a path out of the home directory was not refused".into());
@@ -1994,6 +2090,56 @@ fn check_login(log: &str) -> Result<(), String> {
         return Err("`ps` did not show authd running".into());
     }
     Ok(())
+}
+
+/// The `accounts` scenario's further check: what the admin did, and what `alice` saw and was
+/// refused.
+fn check_accounts(log: &str) -> Result<(), String> {
+    check_no_password(log)?;
+    let mut sessions = log.split(" logged in (uid ").skip(1);
+    let (Some(admin), Some(alice)) = (sessions.next(), sessions.next()) else {
+        return Err("not two sessions".into());
+    };
+    if !alice.contains("logged out\nlogin: alice\nPassword: \nLogin incorrect") {
+        return Err("alice's old password was not refused after she changed it".into());
+    }
+    for (text, wants) in [
+        (
+            alice,
+            &[
+                "{\"name\":\"alice\",\"uid\":1000,\"groups\":[\"staff\"]}",
+                "\"diary\"",
+                // The acceptance criterion: her writes show principal=alice.
+                "\"alice\"",
+                "cat: /home/admin/note: ",
+                "cd: /home/admin: no such file or directory",
+                "useradd: only members of the group admin may do that",
+                "groups: only members of the group admin may do that for someone else",
+                "\"staff\"",
+                "ps: the shell holds no svc capability",
+                "passwd: cancelled",
+            ][..],
+        ),
+        (
+            admin,
+            &[
+                "userdel: you cannot delete yourself",
+                "deleted bob; the files are in /home/bob.1001",
+                "groups: no user called bob",
+                "\"staff\"",
+            ],
+        ),
+    ] {
+        for want in wants {
+            if !text.lines().any(|l| l.starts_with(want)) {
+                return Err(format!("a session never printed {want:?}"));
+            }
+        }
+    }
+    match log.contains("private\"") {
+        true => Err("the admin's file was shown".into()),
+        false => Ok(()),
+    }
 }
 
 /// `authd` must never show a password, typed or supplied.
@@ -2990,7 +3136,7 @@ fn test(args: &[String]) -> Result<(), String> {
     }
     if opts.integration {
         results.push((
-            "boot smoke (UEFI, BIOS, hello, restart, console, shell, files, history, process, blk, rand, date, vstore, users, setup, login, panic, double fault, page fault, stack overflow, OOM)",
+            "boot smoke (UEFI, BIOS, hello, restart, console, shell, files, history, process, blk, rand, date, vstore, users, setup, login, accounts, panic, double fault, page fault, stack overflow, OOM)",
             run_smoke(opts.release, opts.timeout, None, &[])
                 .map(|()| format!("{} scenarios passed", SMOKE_SCENARIOS.len())),
         ));

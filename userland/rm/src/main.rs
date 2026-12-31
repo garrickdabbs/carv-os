@@ -24,7 +24,6 @@ mod program {
     use carv_fs::{Args, client, failure};
     use carv_value::Value;
     use carv_vstore_core::EntryKind;
-    use vstore::Status;
 
     /// Runs `rm` on the arguments the shell passes.
     pub fn main() {
@@ -51,8 +50,7 @@ mod program {
                 return Err(alloc::format!("rm: {path}: is a directory (use rm -r)"));
             }
             // Everything below `path`, children before their directory.
-            let mut order = Vec::new();
-            collect(&mut dir, path, &mut order).map_err(|(p, e)| failure("rm", &p, e))?;
+            let order = dir.tree(path).map_err(|(p, e)| failure("rm", &p, e))?;
             dir.begin().map_err(|e| failure("rm", path, e))?;
             for p in &order {
                 if let Err(e) = dir.remove(p) {
@@ -62,24 +60,6 @@ mod program {
             }
             dir.commit("rm -r").map_err(|e| failure("rm", path, e))?;
         }
-        Ok(())
-    }
-
-    /// Appends the paths below `path` and then `path` itself to `order`.
-    fn collect(
-        dir: &mut client::Dir,
-        path: &str,
-        order: &mut Vec<String>,
-    ) -> Result<(), (String, Status)> {
-        let records = dir.list(path).map_err(|e| (String::from(path), e))?;
-        for r in records {
-            let child = carv_fs::join(path, &r.name);
-            match r.kind {
-                EntryKind::Dir => collect(dir, &child, order)?,
-                EntryKind::File => order.push(child),
-            }
-        }
-        order.push(String::from(path));
         Ok(())
     }
 }
